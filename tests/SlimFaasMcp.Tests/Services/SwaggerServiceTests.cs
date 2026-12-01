@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Caching.Memory;
 using SlimFaasMcp.Models;
 using SlimFaasMcp.Services;
@@ -61,6 +62,9 @@ paths:
         var factory = new FakeHttpClientFactory(stub);
         return (new SwaggerService(factory, new MemoryCache(new MemoryCacheOptions())), stub);
     }
+
+    private static string[] TypeMembers(JsonNode schema) =>
+        schema["type"]!.AsArray().Select(member => member!.GetValue<string>()).ToArray();
 
     [Fact]
     public async Task GetSwagger_Is_Cached()
@@ -317,6 +321,34 @@ paths:
         Assert.Equal("object", geometry.SchemaType);
         Assert.NotNull(geometry.Schema);
         Assert.Equal("string", parameters.Single(p => p.Name == "filter").SchemaType);
+
+        // The tool input schema lists the declared union, not its first member.
+        var properties = McpTool.GenerateInputSchema(parameters)["properties"]!.AsObject();
+        Assert.Equal(new[] { "object", "null" }, TypeMembers(properties["geometry"]!));
+        Assert.Equal(new[] { "null", "string" }, TypeMembers(properties["filter"]!));
+    }
+
+    [Theory]
+    [InlineData("""{ "type": ["string", "object"] }""")]
+    [InlineData("""{ "$ref": "#/components/schemas/Near" }""")]
+    public void ParseEndpoints_Lists_Type_Union_Of_Query_Parameter_That_Allows_An_Object(string schema)
+    {
+        var (svc, _) = Create();
+        using var doc = JsonDocument.Parse($$"""
+            {
+              "openapi": "3.1.0",
+              "paths": { "/places": { "get": {
+                "parameters": [ { "name": "near", "in": "query", "schema": {{schema}} } ]
+              } } },
+              "components": { "schemas": { "Near": { "type": ["string", "object"] } } }
+            }
+            """);
+
+        var parameters = svc.ParseEndpoints(doc).Single().Parameters!;
+
+        Assert.True(parameters.Single().SchemaAllowsObject);
+        var near = McpTool.GenerateInputSchema(parameters)["properties"]!["near"]!;
+        Assert.Equal(new[] { "string", "object" }, TypeMembers(near));
     }
 
     [Theory]
@@ -332,9 +364,15 @@ paths:
                 "parameters": [
                   { "name": "geometry", "in": "query",
                     "content": { "application/geo+json": { "schema": {{schema}} } } },
-                  { "name": "filter", "in": "query", "schema": {{schema}} }
+                  { "name": "filter", "in": "query", "schema": {{schema}} },
+                  { "name": "area", "in": "query", "schema": { "$ref": "#/components/schemas/Area" } },
+                  { "name": "zone", "in": "query", "schema": { "$ref": "#/components/schemas/Zone" } }
                 ]
-              } } }
+              } } },
+              "components": { "schemas": {
+                "Area": {{schema}},
+                "Zone": { "$ref": "#/components/schemas/Area" }
+              } }
             }
             """);
 
@@ -345,9 +383,10 @@ paths:
         Assert.NotNull(geometry.Schema);
         Assert.NotNull(parameters.Single(p => p.Name == "filter").Schema);
 
-        // The boolean schema survives to the tool input schema: true is unrestricted, false matches nothing.
+        // The boolean schema survives to the tool input schema, also through $ref: true is unrestricted, false
+        // matches nothing.
         var properties = McpTool.GenerateInputSchema(parameters)["properties"]!.AsObject();
-        foreach (var name in new[] { "geometry", "filter" })
+        foreach (var name in new[] { "geometry", "filter", "area", "zone" })
         {
             var property = properties[name]!.AsObject();
             Assert.False(property.ContainsKey("type"));

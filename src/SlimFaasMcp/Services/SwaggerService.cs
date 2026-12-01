@@ -164,8 +164,10 @@ public class SwaggerService(IHttpClientFactory httpClientFactory, IMemoryCache m
                     Explode     = explode,
                     IsJsonContent = isJsonContent,
                     SchemaAllowsObject = schemaEl is JsonElement allowed ? expander.AllowsObject(allowed) : schemaType == "object",
-                    // ✅ Here: we store the expanded schema; anyOf/oneOf/allOf are preserved
-                    Schema      = schemaEl is JsonElement se ? CopyDescriptionFromParameter(ExpandAndSanitize(expander, se)!,param) : null
+                    // ✅ Here: we store the expanded schema; anyOf/oneOf/allOf and type unions are preserved
+                    Schema      = schemaEl is JsonElement se
+                        ? CopyDescriptionFromParameter(KeepTypeUnion(expander, ExpandAndSanitize(expander, se)!, se), param)
+                        : null
                 });
             }
 
@@ -421,6 +423,17 @@ public class SwaggerService(IHttpClientFactory httpClientFactory, IMemoryCache m
             ? explicitExplode
             : style == "form";
         return (style, explode);
+    }
+
+    // The expanded schema keeps one member of a type union such as ["object", "null"]. The tool input schema lists the
+    // declared union instead, so that it accepts the same values as the parameter (an object, or an explicit null).
+    private static object KeepTypeUnion(OpenApiSchemaExpander expander, object expanded, JsonElement schema)
+    {
+        if (expanded is Dictionary<string, object> dict && dict.ContainsKey("type") &&
+            expander.TypeUnion(schema) is { } union)
+            dict["type"] = union;
+
+        return expanded;
     }
 
     private static object CopyDescriptionFromParameter(object expanded, JsonElement param)
