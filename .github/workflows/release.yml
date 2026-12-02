@@ -155,9 +155,9 @@ jobs:
           source_sha: ${{ env.RELEASE_SHA }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '26.13.0'
+          node-version: '26.13.1'
           registry-url: https://registry.npmjs.org
-      - run: npm install --global --ignore-scripts npm@11.21.0
+      - run: npm install --global --ignore-scripts npm@12.2.3
       - id: existing
         run: python3 .bin/release.py registry-status
       - name: Publish original npm tarball with a temporary dist-tag
@@ -271,9 +271,9 @@ jobs:
           source_sha: ${{ env.RELEASE_SHA }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '26.13.0'
+          node-version: '26.13.1'
           registry-url: https://registry.npmjs.org
-      - run: npm install --global --ignore-scripts npm@11.21.0
+      - run: npm install --global --ignore-scripts npm@12.2.3
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}

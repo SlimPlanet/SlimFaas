@@ -12,8 +12,8 @@ concurrency:
   queue: max
   cancel-in-progress: false
 env:
-  PNPM_VERSION: '12.18.0'
-  NODE_VERSION: '26.13.0'
+  PNPM_VERSION: '12.21.0'
+  NODE_VERSION: '26.13.1'
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
@@ -24,7 +24,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Set up JDK 17
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: 17
           distribution: 'zulu'
@@ -51,8 +51,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .\.sonar\scanner
-          key: ${{ runner.os }}-sonar-scanner-11.3.0-${{ hashFiles('global.json') }}
-          restore-keys: ${{ runner.os }}-sonar-scanner-11.3.0-
+          key: ${{ runner.os }}-sonar-scanner-12.1.0-${{ hashFiles('global.json') }}
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -63,7 +62,7 @@ jobs:
         shell: powershell
         run: |
           New-Item -Path .\.sonar\scanner -ItemType Directory -Force | Out-Null
-          dotnet tool update dotnet-sonarscanner --version 11.3.0 --tool-path .\.sonar\scanner
+          dotnet tool update dotnet-sonarscanner --version 12.1.0 --tool-path .\.sonar\scanner
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -90,6 +89,8 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.13.9'
       - name: Test Python client with coverage
         shell: powershell
         run: |
@@ -136,7 +137,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet tool install --global dotnet-coverage --version 18.12.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet-coverage collect "dotnet test" -f xml -o "coverage.xml"
+          dotnet build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Keep the WAL and Raft test projects from competing for the same runner during coverage.
+          dotnet-coverage collect "dotnet test --no-build -m:1" -f xml -o "coverage.xml"
           $testExitCode = $LASTEXITCODE
           python .bin/check-sonar-benchmark-boundary.py --project-directory .sonarqube/out --report artifacts/sonar-boundary/submitted-projects.json
           $metadataExitCode = $LASTEXITCODE
@@ -287,9 +291,9 @@ jobs:
           source_sha: ${{ env.RELEASE_SHA }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '26.13.0'
+          node-version: ${{ env.NODE_VERSION }}
           registry-url: https://registry.npmjs.org
-      - run: npm install --global --ignore-scripts npm@11.21.0
+      - run: npm install --global --ignore-scripts npm@12.2.3
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}

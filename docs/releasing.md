@@ -8,7 +8,7 @@ starts the automated build, verification and publication process.
 
 This process applies after the migration is activated. Historical releases and
 tags remain available, but do not retroactively acquire signatures or SBOMs.
-The migration starts at the published version `0.89.0` and preserves the existing
+The migration starts at the published version `0.89.2` and preserves the existing
 changelog. New tags are `X.Y.Z`, without a `v` prefix.
 
 ## Daily use
@@ -127,7 +127,7 @@ does not establish registry trust.
    publication jobs are called from `main.yml`. Restrict trust
    to `main` where the registry exposes that setting. For npm, explicitly permit
    direct publishing for the `npm` identities and dist-tag operations for the
-   `release` identities (npm CLI 11.21.0 is pinned). Set `NUGET_USER` to the NuGet
+   `release` identities (npm CLI 12.2.3 is pinned). Set `NUGET_USER` to the NuGet
    account that owns the trusted publishing policy. No npm, PyPI or NuGet API key
    is read by these workflows. See the official [npm](https://docs.npmjs.com/trusted-publishers/),
    [PyPI](https://docs.pypi.org/trusted-publishers/adding-a-publisher/), and
@@ -191,13 +191,13 @@ python3 .bin/test-release.py
 python3 .bin/install-release-tools.py actionlint
 artifacts/release-tools/actionlint
 dotnet test
-python3 .bin/build-release.py packages --version 0.89.0 --sha "$(git rev-parse HEAD)"
+python3 .bin/build-release.py packages --version "$(cat version.txt)" --sha "$(git rev-parse HEAD)"
 python3 .bin/build-release.py native --product SlimFaas --rid osx-arm64 \
-  --version 0.89.0 --sha "$(git rev-parse HEAD)"
+  --version "$(cat version.txt)" --sha "$(git rev-parse HEAD)"
 ```
 
 Use the current `version.txt` and host RID. Package building requires Node 26,
-pnpm 12.18.0, .NET 11, Python 3.12+ and uv 0.9.0. Preview stamping changes package
+pnpm 12.21.0, .NET 11, Python 3.12+ and uv 0.13.9. Preview stamping changes package
 metadata only in the build checkout; run preview builds in a disposable checkout.
 The native bundle test runs the runtime, functions and jobs with an empty PATH.
 On a source checkout, also validate `slimfaas.local.yaml`, run `local up`, and call
