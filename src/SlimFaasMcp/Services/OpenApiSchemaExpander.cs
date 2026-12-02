@@ -417,6 +417,19 @@ public class OpenApiSchemaExpander(JsonElement root, int maxDepth = 64)
         return members.Length > 1 ? members : null;
     }
 
+    /// <summary>
+    /// The enum values of the schema as declared, following local $ref, or null when it has none. ExpandSchema turns
+    /// them into strings and drops null.
+    /// </summary>
+    public object[]? DeclaredEnum(JsonElement schema)
+    {
+        if (FollowRefs(schema, 0) is not { ValueKind: JsonValueKind.Object } target ||
+            !target.TryGetProperty("enum", out var values) || values.ValueKind != JsonValueKind.Array)
+            return null;
+
+        return values.EnumerateArray().Select(value => (object)value.Clone()).ToArray();
+    }
+
     // The schema a chain of local $ref leads to, or null when a reference cannot be resolved or the chain is too deep.
     private JsonElement? FollowRefs(JsonElement schema, int depth)
     {

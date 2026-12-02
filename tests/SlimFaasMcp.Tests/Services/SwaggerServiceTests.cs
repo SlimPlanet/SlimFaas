@@ -352,6 +352,64 @@ paths:
     }
 
     [Theory]
+    [InlineData("""{ "type": ["object", "null"], "anyOf": [ { "required": ["city"] }, { "required": ["zip"] } ] }""", "anyOf")]
+    [InlineData("""{ "type": ["object", "null"], "oneOf": [ { "required": ["city"] }, { "required": ["zip"] } ] }""", "oneOf")]
+    [InlineData("""{ "$ref": "#/components/schemas/Address" }""", "anyOf")]
+    public void ParseEndpoints_Lists_Type_Union_Next_To_A_Combinator(string schema, string combinator)
+    {
+        var (svc, _) = Create();
+        using var doc = JsonDocument.Parse($$"""
+            {
+              "openapi": "3.1.0",
+              "paths": { "/places": { "get": {
+                "parameters": [
+                  { "name": "address", "in": "query",
+                    "content": { "application/json": { "schema": {{schema}} } } }
+                ]
+              } } },
+              "components": { "schemas": {
+                "Address": { "type": ["object", "null"], "anyOf": [ { "required": ["city"] }, { "required": ["zip"] } ] }
+              } }
+            }
+            """);
+
+        var parameters = svc.ParseEndpoints(doc).Single().Parameters!;
+
+        // The branches only constrain objects, so without the union the listed schema would accept any string.
+        var address = McpTool.GenerateInputSchema(parameters)["properties"]!["address"]!;
+        Assert.Equal(new[] { "object", "null" }, TypeMembers(address));
+        Assert.Equal(new[] { "city", "zip" },
+            address[combinator]!.AsArray().Select(branch => branch!["required"]![0]!.GetValue<string>()));
+    }
+
+    [Theory]
+    [InlineData("""{ "type": ["string", "null"], "enum": ["park", null] }""")]
+    [InlineData("""{ "$ref": "#/components/schemas/Category" }""")]
+    public void ParseEndpoints_Keeps_Null_In_Enum_Of_Type_Union(string schema)
+    {
+        var (svc, _) = Create();
+        using var doc = JsonDocument.Parse($$"""
+            {
+              "openapi": "3.1.0",
+              "paths": { "/places": { "get": {
+                "parameters": [
+                  { "name": "category", "in": "query",
+                    "content": { "application/json": { "schema": {{schema}} } } }
+                ]
+              } } },
+              "components": { "schemas": { "Category": { "type": ["string", "null"], "enum": ["park", null] } } }
+            }
+            """);
+
+        var parameters = svc.ParseEndpoints(doc).Single().Parameters!;
+
+        // An explicit null is sent as category=null, so the listed enum keeps it next to the union.
+        var category = McpTool.GenerateInputSchema(parameters)["properties"]!["category"]!;
+        Assert.Equal(new[] { "string", "null" }, TypeMembers(category));
+        Assert.Equal(new[] { "park", null }, category["enum"]!.AsArray().Select(value => value?.GetValue<string>()));
+    }
+
+    [Theory]
     [InlineData("true")]
     [InlineData("false")]
     public void ParseEndpoints_Handles_Boolean_Schema_In_Query_Parameters(string schema)

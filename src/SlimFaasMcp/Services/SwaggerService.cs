@@ -425,13 +425,17 @@ public class SwaggerService(IHttpClientFactory httpClientFactory, IMemoryCache m
         return (style, explode);
     }
 
-    // The expanded schema keeps one member of a type union such as ["object", "null"]. The tool input schema lists the
-    // declared union instead, so that it accepts the same values as the parameter (an object, or an explicit null).
+    // The expanded schema keeps one member of a type union such as ["object", "null"], or no type at all next to anyOf,
+    // oneOf or allOf, and drops null from its enum. The tool input schema lists the declared union and enum values
+    // instead, so that it accepts the same values as the parameter (an object, or an explicit null).
     private static object KeepTypeUnion(OpenApiSchemaExpander expander, object expanded, JsonElement schema)
     {
-        if (expanded is Dictionary<string, object> dict && dict.ContainsKey("type") &&
-            expander.TypeUnion(schema) is { } union)
-            dict["type"] = union;
+        if (expanded is not Dictionary<string, object> dict || expander.TypeUnion(schema) is not { } union)
+            return expanded;
+
+        dict["type"] = union;
+        if (expander.DeclaredEnum(schema) is { } values)
+            dict["enum"] = values;
 
         return expanded;
     }
