@@ -205,7 +205,7 @@ def registry_files(directory, manifest, require_all=False):
 
 
 def image_digest(reference):
-    result = subprocess.run(["regctl", "image", "digest", reference], text=True, capture_output=True, check=False)
+    result = subprocess.run(["regctl", "image", "digest", "--", reference], text=True, capture_output=True, check=False)
     if result.returncode == 0:
         return result.stdout.strip()
     # Authentication failures and transient errors must never be treated as absence.

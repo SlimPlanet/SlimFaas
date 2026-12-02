@@ -98,7 +98,7 @@ class Inventory(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.directory = Path(self.temporary.name)
+        self.directory = Path(self.temporary.name).resolve()
         self.catalog = patch.object(lib, "products", return_value=PRODUCTS)
         self.catalog.start()
         self.addCleanup(self.catalog.stop)
@@ -111,6 +111,34 @@ class Inventory(unittest.TestCase):
 
     def test_complete_candidate(self):
         self.assertEqual(lib.verify_inventory(self.directory, VERSION, SOURCE), self.manifest)
+
+    def test_validation_candidate_requires_explicit_permission(self):
+        manifest = lib.make_inventory(self.directory, VERSION, SOURCE, "validate")
+        with self.assertRaisesRegex(ValueError, "channel mismatch"):
+            lib.verify_inventory(self.directory, VERSION, SOURCE)
+        self.assertEqual(lib.verify_inventory(self.directory, VERSION, SOURCE, allow_validate=True), manifest)
+
+    def test_rejects_mismatched_image_metadata_before_using_it(self):
+        replacements = (("name", "axaguildev/other", "image set"),
+                        ("file", "other.oci.tar", "image filename"),
+                        ("digest", "sha256:" + "b" * 64, "OCI digest"))
+        for field, replacement, error in replacements:
+            with self.subTest(field=field):
+                original = self.manifest["images"][0]
+                manifest = {**self.manifest, "images": [{**original, field: replacement}]}
+                metadata = self.directory / "release.json"
+                lib.write_json(metadata, manifest)
+                sums = {item["name"]: item["sha256"] for item in manifest["files"]}
+                sums[metadata.name] = lib.sha256(metadata)
+                (self.directory / "SHA256SUMS").write_text(
+                    "".join(f"{digest}  {name}\n" for name, digest in sorted(sums.items())))
+                with patch.object(lib, "oci_identity", wraps=lib.oci_identity) as identity:
+                    with self.assertRaisesRegex(ValueError, error):
+                        lib.verify_inventory(self.directory, VERSION, SOURCE)
+                    if field == "digest":
+                        identity.assert_called_once_with(self.directory / original["file"])
+                    else:
+                        identity.assert_not_called()
 
     def test_missing_or_corrupt_artifact_is_fatal(self):
         path = self.directory / "SlimFaas-linux-x64.zip"
@@ -291,6 +319,15 @@ class CollisionAndResume(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "collision"):
                 release.finalize(Path("unused"), {})
             command.assert_not_called()
+
+    def test_queries_registry_digest_with_a_positional_reference(self):
+        reference = f"axaguildev/slimfaas:{VERSION}"
+        digest = "sha256:" + "a" * 64
+        result = subprocess.CompletedProcess(args=[], returncode=0, stdout=digest + "\n")
+        with patch.object(release.subprocess, "run", return_value=result) as command:
+            self.assertEqual(release.image_digest(reference), digest)
+        command.assert_called_once_with(["regctl", "image", "digest", "--", reference],
+                                        text=True, capture_output=True, check=False)
 
     def test_historical_v_tag_cannot_replace_canonical_tag(self):
         with patch.object(release, "run", return_value="b" * 40) as command:

@@ -278,7 +278,9 @@ def verify_inventory(directory, version, source_sha, allow_validate=False):
     if manifest["version"] != version or manifest["source_sha"] != source_sha:
         raise ValueError("Release version or source SHA mismatch")
     channel = version_parts(version)[3] or "stable"
-    if manifest["channel"] != channel and not (allow_validate and manifest["channel"] == "validate"):
+    if allow_validate and manifest["channel"] == "validate":
+        channel = "validate"
+    elif manifest["channel"] != channel:
         raise ValueError("Release channel mismatch")
     expected = set(payload_names(version))
     names = [item["name"] for item in manifest["files"]]
@@ -301,13 +303,20 @@ def verify_inventory(directory, version, source_sha, allow_validate=False):
     actual = {p.name for p in directory.iterdir()}
     if actual - set(names) - SIGNATURE_FILES - {"release.json"}:
         raise ValueError("Unlisted files in release candidate")
-    wanted_images = {"axaguildev/" + x["name"]: x for x in products()["images"]}
-    if len(manifest["images"]) != len(wanted_images) or {image["name"] for image in manifest["images"]} != set(wanted_images):
+    wanted_images = {"axaguildev/" + item["name"]: item["name"] + ".oci.tar" for item in products()["images"]}
+    declared_images = {image["name"]: image for image in manifest["images"]}
+    if len(manifest["images"]) != len(wanted_images) or declared_images.keys() != wanted_images.keys():
         raise ValueError("Release image set mismatch")
-    for image in manifest["images"]:
-        wanted = wanted_images[image["name"]]
-        if image["file"] != wanted["name"] + ".oci.tar":
+    images = []
+    for name, filename in wanted_images.items():
+        declared = declared_images[name]
+        if declared["file"] != filename:
             raise ValueError("Release image filename mismatch")
-        if oci_identity(directory / image["file"])[0] != image["digest"]:
+        digest, _ = oci_identity(directory / filename)
+        if digest != declared["digest"]:
             raise ValueError("Release OCI digest mismatch")
-    return manifest
+        images.append({"name": name, "file": filename, "digest": digest})
+    # Give publication commands the catalog names and verified release inputs.
+    return {"schema": 1, "repository": REPOSITORY, "version": version,
+            "source_sha": source_sha, "channel": channel, "images": images,
+            "run_id": manifest["run_id"], "files": manifest["files"]}
