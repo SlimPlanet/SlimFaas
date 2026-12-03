@@ -33,8 +33,10 @@ builder.Services.AddSwaggerGen(options =>
         options.IncludeXmlComments(xmlPath, includeControllerXmlComments: true);
     }
 
-    // Optional: nicer schema ids for records
-    options.CustomSchemaIds(t => t.FullName!.Replace("+", ".", StringComparison.Ordinal));
+    // Keep the published schema IDs for the calculator's request and response.
+    options.CustomSchemaIds(type => type == typeof(CalculationRequest) || type == typeof(CalculationResult)
+        ? type.Name
+        : type.FullName!.Replace("+", ".", StringComparison.Ordinal));
 });
 
 var app = builder.Build();
