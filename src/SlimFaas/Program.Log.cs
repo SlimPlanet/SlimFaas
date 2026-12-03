@@ -1,4 +1,7 @@
 // LogTool: [LoggerMessage] definitions for Program.cs (#358, phase 3).
+
+namespace SlimFaas;
+
 internal static partial class ProgramLog
 {
     [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Information, Message = "SlimData command protocol {Protocol}, assembly {AssemblyVersion}")]

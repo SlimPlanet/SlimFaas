@@ -39,6 +39,11 @@ jobs:
           name: dashboard-coverage
           path: artifacts/dashboard-coverage
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-file-cache-coverage
+          path: artifacts/sonar-boundary
+
       - name: Cache SonarCloud packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -134,7 +139,7 @@ jobs:
           }
           $coverageReports = @((Get-Item src/SlimFaasPlanetSaver/coverage/lcov.info).FullName) + $dashboardReports.FullName -join ','
           $localCoverageReport = 'artifacts/sonar-boundary/managed-local-coverage.xml'
-          .\.sonar\scanner\dotnet-sonarscanner begin /k:"SlimPlanet_SlimFaas" /o:"slimplanet" /d:sonar.token="$env:SONAR_TOKEN" /d:sonar.host.url="https://sonarcloud.io" /d:sonar.qualitygate.wait=true /d:sonar.exclusions="$benchmarkExclusions" /d:sonar.test.exclusions="$benchmarkExclusions" /d:sonar.typescript.tsconfigPaths="$typescriptConfigurations" /d:sonar.cs.vscoveragexml.reportsPaths="coverage.xml,$localCoverageReport" /d:sonar.coverageReportPaths="python-client-coverage.xml" /d:sonar.coverage.exclusions="samples/**/*,benchmarks/**/*,demo/**/*,docs/reliability/*/scripts/*.py,src/SlimFaasPlanetSaver/coverage/**/*,src/SlimFaasSite/**/*,.bin/**/*,client/python/**/tests/**/*" /d:sonar.javascript.lcov.reportPaths="$coverageReports" /d:sonar.javascript.file.suffixes="js,jsx"
+          .\.sonar\scanner\dotnet-sonarscanner begin /k:"SlimPlanet_SlimFaas" /o:"slimplanet" /d:sonar.token="$env:SONAR_TOKEN" /d:sonar.host.url="https://sonarcloud.io" /d:sonar.qualitygate.wait=true /d:sonar.exclusions="$benchmarkExclusions" /d:sonar.test.exclusions="$benchmarkExclusions" /d:sonar.typescript.tsconfigPaths="$typescriptConfigurations" /d:sonar.cs.vscoveragexml.reportsPaths="coverage.xml,$localCoverageReport" /d:sonar.coverageReportPaths="python-client-coverage.xml,artifacts/sonar-boundary/linux-file-cache-coverage.xml" /d:sonar.coverage.exclusions="samples/**/*,benchmarks/**/*,demo/**/*,docs/reliability/*/scripts/*.py,src/SlimFaasPlanetSaver/coverage/**/*,src/SlimFaasSite/**/*,.bin/**/*,client/python/**/tests/**/*" /d:sonar.javascript.lcov.reportPaths="$coverageReports" /d:sonar.javascript.file.suffixes="js,jsx"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet tool install --global dotnet-coverage --version 18.12.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

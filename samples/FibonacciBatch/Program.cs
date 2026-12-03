@@ -1,4 +1,5 @@
 ﻿
+using FibonacciBatch;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -388,17 +389,4 @@ static (string Name, FunctionVisibility? Visibility) ParseSubscription(string to
     return parts.Length == 2 && Enum.TryParse<FunctionVisibility>(parts[0], ignoreCase: true, out var visibility)
         ? (parts[1], visibility)
         : (token, null);
-}
-
-internal static class Fibonacci
-{
-    public static int Run(int i)
-    {
-        if (i <= 2)
-        {
-            return 1;
-        }
-
-        return Run(i - 1) + Run(i - 2);
-    }
 }

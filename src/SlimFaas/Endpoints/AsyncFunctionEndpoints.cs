@@ -131,7 +131,7 @@ public static class AsyncFunctionEndpoints
             context,
             context.Request,
             functionName,
-            functionPath ?? "",
+            functionPath,
             bodyOffloadThresholdBytes: options.Value.AsyncBodyOffloadThresholdBytes,
             queueElementId: queueElementId,
             fileSync: fileSync,

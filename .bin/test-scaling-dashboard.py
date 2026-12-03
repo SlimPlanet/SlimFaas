@@ -48,7 +48,8 @@ def main():
                         raise RuntimeError(state["Error"])
                     if state.get("Status") != "Live":
                         continue
-                    assert state["Function"] == args.function
+                    if state.get("Function") != args.function:
+                        raise RuntimeError(f"Expected a frame for {args.function!r}, received {state.get('Function')!r}")
                     with lock:
                         frames.append({"viewer": index, "session": state["Session"], "time": state["ServerTimeMs"]})
                     ready[index].set()

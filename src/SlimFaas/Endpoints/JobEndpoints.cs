@@ -74,7 +74,7 @@ public static partial class JobEndpoints
         }
 
         CreateJob? createJob = await context.Request.ReadFromJsonAsync(
-            CreateJobSerializerContext.Default.CreateJob);
+            CreateJobSerializerContext.Default.CreateJob, context.RequestAborted);
 
         if (createJob == null)
         {

@@ -61,6 +61,18 @@ jobs:
         run: |
           dotnet test --collect "Code Coverage;Format=cobertura" --verbosity normal
 
+      - name: Export Linux file cache coverage for Sonar
+        run: |
+          dotnet test tests/SlimData.Tests/SlimData.Tests.csproj --no-build \
+            --filter 'FullyQualifiedName~DiskFileRepositoryCacheTests' \
+            --collect 'Code Coverage;Format=Xml' --results-directory artifacts/linux-coverage/results
+          python .bin/export-sonar-linux-coverage.py artifacts/linux-coverage/results artifacts/linux-coverage/linux-file-cache-coverage.xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-file-cache-coverage
+          path: artifacts/linux-coverage/linux-file-cache-coverage.xml
+          if-no-files-found: error
+
       - name: ReportGenerator
         uses: danielpalme/ReportGenerator-GitHub-Action@5f3701a41d14548c9b8e575a5c235230e515cbc0 # 5.6.0
         with:

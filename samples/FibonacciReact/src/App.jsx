@@ -144,6 +144,9 @@ function Main({ url }) {
                 })
                 .finally(() => {
                     setInterval(true);
+                })
+                .catch((error) => {
+                    console.warn('Unable to refresh function status.', error);
                 });
         }
     }, 100);

@@ -184,6 +184,8 @@ def verify_scan(scan_directory):
         raise ValueError("Scanner did not parse the managed local smoke coverage report")
     if "python-client-coverage.xml" not in log or "Imported coverage data for" not in log:
         raise ValueError("Scanner did not confirm the Python SDK coverage report")
+    if "linux-file-cache-coverage.xml" not in log:
+        raise ValueError("Scanner did not parse the Linux file cache coverage report")
     return {"task": result, "scope": scope, "submitted_projects": projects, "analyzed_files": sorted(paths),
             "main_files": sorted(main_paths), "coverage": coverage}
 
