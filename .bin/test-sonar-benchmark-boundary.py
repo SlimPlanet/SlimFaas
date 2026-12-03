@@ -57,6 +57,37 @@ class AnalysisBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "classified as test"):
             boundary.check_indexed(boundary.SENTINELS, boundary.patterns(), boundary.SENTINELS[1:])
 
+    def test_managed_local_report_counts_distinct_hits_from_runtime_module(self):
+        xml = r"""<results><modules><module name="SlimFaas.dll">
+          <functions><function><ranges>
+            <range source_id="0" start_line="38" covered="yes" />
+            <range source_id="0" start_line="38" covered="partial" />
+            <range source_id="1" start_line="34" covered="partial" />
+            <range source_id="1" start_line="35" covered="no" />
+          </ranges></function></functions>
+          <source_files>
+            <source_file id="0" path="D:\checkout\src\SlimFaas\Program.cs" />
+            <source_file id="1" path="/_/src/SlimFaas/Local/LocalSupervisor.cs" />
+          </source_files>
+        </module></modules></results>"""
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / "coverage.xml"
+            report.write_text(xml, encoding="utf-8")
+            self.assertEqual(dict.fromkeys(boundary.MANAGED_LOCAL_SOURCES, 1),
+                             boundary.check_managed_local_coverage(report))
+
+            report.write_text(xml.replace('start_line="34" covered="partial"',
+                                          'start_line="34" covered="no"'), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "LocalSupervisor.cs"):
+                boundary.check_managed_local_coverage(report)
+
+    def test_managed_local_report_rejects_empty_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = Path(temporary) / "coverage.xml"
+            report.write_text("<results />", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Program.cs"):
+                boundary.check_managed_local_coverage(report)
+
     def test_submitted_metadata_requires_every_product_and_rejects_test_classification(self):
         projects = ["src/SlimFaas/SlimFaas.csproj", "src/SlimData/SlimData.csproj",
                     "src/SlimFaasMcp/SlimFaasMcp.csproj", "src/SlimFaasKafka/SlimFaasKafka.csproj",
