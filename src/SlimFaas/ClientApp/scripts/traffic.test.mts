@@ -244,6 +244,15 @@ test('peer WebSocket queue dispatches retain their queue even without a local qu
   assert.deepEqual(observedQueues([{ Name: 'remote-ws', Length: 0 }], [e]), []);
 });
 
+test('observed replicas and queues are displayed in locale order', () => {
+  const activity = [
+    event('first', { Target: 'observed', TargetPod: 'zebra', QueueName: 'zebra' }),
+    event('second', { Target: 'observed', TargetPod: 'éclair', QueueName: 'éclair' }),
+  ];
+  assert.deepEqual(observedFunctions([], activity), [{ name: 'observed', replicas: ['éclair', 'zebra'] }]);
+  assert.deepEqual(observedQueues([], activity), ['éclair', 'zebra']);
+});
+
 test('job queues stay apart from a same-named function and deliver dequeued executions to the job', () => {
   const jobs = [{ ...fixture.jobs[0], QueueLength: 3 }, { ...fixture.jobs[0], Name: 'fibonacci1', RunningJobs: [], QueueLength: 0 }];
   const queues = [...fixture.queues, ...jobQueues(jobs)];

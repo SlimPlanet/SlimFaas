@@ -82,8 +82,9 @@ public sealed partial class SlimPersistentState
         await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
         if (await ApplyAsync(entry, token).ConfigureAwait(false))
         {
+            // Snapshotting owns its lifetime once the log entry has been applied.
             Task<SnapshotPersistence> task = Task.Run(
-                () => CreateSnapshotAsync(entry.Index, entry.Term, _snapshotLifetimeToken));
+                () => CreateSnapshotAsync(entry.Index, entry.Term, _snapshotLifetimeToken), CancellationToken.None);
             if (_snapshottingProcess is not null ||
                 Interlocked.CompareExchange(ref _snapshottingProcess, task, null) is not null)
                 await task.ConfigureAwait(false);

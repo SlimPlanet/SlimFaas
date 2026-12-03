@@ -29,7 +29,6 @@ describe('PlanetSaver Component', () => {
         // Wait for the overlay
         await waitFor(() => screen.getByText('🌳 Starting the environment.... 🌳'));
         expect(screen.getByText('🌳 Starting the environment.... 🌳')).toBeTruthy();
-        screen.debug();
 
         // Switch status to ON
         setAlternateStatusFunctionsBody(alternateStatusFunctionsBodyOn);

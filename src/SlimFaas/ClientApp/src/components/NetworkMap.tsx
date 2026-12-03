@@ -152,7 +152,9 @@ export default function NetworkMap(props: Props) {
       </label>
       <label className="field">Function
         <select className="field__input" value={functionFilter} onChange={event => { setFunctionFilter(event.target.value); setJournalPage(0); }}>
-          <option value="">All functions</option>{[...new Set([...input.functions.map(item => item.Name), ...(input.deadLetters ?? []).map(item => item.Function)])].sort().map(name => <option key={name}>{name}</option>)}
+          <option value="">All functions</option>
+          {[...new Set([...input.functions.map(item => item.Name), ...(input.deadLetters ?? []).map(item => item.Function)])]
+            .sort((a, b) => a.localeCompare(b)).map(name => <option key={name}>{name}</option>)}
         </select>
       </label>
       <label className="field">Animation speed

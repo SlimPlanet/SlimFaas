@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using FibonacciBatch;
 using Xunit;
 
 namespace SlimFaasClient.Tests;

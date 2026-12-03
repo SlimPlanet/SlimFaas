@@ -89,7 +89,7 @@ public static class EventEndpoints
             var lastSetTicks = DateTime.UtcNow.Ticks;
             List<DeploymentInformation> calledFunctions = new();
             CustomRequest customRequest = await FunctionEndpointsHelpers.InitCustomRequest(
-                context, context.Request, "", functionPath);
+                context, context.Request, "", functionPath, ct: context.RequestAborted);
 
             List<Task> tasks = new();
             var queryString = context.Request.QueryString.ToUriComponent();

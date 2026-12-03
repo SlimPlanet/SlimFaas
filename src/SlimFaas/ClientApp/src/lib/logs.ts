@@ -6,9 +6,13 @@ export const LOG_LINES = 10_000;
 export const LOG_BYTES = 8 * 1024 * 1024;
 export const LOG_LINE_BYTES = 16 * 1024;
 const encoder = new TextEncoder();
+const escape = String.fromCharCode(0x1b);
+const bell = String.fromCharCode(0x07);
+const ansiSequence = String.raw`${escape}(?:\][^${bell}${escape}]*(?:${bell}|${escape}\\)|\[[0-?]*[ -/]*[@-~]|[@-_])`;
+const unsafeLogText = new RegExp(String.raw`${ansiSequence}|[\x00-\x08\x0b-\x1f\x7f]`, 'g');
 
 export function cleanLogText(value: string) {
-  return value.replace(/\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])|[\x00-\x08\x0b-\x1f\x7f]/g, '');
+  return value.replace(unsafeLogText, '');
 }
 
 /** The server cursor orders lines within a session; identical text is never a duplicate. */

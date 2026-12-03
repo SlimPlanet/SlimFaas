@@ -225,7 +225,7 @@ export default function ChatPage() {
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                       e.preventDefault();
-                      onSend();
+                      void onSend();
                     }
                   }}
                 />

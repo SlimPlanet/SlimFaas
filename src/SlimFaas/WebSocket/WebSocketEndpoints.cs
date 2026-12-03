@@ -46,7 +46,7 @@ public static class WebSocketEndpoints
         if (!context.WebSockets.IsWebSocketRequest)
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
-            await context.Response.WriteAsync("Expected a WebSocket request.");
+            await context.Response.WriteAsync("Expected a WebSocket request.", context.RequestAborted);
             return;
         }
 
@@ -87,8 +87,8 @@ public static class WebSocketEndpoints
             {
                 await stream.CancelAsync();
                 stream.ResponseChunks.Writer.TryComplete(new OperationCanceledException("WebSocket disconnected"));
-                stream.ResponseStartTcs.TrySetCanceled();
-                stream.ResponseEndTcs.TrySetCanceled();
+                stream.ResponseStartTcs.TrySetCanceled(CancellationToken.None);
+                stream.ResponseEndTcs.TrySetCanceled(CancellationToken.None);
             }
             connection.PendingSyncStreams.Clear();
         }

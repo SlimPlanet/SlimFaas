@@ -390,7 +390,8 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
                     operation,
                     enqueueOptions: latencySensitive && _queueLowLatencyEnabled
                         ? new AdaptiveBatchEnqueueOptions(_queueMutationMaxWait)
-                        : default)
+                        : default,
+                    cancellationToken: CancellationToken.None)
                 .ConfigureAwait(false);
         }
         finally
@@ -684,8 +685,8 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
         IList<CountType> countTypes,
         int maximum)
     {
-        await GetAndWaitForLeader().ConfigureAwait(false);
-        await WaitForLocalApplyAsync().ConfigureAwait(false);
+        await GetAndWaitForLeader(CancellationToken.None).ConfigureAwait(false);
+        await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
         if (!data.Queues.TryGetValue(key, out var value) ||
@@ -721,8 +722,8 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
         IList<CountType> countTypes,
         int maximum)
     {
-        await GetAndWaitForLeader().ConfigureAwait(false);
-        await WaitForLocalApplyAsync().ConfigureAwait(false);
+        await GetAndWaitForLeader(CancellationToken.None).ConfigureAwait(false);
+        await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
         if (!data.Queues.TryGetValue(key, out var value) ||
@@ -770,8 +771,8 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
 
     private async Task<QueueDispatchState> DoGetQueueDispatchStateAsync(string key)
     {
-        await GetAndWaitForLeader().ConfigureAwait(false);
-        await WaitForLocalApplyAsync().ConfigureAwait(false);
+        await GetAndWaitForLeader(CancellationToken.None).ConfigureAwait(false);
+        await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
         if (!data.Queues.TryGetValue(key, out var queue) || queue.IsDefaultOrEmpty)

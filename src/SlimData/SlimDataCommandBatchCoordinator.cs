@@ -61,7 +61,8 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
             FullMode = BoundedChannelFullMode.Wait,
             AllowSynchronousContinuations = false
         });
-        _worker = Task.Run(ProcessAsync);
+        // The worker outlives each leadership term and stops with the channel.
+        _worker = Task.Run(ProcessAsync, CancellationToken.None);
     }
 
     public async Task<SlimDataCommandBatchResponse> EnqueueAsync(

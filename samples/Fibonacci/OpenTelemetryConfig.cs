@@ -1,3 +1,5 @@
+namespace FibonacciSample;
+
 public class OpenTelemetryConfig
 {
     public bool Enable { get; set; }

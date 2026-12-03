@@ -3,6 +3,8 @@ using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 
+namespace FibonacciSample;
+
 public static class OpenTelemetryExtensions
 {
     public static IServiceCollection AddOpenTelemetry(

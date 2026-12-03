@@ -50,12 +50,14 @@ export function observedFunctions(functions: FunctionStatusDetailed[], events: N
     if (event.TargetPod) replicas.add(event.TargetPod);
     observed.set(event.Target, replicas);
   }
-  return [...observed].sort(([a], [b]) => a.localeCompare(b)).map(([name, replicas]) => ({ name, replicas: [...replicas].sort() }));
+  return [...observed].sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, replicas]) => ({ name, replicas: [...replicas].sort((a, b) => a.localeCompare(b)) }));
 }
 
 export function observedQueues(queues: QueueInfo[], events: NetworkActivityEvent[]): string[] {
   const known = new Set(queues.map(queue => queue.Name));
-  return [...new Set(events.flatMap(event => event.QueueName && !known.has(event.QueueName) ? [event.QueueName] : []))].sort();
+  return [...new Set(events.flatMap(event => event.QueueName && !known.has(event.QueueName) ? [event.QueueName] : []))]
+    .sort((a, b) => a.localeCompare(b));
 }
 
 export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConfigurationStatus[], queues: QueueInfo[], slimNodes: SlimFaasNodeInfo[], observed: ObservedFunction[] = [], unknownQueues: string[] = [], deadLetters: DeadLetterSummary[] = [], streams: StreamSummary[] = [], dataSummary: DataSummary | null = null): Topology {

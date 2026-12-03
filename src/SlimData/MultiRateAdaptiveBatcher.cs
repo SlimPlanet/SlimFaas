@@ -277,7 +277,7 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
         _workerRunning = true;
         // Always enter the loop, even if disposal wins before Task.Run starts it:
         // its finally block owns completion of every admitted command.
-        _loopTask = Task.Run(() => LoopAsync(_disposeCts.Token));
+        _loopTask = Task.Run(() => LoopAsync(_disposeCts.Token), CancellationToken.None);
     }
 
     private async Task LoopAsync(CancellationToken cancellationToken)
