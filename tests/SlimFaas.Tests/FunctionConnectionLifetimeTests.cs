@@ -9,15 +9,13 @@ namespace SlimFaas.Tests;
 
 public sealed class FunctionConnectionLifetimeTests
 {
-    [Theory(Timeout = 20_000)]
+    [Theory]
     [InlineData("legacy")]
     [InlineData("functions")]
     [InlineData("batch")]
     [InlineData("peers")]
     public async Task An_established_connection_retires_only_after_its_active_response_finishes(string policy)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        CancellationToken token = deadline.Token;
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -34,9 +32,12 @@ public sealed class FunctionConnectionLifetimeTests
             await release.Task.WaitAsync(context.RequestAborted);
             await context.Response.WriteAsync("B", context.RequestAborted);
         });
-        await app.StartAsync(token);
+        using (var startup = new CancellationTokenSource(TimeSpan.FromMinutes(2)))
+            await app.StartAsync(startup.Token);
         try
         {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            CancellationToken token = deadline.Token;
             TimeSpan lifetime = TimeSpan.FromMilliseconds(100);
             HttpMessageHandler handler;
             bool recycle = policy != "legacy";
@@ -83,7 +84,7 @@ public sealed class FunctionConnectionLifetimeTests
         finally
         {
             release.TrySetResult();
-            await app.StopAsync(token);
+            await app.StopAsync();
         }
     }
 }

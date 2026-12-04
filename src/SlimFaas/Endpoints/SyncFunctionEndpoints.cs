@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
 using SlimFaas.Jobs;
@@ -303,7 +302,8 @@ public static class SyncFunctionEndpoints
         var function = initialFunction;
 
         var timeout = TimeSpan.FromSeconds(function.Configuration.DefaultSync.HttpTimeout);
-        var sw = Stopwatch.StartNew();
+        var clock = context.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
+        var started = clock.GetTimestamp();
 
         var basePoll = TimeSpan.FromMilliseconds(100);
 
@@ -325,7 +325,7 @@ public static class SyncFunctionEndpoints
                     logger.LogPodReadyIP(pod.Name, pod.Ready, pod.Ip);
                 }
 
-                var remaining = timeout - sw.Elapsed;
+                var remaining = timeout - clock.GetElapsedTime(started);
                 if (remaining <= TimeSpan.Zero)
                 {
                     logger.LogWaitForAnyPodStartedAsyncTimeoutAtteintPour(timeout.TotalSeconds, functionName);
@@ -335,7 +335,7 @@ public static class SyncFunctionEndpoints
                 if (context.RequestAborted.IsCancellationRequested) return function;
 
                 var delay = remaining <= basePoll ? remaining : basePoll;
-                await Task.Delay(delay, context.RequestAborted);
+                await Task.Delay(delay, clock, context.RequestAborted);
             }
         }
         catch (OperationCanceledException)
