@@ -195,14 +195,73 @@ class Inventory(unittest.TestCase):
 
 
 class CollisionAndResume(unittest.TestCase):
+    def test_release_lookup_includes_pending_tags_and_propagates_api_failures(self):
+        for result in (None, {"databaseId": 123, "isDraft": True}, {"databaseId": 123, "isDraft": False}):
+            with self.subTest(result=result), patch.object(release, "gh", return_value={"data": {"repository": {"release": result}}}) as api:
+                self.assertEqual(release.find_release(VERSION), result)
+                endpoint, method, data = api.call_args.args
+                self.assertEqual((endpoint, method), ("graphql", "POST"))
+                self.assertIn("release(tagName: $tag)", data["query"])
+                self.assertEqual(data["variables"], {"owner": "SlimPlanet", "name": "SlimFaas", "tag": VERSION})
+        with patch.object(release, "gh", side_effect=subprocess.CalledProcessError(1, "gh")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.find_release(VERSION)
+
+    def test_stage_uploads_to_the_draft_returned_by_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            asset = directory / "release.json"
+            asset.write_text("{}")
+            with patch.object(release, "source_on_main"), patch.object(release, "find_release", return_value=None), \
+                    patch.object(release, "gh", side_effect=[[], {}, {"draft": True, "assets": []}]) as api, \
+                    patch.object(release, "run") as command:
+                release.save_draft(directory, VERSION, SOURCE)
+            endpoint, method, data = api.call_args.args
+            self.assertEqual((endpoint, method), (f"repos/{lib.REPOSITORY}/releases", "POST"))
+            self.assertEqual((data["tag_name"], data["target_commitish"], data["draft"]), (VERSION, SOURCE, True))
+            command.assert_called_once_with("gh", "release", "upload", VERSION, asset, "--repo", lib.REPOSITORY)
+
+    def test_stage_compares_existing_draft_assets_by_id(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        asset = directory / "release.json"
+        existing = {"draft": True, "assets": [{"name": asset.name}]}
+
+        def download_asset(*args):
+            if args[:3] == ("gh", "release", "download"):
+                (Path(args[-1]) / asset.name).write_text("{}")
+
+        for contents in ("{}", "changed"):
+            asset.write_text(contents)
+            with self.subTest(contents=contents), patch.object(release, "source_on_main"), patch.object(release, "check_tag"), \
+                    patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}), \
+                    patch.object(release, "gh", side_effect=[[{"ref": f"refs/tags/{VERSION}"}], existing]) as api, \
+                    patch.object(release, "run", side_effect=download_asset) as command:
+                if contents == "{}":
+                    release.save_draft(directory, VERSION, SOURCE)
+                else:
+                    with self.assertRaisesRegex(ValueError, "collision"):
+                        release.save_draft(directory, VERSION, SOURCE)
+                self.assertEqual(api.call_args.args, (f"repos/{lib.REPOSITORY}/releases/123",))
+                self.assertEqual([call.args[:3] for call in command.call_args_list],
+                                 [("git", "fetch", "origin"), ("gh", "release", "download")])
+
+    def test_stage_refuses_a_published_release(self):
+        with patch.object(release, "source_on_main"), patch.object(release, "check_tag"), \
+                patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": False}), \
+                patch.object(release, "gh", side_effect=[[{"ref": f"refs/tags/{VERSION}"}], {"draft": False}]), \
+                patch.object(release, "run") as command:
+            with self.assertRaisesRegex(ValueError, "published release"):
+                release.save_draft(Path("unused"), VERSION, SOURCE)
+            command.assert_called_once_with("git", "fetch", "origin", "tag", VERSION)
+
     def test_only_the_source_run_selects_an_existing_stable_draft(self):
         version = "0.85.0"
         for state, tag_sha, expected in ((True, SOURCE, True), (True, "b" * 40, False),
                                          (False, SOURCE, False), (None, SOURCE, False)):
-            releases = [] if state is None else [{"tag_name": version, "draft": state}]
+            metadata = None if state is None else {"databaseId": 123, "isDraft": state}
             with self.subTest(draft=state, tag_sha=tag_sha), \
                     patch.object(release, "check_metadata", return_value=version), \
-                    patch.object(release, "gh", return_value=releases), \
+                    patch.object(release, "find_release", return_value=metadata), \
                     patch.object(release, "remote_tag_commit", return_value=tag_sha), \
                     patch.object(release, "emit") as emit:
                 release.stable_candidate(SOURCE)
@@ -308,6 +367,18 @@ class CollisionAndResume(unittest.TestCase):
                 release.resume_run({"run_id": "123", "source_sha": SOURCE})
             self.assertEqual(command.call_count, 1)
 
+    def test_resume_reads_the_manifest_of_a_draft(self):
+        def download_manifest(*args):
+            (Path(args[-1]) / "release.json").write_text(json.dumps({
+                "version": VERSION, "repository": lib.REPOSITORY, "source_sha": SOURCE}))
+
+        with patch.dict(os.environ, GITHUB_SHA=SOURCE, GITHUB_REPOSITORY=lib.REPOSITORY, GITHUB_REF="refs/heads/main", RELEASES_ENABLED="true"), \
+                patch.object(release, "source_on_main"), patch.object(release, "check_tag"), \
+                patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}), \
+                patch.object(release, "run", side_effect=download_manifest), patch.object(release, "emit") as emit:
+            release.prepare("resume", VERSION)
+        emit.assert_called_once_with(version=VERSION, source_sha=SOURCE, channel="alpha", resume=True, published=False)
+
     def test_preview_cannot_run_from_fork_or_branch(self):
         for repository, ref in [("someone/SlimFaas", "refs/heads/main"), (lib.REPOSITORY, "refs/heads/topic")]:
             with patch.dict(os.environ, GITHUB_SHA=SOURCE, GITHUB_REPOSITORY=repository, GITHUB_REF=ref, RELEASES_ENABLED="true"):
@@ -319,6 +390,15 @@ class CollisionAndResume(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "collision"):
                 release.finalize(Path("unused"), {})
             command.assert_not_called()
+
+    def test_finalize_publishes_the_staged_alpha_after_promoting_its_channel(self):
+        manifest = {"version": VERSION, "source_sha": SOURCE, "channel": "alpha", "images": []}
+        with patch.object(release, "registry_files"), patch.object(release, "check_remote_tag"), \
+                patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}), \
+                patch.object(release, "run", side_effect=[None, json.dumps({"alpha": VERSION}), None]) as command:
+            release.finalize(Path("unused"), manifest)
+        self.assertEqual(command.call_args.args, ("gh", "release", "edit", VERSION, "--repo", lib.REPOSITORY,
+                                                  "--draft=false", "--prerelease=true", "--latest=false"))
 
     def test_queries_registry_digest_with_a_positional_reference(self):
         reference = f"axaguildev/slimfaas:{VERSION}"
