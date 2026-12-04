@@ -1,0 +1,41 @@
+# SlimFaas
+
+> SlimFaas runs HTTP functions, jobs and event-driven workloads on Kubernetes, Docker Compose or local processes.
+
+## Overview
+
+- [SlimFaas: The slimmest and simplest Function as a Service](https://slimfaas.dev/index.md): Deploy functions effortlessly with SlimFaas, the ultra-light FaaS platform.
+
+## Start here
+
+- [Get Started with SlimFaas](https://slimfaas.dev/get-started.md): Install SlimFaas and deploy your first functions.
+- [Get Started with Kubernetes](https://slimfaas.dev/get-started/kubernetes.md): Install a three-node SlimFaas cluster and explore the dashboard on Kubernetes.
+- [Get Started in Local](https://slimfaas.dev/get-started/local.md): Run real SlimFaas nodes, functions and jobs as native processes.
+- [Get Started with Docker Compose](https://slimfaas.dev/get-started/docker-compose.md): Explore SlimFaas functions, events, jobs and data with Docker Compose.
+- [Discover SlimFaas Step by Step](https://slimfaas.dev/guided-tour.md): Follow requests, DLQ repair and durable Stream fan-out from cURL or Bruno through the live dashboard.
+
+## Features
+
+- [SlimFaas Functions](https://slimfaas.dev/functions.md): Call synchronous functions and configure shared visibility, dependencies and scaling.
+- [SlimFaas Asynchronous Functions](https://slimfaas.dev/async-functions.md): Durable acceptance, retries, callbacks, and Dead Letter Queue inspection and replay.
+- [SlimFaas Events](https://slimfaas.dev/events.md): Broadcast events to ready HTTP replicas and connected WebSocket clients.
+- [SlimFaas Durable Streams](https://slimfaas.dev/streams.md): Retained events and independent HTTP or WebSocket function consumption.
+- [SlimFaas Jobs](https://slimfaas.dev/jobs.md): Define, schedule, and run one-off SlimFaas jobs.
+- [SlimFaas Data Sets](https://slimfaas.dev/data-sets.md): Store small replicated key-value payloads with optional TTL.
+- [SlimFaas Data Files](https://slimfaas.dev/data-files.md): Ingest, store, and serve temporary binary artifacts.
+- [SlimFaas Clients](https://slimfaas.dev/clients.md): Use the official SlimFaas clients from your applications.
+- [SlimFaas Planet Saver](https://slimfaas.dev/planet-saver.md): Start and monitor function replicas from a JavaScript frontend.
+- [SlimFaas Kafka Connector](https://slimfaas.dev/kafka.md): Wake and scale SlimFaas functions from Kafka topic lag.
+
+## Operate
+
+- [SlimFaas User Interface](https://slimfaas.dev/user-interface.md): Monitor functions, queues, jobs, and real-time messages.
+- [SlimFaas Autoscaling](https://slimfaas.dev/autoscaling.md): Configure scale-to-zero, scale-out, PromQL triggers, and metrics.
+- [SlimFaas OpenTelemetry](https://slimfaas.dev/opentelemetry.md): Configure distributed traces, metrics, and logs for SlimFaas.
+- [SlimFaas Latency and Autoscaling Benchmark](https://slimfaas.dev/benchmarking.md): Measure synchronous proxy overhead, asynchronous delivery, and native-local autoscaling speed.
+
+## Reference
+
+- [SlimFaas API Reference](https://slimfaas.dev/api-reference.md): HTTP routes, response contracts, streaming and internal interfaces.
+- [How SlimFaas Works](https://slimfaas.dev/how-it-works.md): Understand the SlimFaas architecture and request flows.
+- [Native Local Development Mode](https://slimfaas.dev/local-mode.md): Run SlimFaas functions, jobs, development processes, and a real local cluster without Kubernetes or Docker.
