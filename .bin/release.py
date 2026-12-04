@@ -16,9 +16,18 @@ from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metada
                          release_directory, verify_inventory, version_parts)
 
 
-def release_metadata(version):
+def find_release(version):
+    """Look up a pending or published tag. REST's by-tag endpoint excludes drafts."""
     version_parts(version)
-    return gh(f"repos/{REPOSITORY}/releases/tags/{version}")
+    owner, name = REPOSITORY.split("/")
+    query = """
+        query($owner: String!, $name: String!, $tag: String!) {
+          repository(owner: $owner, name: $name) {
+            release(tagName: $tag) { databaseId isDraft }
+          }
+        }"""
+    response = gh("graphql", "POST", {"query": query, "variables": {"owner": owner, "name": name, "tag": version}})
+    return response["data"]["repository"]["release"]
 
 
 def source_on_main(source_sha):
@@ -39,7 +48,9 @@ def prepare(mode, tag):
             raise ValueError("Complete release setup, then set RELEASES_ENABLED=true")
         source_on_main(source_sha)
     if mode == "resume":
-        metadata = release_metadata(tag)
+        metadata = find_release(tag)
+        if metadata is None:
+            raise ValueError(f"No release to resume for {tag}")
         with tempfile.TemporaryDirectory() as temporary:
             run("gh", "release", "download", tag, "--repo", REPOSITORY, "--pattern", "release.json", "--dir", temporary)
             manifest = json.loads((Path(temporary) / "release.json").read_text())
@@ -52,7 +63,7 @@ def prepare(mode, tag):
         if channel == "dev":
             raise ValueError("Validation candidates cannot be published")
         check_tag(version, source_sha)
-        emit(version=version, source_sha=source_sha, channel=channel, resume=True, published=not metadata["draft"])
+        emit(version=version, source_sha=source_sha, channel=channel, resume=True, published=not metadata["isDraft"])
         return
     if mode == "stable":
         if tag != current or version_parts(tag)[3]:
@@ -98,12 +109,11 @@ def stable_candidate(source_sha):
     if not SHA.fullmatch(source_sha):
         raise ValueError("A full source SHA is required")
     version = check_metadata()
-    releases = gh(f"repos/{REPOSITORY}/releases?per_page=100")
-    draft = next((item for item in releases if item["tag_name"] == version and item["draft"]), None)
+    release = find_release(version)
     # Release Please reads the live main branch. An earlier queued main run can
     # therefore create the draft for a later release-PR merge. That later run
     # must pick up the draft even when release_created is false on its own call.
-    selected = draft is not None and remote_tag_commit(version) == source_sha
+    selected = release is not None and release["isDraft"] and remote_tag_commit(version) == source_sha
     emit(created=selected, tag=version if selected else "")
 
 
@@ -154,12 +164,16 @@ def save_draft(directory, version, source_sha):
         check_tag(version, source_sha)
     else:
         gh(f"repos/{REPOSITORY}/git/refs", "POST", {"ref": "refs/tags/" + version, "sha": source_sha})
-    releases = gh(f"repos/{REPOSITORY}/releases?per_page=100")
-    metadata = next((release for release in releases if release["tag_name"] == version), None)
-    if metadata is None:
-        run("gh", "release", "create", version, "--repo", REPOSITORY, "--draft", "--target", source_sha,
-            "--title", f"SlimFaas {version}", "--notes", f"Preview built from {source_sha}. See release.json for artifacts and provenance.")
-        metadata = release_metadata(version)
+    endpoint = f"repos/{REPOSITORY}/releases"
+    release = find_release(version)
+    if release is None:
+        metadata = gh(endpoint, "POST", {
+            "tag_name": version, "target_commitish": source_sha, "draft": True,
+            "name": f"SlimFaas {version}",
+            "body": f"Preview built from {source_sha}. See release.json for artifacts and provenance.",
+        })
+    else:
+        metadata = gh(f"{endpoint}/{release['databaseId']}")
     if not metadata["draft"]:
         raise ValueError("Cannot change a published release; use resume to verify its completion")
     existing = {asset["name"] for asset in metadata["assets"]}
@@ -262,6 +276,9 @@ def finalize(directory, manifest):
             raise ValueError("Published image does not match the release manifest")
         verify_image_signature(image)
     check_remote_tag(manifest["version"], manifest["source_sha"])
+    release = find_release(manifest["version"])
+    if release is None:
+        raise ValueError("The staged GitHub release is missing")
     channel = manifest["channel"]
     destination = "latest" if channel == "stable" else channel
     if channel == "stable":
@@ -277,8 +294,7 @@ def finalize(directory, manifest):
         run("regctl", "image", "copy", f"{image['name']}@{image['digest']}", f"{image['name']}:{destination}")
         if image_digest(f"{image['name']}:{destination}") != image["digest"]:
             raise ValueError("Image channel promotion failed")
-    metadata = release_metadata(manifest["version"])
-    if metadata["draft"]:
+    if release["isDraft"]:
         run("gh", "release", "edit", manifest["version"], "--repo", REPOSITORY, "--draft=false",
             f"--prerelease={'false' if channel == 'stable' else 'true'}", f"--latest={'true' if channel == 'stable' else 'false'}")
 

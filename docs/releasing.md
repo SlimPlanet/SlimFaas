@@ -211,8 +211,9 @@ uses the production builders and cryptographic verification in GitHub Actions,
 retaining the signed candidate without creating tags/releases or writing registries.
 Only an explicit alpha can prove the real registry permissions work.
 
-If a publication fails, use **Re-run failed jobs** on the original Actions run.
-Once the draft has been staged, the equivalent manual command is:
+For a transient publication failure, use **Re-run failed jobs** on the original
+Actions run. Once the draft contains the signed candidate, the equivalent manual
+command is:
 
 ```bash
 gh workflow run release.yml --ref main -f mode=resume -f tag=0.85.0-alpha.42
@@ -221,9 +222,16 @@ gh workflow run release.yml --ref main -f mode=resume -f tag=0.85.0-alpha.42
 Resume verifies the draft, reads its signed producer run ID, and requests failed
 jobs of that original run. This preserves its OIDC source SHA; it never starts a
 new build for an already-published candidate. Successful publications are compared
-before being skipped. Different bytes or digests fail closed. Before the draft
-exists, rerun failed jobs directly from Actions. Unsigned artifacts expire after
-7 days, signed candidates after 30 days; staged draft assets persist. Recover
+before being skipped. Different bytes or digests fail closed. If staging stopped
+before uploading the signed candidate, use the original run for a retry.
+
+A rerun always uses the original commit. If staging a preview requires a code
+fix, confirm that the draft is empty and that every registry job was skipped.
+Keep the failed tag and draft for audit. After the fix is merged and CI passes
+on `main`, dispatch a new preview to get a new version.
+
+Unsigned artifacts expire after 7 days and signed candidates after 30 days.
+Staged draft assets persist. Recover
 promptly within GitHub's workflow rerun window. If that window expires, retain
 the failed draft for audit and prepare a new version instead of rebuilding it.
 
