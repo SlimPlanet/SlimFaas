@@ -11,8 +11,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("edition", choices=("educational", "marketing"))
     args = parser.parse_args()
-    editor = HERE / ("marketing/render.py" if args.edition == "marketing" else "render.py")
-    subprocess.run([sys.executable, HERE / "narrate.py", "--mode", args.edition], check=True)
+    if args.edition == "marketing":
+        editor = HERE / "marketing/render.py"
+        mode = "marketing"
+    else:
+        editor = HERE / "render.py"
+        mode = "educational"
+    subprocess.run([sys.executable, HERE / "narrate.py", "--mode", mode], check=True)
     subprocess.run([sys.executable, editor], check=True)
 
 

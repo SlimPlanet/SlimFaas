@@ -76,6 +76,8 @@ startupLogger.LogSlimDataCommandProtocolAssembly(SlimDataCommandProtocol.Current
 // Bind options
 var slimFaasOptions = new SlimFaasOptions();
 configurationRoot.GetSection(SlimFaasOptions.SectionName).Bind(slimFaasOptions);
+if (slimFaasOptions.AllowUnsecureSsl)
+    startupLogger.LogInternalTlsVerificationDisabled();
 
 var slimDataOptions = new SlimDataOptions();
 configurationRoot.GetSection(SlimDataOptions.SectionName).Bind(slimDataOptions);

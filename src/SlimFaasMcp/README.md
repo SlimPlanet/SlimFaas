@@ -2,6 +2,24 @@
 
 SlimFaasMcp exposes OpenAPI operations as MCP tools and forwards tool calls to the HTTP API.
 
+## HTTPS and browser access
+
+SlimFaasMcp uses the same HTTP client for OpenAPI downloads and tool calls. To verify the upstream certificate and hostname, set `UpstreamTls__ValidateServerCertificate=true` or configure the typed section in `appsettings.json`. Install any private issuing CA in the MCP host or container trust store. The compatibility default is `false`; MCP logs a warning at startup when verification is disabled.
+
+For a browser dashboard that needs credentials, configure its exact origin, including its scheme and port. For example:
+
+```json
+{
+  "UpstreamTls": { "ValidateServerCertificate": true },
+  "Cors": {
+    "Origins": [ "https://dashboard.example.com" ],
+    "Credentials": true
+  }
+}
+```
+
+The existing `CORS_ORIGINS` and `CORS_CREDENTIALS` environment variables override the corresponding typed CORS settings. With the shipped production defaults, an empty origins list allows every origin with credentials. Set an explicit list before exposing MCP to browsers. CORS controls browser access; configure authentication at the service or ingress separately.
+
 ## JSON request bodies
 
 An OpenAPI `application/json` request body is represented by the tool's `body` argument. The body's object structure is retained, whether its schema is defined inline or through a `$ref`. An object with one property remains an object.

@@ -26,9 +26,17 @@ spec:
         SlimFaas/TimeoutSecondBeforeSetReplicasMin: "300"
     spec:
       hostname: kafka
+      automountServiceAccountToken: false
       containers:
         - name: kafka
           image: apache/kafka:4.3.2
+          resources:
+            requests:
+              memory: "512Mi"
+              ephemeral-storage: "256Mi"
+            limits:
+              memory: "2Gi"
+              ephemeral-storage: "4Gi"
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 9092
@@ -88,7 +96,8 @@ spec:
             timeoutSeconds: 5
       volumes:
         - name: kafka-data
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: "3Gi"
 ---
 apiVersion: v1
 kind: Service

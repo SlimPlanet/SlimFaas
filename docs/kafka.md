@@ -142,11 +142,13 @@ SlimFaasKafka uses three configuration sections:
 
 | Env Var | Meaning |
 |--------|---------|
-| `SlimFaas__BaseUrl` | URL of the SlimFaas API inside Docker (e.g. `http://slimfaas:30021`) |
+| `SlimFaas__BaseUrl` | URL of the SlimFaas API. For TLS, supply an HTTPS endpoint whose certificate the connector trusts. |
 | `SlimFaas__WakeUpPathTemplate` | Wake endpoint, default: `/functions/{functionName}/wake` |
 | `SlimFaas__HttpTimeoutSeconds` | HTTP timeout |
 
 ---
+
+The Kubernetes demo runs the broker without a service account token. Its memory limit is 2 GiB and its ephemeral storage limit is 4 GiB, including a 3 GiB data volume. Adjust these demo limits for your message retention and workload. The bundled broker and connector use plain HTTP or Kafka networking inside the demo cluster.
 
 ### 3. **SlimFaasKafka Bindings**
 

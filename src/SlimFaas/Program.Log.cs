@@ -4,6 +4,9 @@ namespace SlimFaas;
 
 internal static partial class ProgramLog
 {
+    [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Warning, Message = "SlimFaas:AllowUnsecureSsl is enabled. HTTPS connections to functions and internal SlimFaas services accept untrusted certificates.")]
+    internal static partial void LogInternalTlsVerificationDisabled(this global::Microsoft.Extensions.Logging.ILogger logger);
+
     [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Information, Message = "SlimData command protocol {Protocol}, assembly {AssemblyVersion}")]
     internal static partial void LogSlimDataCommandProtocolAssembly(this global::Microsoft.Extensions.Logging.ILogger logger, string protocol, string assemblyVersion);
 
