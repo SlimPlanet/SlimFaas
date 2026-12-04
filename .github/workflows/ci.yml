@@ -49,6 +49,9 @@ jobs:
       - name: Test Python coverage reporting
         run: python .bin/test-python-client-coverage.py
 
+      - name: Test demo input handling
+        run: python .bin/test-demo-inputs.py
+
       - name: Test Fibonacci container health probe
         run: python .bin/test-fibonacci-healthcheck.py
 

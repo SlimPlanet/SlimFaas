@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -122,7 +123,7 @@ internal static partial class WindowsProcessTree
         };
     }
 
-    private static unsafe List<ProcessTreeEntry> Snapshot()
+    private static List<ProcessTreeEntry> Snapshot()
     {
         nint snapshot = CreateToolhelp32Snapshot(SnapshotProcesses, 0);
         if (snapshot == InvalidHandle)
@@ -131,7 +132,7 @@ internal static partial class WindowsProcessTree
         try
         {
             var entries = new List<ProcessTreeEntry>();
-            var entry = new ProcessEntry { Size = (uint)sizeof(ProcessEntry) };
+            var entry = new ProcessEntry { Size = (uint)Unsafe.SizeOf<ProcessEntry>() };
             if (!Process32FirstW(snapshot, ref entry))
                 throw new Win32Exception();
             do
@@ -152,9 +153,16 @@ internal static partial class WindowsProcessTree
         }
     }
 
+    // The Win32 structure ends with WCHAR szExeFile[MAX_PATH].
+    [InlineArray(260)]
+    private struct ExecutableName
+    {
+        private ushort _first;
+    }
+
     // PROCESSENTRY32W
     [StructLayout(LayoutKind.Sequential)]
-    private unsafe struct ProcessEntry
+    private struct ProcessEntry
     {
         public uint Size;
         public uint Usage;
@@ -165,7 +173,7 @@ internal static partial class WindowsProcessTree
         public uint ParentProcessId;
         public int PriorityClassBase;
         public uint Flags;
-        public fixed char ExeFile[260];
+        public ExecutableName ExeFile;
     }
 
     [LibraryImport("kernel32.dll", SetLastError = true)]

@@ -247,7 +247,7 @@ data:
 
 | Property | Type | Default | Description |
 |-----------|------|--------|-------------|
-| `AllowUnsecureSsl` | `bool` | `false` | Allow unsecure SSL connections |
+| `AllowUnsecureSsl` | `bool` | `false` | Accept untrusted HTTPS certificates for internal function and peer clients. Production validates certificates by default. To use a private CA, install it in the runtime trust store and keep this setting false. This setting does not configure the Raft transport. |
 | `KubernetesSkipTlsVerify` | `bool` | `false` | Skip TLS verification of the Kubernetes API server certificate (unsafe; logs a warning at startup) |
 | `TrustedProxies` | `string[]` | `[]` | Reverse proxies (IPs or proxy-only CIDR networks, never the pod CIDR) allowed to set `X-Forwarded-For`; empty means the header is ignored |
 | `JobsConfiguration` | `string?` | `null` | Jobs configuration in JSON format |

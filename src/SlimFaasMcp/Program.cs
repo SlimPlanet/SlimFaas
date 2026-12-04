@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 using SlimFaasMcp;
 using SlimFaasMcp.Configuration;
 using SlimFaasMcp.Extensions;
@@ -56,12 +57,18 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddOptions<UpstreamTlsOptions>()
+    .BindConfiguration(UpstreamTlsOptions.SectionName)
+    .ValidateOnStart();
 builder.Services.AddHttpClient("InsecureHttpClient")
-                .ConfigurePrimaryHttpMessageHandler(() =>
-                    new HttpClientHandler {
-                        ServerCertificateCustomValidationCallback =
-                            HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-                    });
+    .ConfigurePrimaryHttpMessageHandler(services =>
+    {
+        var tls = services.GetRequiredService<IOptions<UpstreamTlsOptions>>().Value;
+        var handler = new HttpClientHandler();
+        if (!tls.ValidateServerCertificate)
+            handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
+        return handler;
+    });
 
 builder.Services.AddSingleton<ISwaggerService, SwaggerService>();
 builder.Services.AddSingleton<IToolProxyService, ToolProxyService>();
@@ -72,6 +79,8 @@ builder.Services.ConfigureHttpJsonOptions(o =>
     o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default));
 
 var app = builder.Build();
+if (!app.Services.GetRequiredService<IOptions<UpstreamTlsOptions>>().Value.ValidateServerCertificate)
+    app.Logger.LogUpstreamTlsVerificationDisabled();
 
 app.Use((ctx, next) =>
 {
@@ -533,44 +542,26 @@ static Func<string, bool> BuildOriginPredicate(string[] patterns)
     //   http://localhost:*
     //   http*://dev-*.example.local:808*
     //   https://exact.example.com
-    var regs = patterns
-        .Select(p => p.Trim())
-        .Where(p => !string.IsNullOrWhiteSpace(p))
-        .Select(p => new Regex("^" + GlobToRegex(p) + "$", RegexOptions.IgnoreCase | RegexOptions.Compiled))
+    var expressions = Normalize(patterns)
+        .Select(pattern => Regex.Escape(pattern)
+            .Replace(@"\*", ".*", StringComparison.Ordinal)
+            .Replace(@"\?", ".", StringComparison.Ordinal))
+        .Select(expression => new Regex(@"\A" + expression + @"\z",
+            RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)))
         .ToArray();
-
-    if (regs.Length == 0)
-        return _ => false;
 
     return origin =>
     {
         if (string.IsNullOrWhiteSpace(origin)) return false;
-        foreach (var r in regs) if (r.IsMatch(origin)) return true;
-        return false;
-    };
-}
-
-static string GlobToRegex(string pattern)
-{
-    // Échappe les regex chars, puis remplace les jokers glob par des classes regex
-    // *  => .*
-    // ?  => .
-    // On garde : // : // dans l'URL ne posent pas souci car on matche toute la chaîne
-    var special = new HashSet<char> { '.', '$', '^', '{', '[', '(', '|', ')', '+', '\\' };
-    var sb = new System.Text.StringBuilder(pattern.Length * 2);
-    foreach (var ch in pattern)
-    {
-        switch (ch)
+        try
         {
-            case '*': sb.Append(".*"); break;
-            case '?': sb.Append('.');  break;
-            default:
-                if (special.Contains(ch)) sb.Append('\\');
-                sb.Append(ch);
-                break;
+            return Array.Exists(expressions, expression => expression.IsMatch(origin));
         }
-    }
-    return sb.ToString();
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
+    };
 }
 
 static bool HasKnownOutputSchema(System.Text.Json.Nodes.JsonNode? schema)

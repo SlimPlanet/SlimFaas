@@ -23,4 +23,5 @@ COPY --from=build /app/publish .
 COPY samples/Fibonacci/healthcheck.sh ./healthcheck.sh
 EXPOSE 5000
 
+USER $APP_UID
 ENTRYPOINT ["dotnet", "Fibonacci.dll"]

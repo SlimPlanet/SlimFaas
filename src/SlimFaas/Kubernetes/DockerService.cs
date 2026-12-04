@@ -4,8 +4,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
-using System.Net.Security;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1567,95 +1565,6 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
         }
 
         // ------------------ HTTP plumbing (AOT-friendly) ------------------
-
-        private static HttpClient CreateHttpClientForDocker(string? dockerHost, out Uri baseAddress)
-        {
-            // 1) Sources possibles (ordre de priorité)
-            string? candidate =
-                dockerHost
-                ?? Environment.GetEnvironmentVariable("SLIMFAAS_DOCKER_HOST")
-                ?? Environment.GetEnvironmentVariable("DOCKER_HOST");
-
-            // 2) Si on est dans un conteneur Linux et que /var/run/docker.sock existe, on force le socket Unix
-            if (OperatingSystem.IsLinux() && File.Exists("/var/run/docker.sock"))
-            {
-                candidate = "unix:///var/run/docker.sock";
-            }
-
-            // 3) Fallback par plateforme
-            if (string.IsNullOrWhiteSpace(candidate))
-            {
-                candidate = OperatingSystem.IsWindows()
-                    ? "http://127.0.0.1:2375"
-                    : "unix:///var/run/docker.sock";
-            }
-
-            // 4) Construction du HttpClient
-            if (candidate.StartsWith("unix://", StringComparison.OrdinalIgnoreCase))
-            {
-                string path = candidate.Replace("unix://", "", StringComparison.OrdinalIgnoreCase);
-#pragma warning disable CA2000 // the HttpClient created below owns the handler
-                SocketsHttpHandler handler = new()
-                {
-                    ConnectCallback = async (ctx, ct) =>
-                    {
-                        UnixDomainSocketEndPoint ep = new(path);
-                        Socket sock = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                        try
-                        {
-                            await sock.ConnectAsync(ep, ct);
-                        }
-                        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AccessDenied)
-                        {
-                            // Message plus explicite
-                            throw new HttpRequestException(
-                                $"Permission denied opening unix socket '{path}'. " +
-                                $"Run container as root or add the docker socket GID to the process.", ex);
-                        }
-
-                        return new NetworkStream(sock, true);
-                    }
-                };
-#pragma warning restore CA2000
-                baseAddress = new Uri("http://localhost"); // hôte bidon requis par HttpClient
-                return new HttpClient(handler);
-            }
-
-            // TCP (http/https)
-            if (!candidate.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-            {
-                candidate = "http://" + candidate.Trim();
-            }
-
-            Uri uri = new(candidate);
-
-            // 5) Si l’URL est http(s) sans port explicite, on met un port par défaut Docker Desktop
-            if (uri.Scheme == Uri.UriSchemeHttp && (uri.IsDefaultPort || uri.Port == 80))
-            {
-                uri = new UriBuilder(uri) { Port = 2375 }.Uri;
-            }
-            else if (uri.Scheme == Uri.UriSchemeHttps && (uri.IsDefaultPort || uri.Port == 443))
-            {
-                uri = new UriBuilder(uri) { Port = 2376 }.Uri;
-            }
-
-            baseAddress = uri;
-
-#pragma warning disable CA5359 // Self-signed TLS on the Docker socket in dev; hardening tracked in #346
-#pragma warning disable CA2000 // the HttpClient owns the handler
-            HttpClient http = new(new SocketsHttpHandler
-            {
-                SslOptions = new SslClientAuthenticationOptions
-                {
-                    RemoteCertificateValidationCallback = static (_, __, ___, ____) => true
-                }
-            });
-#pragma warning restore CA2000
-#pragma warning restore CA5359
-
-            return http;
-        }
-
 
         private static async Task<string> TryGetApiVersionAsync(HttpClient http)
         {

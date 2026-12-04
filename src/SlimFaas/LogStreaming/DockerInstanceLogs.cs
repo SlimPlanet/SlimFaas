@@ -43,7 +43,7 @@ public sealed class DockerInstanceLogs(DockerService docker, IReplicasService re
         response.EnsureSuccessStatusCode();
         await using var raw = await response.Content.ReadAsStreamAsync(ct);
         var lines = container.Config?.Tty == true ? LogText.ReadLinesAsync(raw, ct) : DockerLogReader.ReadAsync(raw, ct);
-        await foreach (var line in lines) yield return line;
+        await foreach (var line in lines.WithCancellation(ct)) yield return line;
     }
 }
 
