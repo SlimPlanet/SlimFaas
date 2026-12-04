@@ -22,7 +22,9 @@ This page describes how SlimFaas selects, updates, pins and retires third-party 
 
 ## Updating dependencies
 
-- [Dependabot](../.github/dependabot.yml) is configured for security updates. Each entry sets `open-pull-requests-limit: 0` to disable scheduled version updates. Maintainers submit routine upgrades separately.
+- [Dependabot](../.github/dependabot.yml) is configured for security updates. Each entry sets `open-pull-requests-limit: 0` to disable scheduled version updates, and groups its security updates. The scheduled [security grouping workflow](../.github/workflows/dependabot-security-groups.yml) combines eligible Dependabot security PRs across directories into one PR per ecosystem.
+- The grouping workflow requires the `DEPENDABOT_AUTOMATION_TOKEN` repository secret. Configure it as a fine-grained PAT with contents and pull-request read/write access. Using this token allows the consolidated PR to trigger the normal CI workflows. The main CI's required job includes the Dependabot release-age check.
+- Security updates are held until at least seven days have elapsed since the Dependabot update commit. Dependabot can only generate that commit after the updated version is published, so this is a conservative age check. Conflicting source PRs are left open and the workflow fails without pushing a partial group.
 - Every update runs the full CI: unit tests, coverage, SonarCloud, FOSSA, Docker builds and the native AOT publish for the runtime projects.
 - Major updates and base-image changes are reviewed by a maintainer and tested with the local end-to-end demo (`dotnet run --project src/SlimFaas -- local validate -f ../../slimfaas.local.yaml`) before merge.
 - After any change, regenerate every affected lockfile and commit it together with the manifest change.

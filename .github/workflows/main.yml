@@ -7,6 +7,7 @@ on:
     types: [opened, synchronize, reopened, edited]
 permissions:
   contents: read
+  pull-requests: read
 concurrency:
   group: ${{ github.event_name == 'push' && 'slimfaas-release' || format('ci-{0}', github.event.pull_request.number) }}
   queue: max
@@ -17,6 +18,23 @@ env:
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
+  dependabot_release_age:
+    name: Dependabot release age
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require seven days since Dependabot proposed the update
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+        run: python .bin/dependabot-security.py check-age --pull-request "$PULL_REQUEST_NUMBER"
   sonarcloud:
     needs: checks
     name: SonarCloud
@@ -214,18 +232,21 @@ jobs:
   required:
     name: CI / required
     if: always()
-    needs: [checks, sonarcloud, candidate]
+    needs: [checks, sonarcloud, candidate, dependabot_release_age]
     runs-on: ubuntu-24.04
     steps:
       - env:
           CHECKS: ${{ needs.checks.result }}
           CANDIDATE: ${{ needs.candidate.result }}
           SONAR: ${{ needs.sonarcloud.result }}
+          DEPENDABOT_AGE: ${{ needs.dependabot_release_age.result }}
           SONAR_OPTIONAL: ${{ github.event.pull_request.head.repo.fork == true || github.actor == 'dependabot[bot]' }}
+          AGE_OPTIONAL: ${{ github.event_name != 'pull_request' }}
         run: |
           test "$CHECKS" = success
           test "$CANDIDATE" = success
           test "$SONAR" = success || { test "$SONAR_OPTIONAL" = true && test "$SONAR" = skipped; }
+          test "$DEPENDABOT_AGE" = success || { test "$AGE_OPTIONAL" = true && test "$DEPENDABOT_AGE" = skipped; }
   release_bot:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASES_ENABLED == 'true'
     needs: required

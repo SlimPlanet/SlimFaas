@@ -9,6 +9,10 @@ updates:
     directory: "/src/SlimFaasPlanetSaver"
     schedule: { interval: weekly, day: monday, time: "07:00", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(pnpm:planet-saver)", include: scope }
 
   # SlimFaasSite (site vitrine déployé via Pages)
@@ -16,6 +20,10 @@ updates:
     directory: "/src/SlimFaasSite"
     schedule: { interval: weekly, day: monday, time: "07:05", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(pnpm:site)", include: scope }
 
   # FibonacciReact — SlimFaas demo
@@ -23,6 +31,10 @@ updates:
     directory: "/samples/FibonacciReact"
     schedule: { interval: weekly, day: monday, time: "07:10", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(pnpm:site-demo-fibonacci-react)", include: scope }
 
   # ─────────────────────────────────── NuGet (.NET 11) ────────────────────────
@@ -30,6 +42,10 @@ updates:
     directory: "/"   # scanne tous les .csproj/.props/.targets
     schedule: { interval: weekly, day: monday, time: "07:20", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(nuget)", include: scope }
 
   # ─────────────────────────────── Docker (base images) ───────────────────────
@@ -38,6 +54,10 @@ updates:
     directory: "/"
     schedule: { interval: weekly, day: monday, time: "07:30", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(docker:slimfaas)", include: scope }
 
   # Dockerfiles par service
@@ -45,21 +65,37 @@ updates:
     directory: "/src/SlimFaasMcp"
     schedule: { interval: weekly, day: monday, time: "07:31", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(docker:slimfaas-mcp)", include: scope }
   - package-ecosystem: docker
     directory: "/samples/Fibonacci"
     schedule: { interval: weekly, day: monday, time: "07:32", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(docker:fibonacci-api)", include: scope }
   - package-ecosystem: docker
     directory: "/samples/FibonacciBatch"
     schedule: { interval: weekly, day: monday, time: "07:33", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(docker:fibonacci-batch)", include: scope }
   - package-ecosystem: docker
     directory: "/samples/FibonacciReact"
     schedule: { interval: weekly, day: monday, time: "07:34", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(docker:fibonacci-webapp)", include: scope }
 
   # ───────────────────────────── GitHub Actions (CI) ──────────────────────────
@@ -67,4 +103,8 @@ updates:
     directory: "/"
     schedule: { interval: weekly, day: monday, time: "07:40", timezone: "Europe/Paris" }
     open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns: ["*"]
     commit-message: { prefix: "deps(actions)", include: scope }
