@@ -10,7 +10,7 @@ public sealed class LocalJobManagerTests
     [InlineData(true)]
     public async Task JobWithMissingArguments_RunsWithoutStoppingTheMonitor(bool restart)
     {
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 0, startManager: !restart);
+        await using var fixture = new JobFixture(backoffLimit: 0, startManager: !restart);
         ProcessCreateJobCommand command = fixture.Command("no-arguments");
         await fixture.Manager.CreateAsync(command with { CreateJob = command.CreateJob with { Args = null! } },
             CancellationToken.None);
@@ -24,7 +24,7 @@ public sealed class LocalJobManagerTests
     [Fact]
     public async Task IncorrectArgument_FailsOnlyThatJobAndTheNextJobStillRuns()
     {
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 0);
+        await using var fixture = new JobFixture(backoffLimit: 0);
         ProcessCreateJobCommand command = fixture.Command("invalid-argument");
         await fixture.Manager.CreateAsync(command with { CreateJob = command.CreateJob with { Args = [null!] } },
             CancellationToken.None);
@@ -40,7 +40,7 @@ public sealed class LocalJobManagerTests
     [Fact]
     public async Task PendingPlan_IsDurableBeforeLaunchingAndResumesWithTheSameIdentity()
     {
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 0, startManager: false);
+        await using var fixture = new JobFixture(backoffLimit: 0, startManager: false);
         ProcessCreateJobCommand command = fixture.Command("pending-job");
         await fixture.Manager.CreateAsync(command, CancellationToken.None);
 
@@ -59,8 +59,7 @@ public sealed class LocalJobManagerTests
     [InlineData(true)]
     public async Task TerminalStatus_IsRetainedAcrossSupervisorRestart(bool failed)
     {
-        await using var fixture = new JobFixture(
-            failed ? ["definitely-not-a-real-assembly.dll"] : ["--info"], backoffLimit: 0);
+        await using var fixture = new JobFixture(backoffLimit: 0, fail: failed);
         await fixture.Manager.CreateAsync(fixture.Command("terminal-job"), CancellationToken.None);
         Job before = await fixture.WaitForAsync(failed ? JobStatus.Failed : JobStatus.Succeeded);
 
@@ -74,7 +73,7 @@ public sealed class LocalJobManagerTests
     [Fact]
     public async Task DeletedPendingPlan_DoesNotRunAfterSupervisorRestart()
     {
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 0, startManager: false);
+        await using var fixture = new JobFixture(backoffLimit: 0, startManager: false);
         ProcessCreateJobCommand command = fixture.Command("deleted-job");
         await fixture.Manager.CreateAsync(command, CancellationToken.None);
         await fixture.Manager.DeleteAsync(command.JobFullName, CancellationToken.None);
@@ -89,7 +88,7 @@ public sealed class LocalJobManagerTests
     [Fact]
     public async Task MalformedStore_FailsStartupWithoutDiscardingTheOriginalFile()
     {
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 0, startManager: false);
+        await using var fixture = new JobFixture(backoffLimit: 0, startManager: false);
         string directory = Path.Combine(fixture.StateDirectory, "jobs");
         Directory.CreateDirectory(directory);
         string path = Path.Combine(directory, "broken.json");
@@ -103,7 +102,7 @@ public sealed class LocalJobManagerTests
     [Fact]
     public async Task UnwritableStore_DoesNotAcknowledgeOrPublishTheJob()
     {
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 0, startManager: false);
+        await using var fixture = new JobFixture(backoffLimit: 0, startManager: false);
         await File.WriteAllTextAsync(Path.Combine(fixture.StateDirectory, "jobs"), "occupied");
 
         await Assert.ThrowsAsync<IOException>(() =>
@@ -115,7 +114,7 @@ public sealed class LocalJobManagerTests
     [Fact]
     public async Task CreateAsync_IsIdempotentAndTracksSuccessfulExit()
     {
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 0);
+        await using var fixture = new JobFixture(backoffLimit: 0);
         ProcessCreateJobCommand command = fixture.Command("job-full-name");
 
         await fixture.Manager.CreateAsync(command, CancellationToken.None);
@@ -129,12 +128,13 @@ public sealed class LocalJobManagerTests
     [Fact]
     public async Task FailedProcess_HonorsBackoffLimitAndBecomesFailed()
     {
-        await using var fixture = new JobFixture(["definitely-not-a-real-assembly.dll"], backoffLimit: 1);
+        await using var fixture = new JobFixture(backoffLimit: 1, fail: true);
 
         await fixture.Manager.CreateAsync(fixture.Command("failed-job"), CancellationToken.None);
 
         Job job = await fixture.WaitForAsync(JobStatus.Failed);
         Assert.Equal("element-id", job.ElementId);
+        Assert.Equal(2, Assert.Single(new LocalJobStore(fixture.StateDirectory).ReadAll()).Attempts);
     }
 
     [Fact]
@@ -149,7 +149,7 @@ public sealed class LocalJobManagerTests
             [JobAnnotationNames.Schedules] =
                 """[{"Schedule":"*/5 * * * *","Args":["39"],"DependsOn":["function-two"],"TimeZone":"Europe/Paris"}]"""
         };
-        await using var fixture = new JobFixture(["--info"], backoffLimit: 4, annotations: annotations);
+        await using var fixture = new JobFixture(backoffLimit: 4, annotations: annotations);
 
         SlimfaasJob configuration = fixture.Manager.Configuration.Configurations["test-job"];
         Assert.Equal("Public", configuration.Visibility);
@@ -173,18 +173,21 @@ public sealed class LocalJobManagerTests
         private readonly LoadedLocalManifest _loaded;
 
         public JobFixture(
-            List<string> arguments,
             int backoffLimit,
+            bool fail = false,
             Dictionary<string, string>? annotations = null,
             bool startManager = true)
         {
             _root = Path.Combine(Path.GetTempPath(), "SlimFaas.Tests", Guid.NewGuid().ToString("N"));
             string statePath = Path.Combine(_root, "state");
             Directory.CreateDirectory(_root);
-            string dotnet = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet";
+            // These jobs only need a process exit code. Starting another .NET SDK can outlast the test under coverage.
+            string exitCommand = fail ? "exit 1" : "exit 0";
             var job = new LocalJobManifest
             {
-                Command = [dotnet, .. arguments],
+                Command = OperatingSystem.IsWindows()
+                    ? [Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d", "/c", exitCommand]
+                    : ["/bin/sh", "-c", exitCommand],
                 WorkingDirectory = _root,
                 Annotations = annotations ??
                               new Dictionary<string, string>
