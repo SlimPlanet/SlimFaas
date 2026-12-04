@@ -414,21 +414,26 @@ namespace SlimFaas.Tests.Workers
             await RunUntilAndStopAsync(worker, () => health.Get(source.Identity).State == ScalerState.Valid,
                 TimeSpan.FromSeconds(5));
             Assert.Equal(1, requestCount); // both triggers share one scrape
-            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var evaluation = await engine.EvaluateAsync(function, now, externalOnly: true);
-            Assert.Equal(8, engine.ComputeDesiredReplicas(function, now, evaluation));
+            var wakeTime = health.Get(source.Identity).LastSuccess;
+            var evaluation = await engine.EvaluateAsync(function, wakeTime, externalOnly: true);
+            Assert.Equal(8, engine.ComputeDesiredReplicas(function, wakeTime, evaluation));
 
             using var emptyHttp = new HttpClient(new MapHttpHandler([(source.Url, HttpStatusCode.OK, "metric_one 0\n")]));
             using var drainedWorker = NewWorker(deployments, emptyHttp, true, store, registry, externalSources: health,
                 scrapingEnabled: false);
-            await RunUntilAndStopAsync(drainedWorker, () =>
-                {
-                    var observation = provider.GetAsync(new("ns", "worker", config, config.Triggers[0], now), default).AsTask().Result;
-                    return observation.State == ScalerState.Valid && observation.Value == 0;
-                },
+            // Wait for this worker to publish its own scrape before evaluating the drained queue.
+            health.Reset();
+            await RunUntilAndStopAsync(drainedWorker, () => health.Get(source.Identity).State == ScalerState.Valid,
                 TimeSpan.FromSeconds(5));
-            evaluation = await engine.EvaluateAsync(function with { Replicas = 8 }, now);
-            Assert.Equal(0, engine.ComputeDesiredReplicas(function with { Replicas = 8 }, now, evaluation));
+            var drainTime = health.Get(source.Identity).LastSuccess;
+            var awakeFunction = function with { Replicas = 8 };
+            evaluation = await engine.EvaluateAsync(awakeFunction, drainTime);
+            Assert.All(evaluation.Triggers, trigger =>
+            {
+                Assert.Equal(ScalerState.Valid, trigger.Result.State);
+                Assert.Equal(0, trigger.Result.Value);
+            });
+            Assert.Equal(0, engine.ComputeDesiredReplicas(awakeFunction, drainTime, evaluation));
         }
 
         [Theory]

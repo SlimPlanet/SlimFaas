@@ -44,3 +44,5 @@ next-env.d.ts
 /public/search-index.json
 /public/documentation-assets/
 /public/downloads/
+/public/**/*.md
+/public/llms.txt

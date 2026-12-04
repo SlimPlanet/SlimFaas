@@ -6,6 +6,12 @@ export interface DocumentationEntry {
     description: string;
 }
 
+export const SITE_ORIGIN = 'https://slimfaas.dev';
+
+export function markdownRoute(route: string): string {
+    return route === '/' ? '/index.md' : `${route}.md`;
+}
+
 export const DOCUMENTATION_CATALOG = {
     home: {
         sourcePath: 'docs/home.md',
