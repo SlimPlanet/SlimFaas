@@ -15,6 +15,12 @@ Relative links between public documents become site routes. Links to technical
 references become GitHub links, and relative documentation assets are served
 from the checked-out repository into the static export.
 
+## Markdown for agents
+
+The site publishes [a Markdown index](https://slimfaas.dev/llms.txt) and a Markdown version of every guide. Append `.md` to a guide's route (for example, `/get-started/local.md`), or use `/index.md` for the homepage. Each HTML page links to its Markdown version and declares it with `rel="alternate"`. The build generates the index and both representations from the documentation catalog and the same Markdown sources.
+
+GitHub Pages serves HTML at the canonical page URL, including when a client sends `Accept: text/markdown`. On this host, clients can use the explicit Markdown URL. An HTTP host implementing content negotiation must select the representation according to the request's `Accept` preferences, send `Content-Type: text/markdown` for Markdown, and include `Vary: Accept` on both responses so caches keep them separate.
+
 ## Develop
 
 From this directory:

@@ -11,7 +11,7 @@ function isRelativeUrl(value: string): boolean {
     return !/^(?:[a-z][a-z\d+.-]*:|\/\/|#|\/)/i.test(value);
 }
 
-function rewriteRelativeUrl(
+export function rewriteRelativeUrl(
     value: string,
     sourcePath: string,
     target: 'link' | 'asset',

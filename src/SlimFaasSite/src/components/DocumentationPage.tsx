@@ -5,14 +5,16 @@ import Layout from './Layout';
 import DocumentationSearch from './DocumentationSearch';
 import TableOfContents from './TableOfContents';
 import type { DocumentationPageProps } from '@/lib/documentation';
-import { DOCUMENTATION_CATALOG, DOCUMENTATION_GROUPS, DOCUMENTATION_ORDER } from '@/lib/documentation-catalog';
+import { DOCUMENTATION_CATALOG, DOCUMENTATION_GROUPS, DOCUMENTATION_ORDER, markdownRoute, SITE_ORIGIN } from '@/lib/documentation-catalog';
 
 export default function DocumentationPage({ id, contentHtml, title, description, headings }: DocumentationPageProps) {
     const article = useRef<HTMLElement>(null);
     const index = DOCUMENTATION_ORDER.indexOf(id);
     const previous = index > 0 ? DOCUMENTATION_CATALOG[DOCUMENTATION_ORDER[index - 1]] : undefined;
     const next = index >= 0 && index < DOCUMENTATION_ORDER.length - 1 ? DOCUMENTATION_CATALOG[DOCUMENTATION_ORDER[index + 1]] : undefined;
-    const canonical = `https://slimfaas.dev${DOCUMENTATION_CATALOG[id].route}`;
+    const route = DOCUMENTATION_CATALOG[id].route;
+    const canonical = SITE_ORIGIN + route;
+    const markdown = markdownRoute(route);
     useEffect(() => {
         const cleanups: (() => void)[] = [];
         const preview = article.current?.querySelector<HTMLAnchorElement>('.dashboard-film__preview');
@@ -51,6 +53,7 @@ export default function DocumentationPage({ id, contentHtml, title, description,
             <title>{`${title} | SlimFaas`}</title>
             <meta name="description" content={description} />
             <link rel="canonical" href={canonical} />
+            <link rel="alternate" type="text/markdown" href={markdown} />
             <meta property="og:url" content={canonical} />
             <meta property="og:title" content={title} />
             <meta property="og:description" content={description} />
@@ -69,6 +72,10 @@ export default function DocumentationPage({ id, contentHtml, title, description,
                     </nav>
                 </aside>
                 <main id="main-content" className="documentation__main" tabIndex={-1}>
+                    <div className="documentation__formats">
+                        <a href={markdown}>View as Markdown</a>
+                        <a href="/llms.txt">Markdown index</a>
+                    </div>
                     <TableOfContents headings={headings} mobile />
                     <article className="doc-content" key={id} ref={article} dangerouslySetInnerHTML={{ __html: contentHtml }} />
                     <nav className="doc-pagination" aria-label="Continue reading">

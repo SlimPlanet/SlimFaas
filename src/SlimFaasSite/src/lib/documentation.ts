@@ -20,7 +20,7 @@ export interface DocumentationPageProps {
     description: string;
 }
 
-export async function loadDocumentationPage(id: DocumentationId): Promise<DocumentationPageProps> {
+export async function readDocumentationSource(id: DocumentationId) {
     const entry = getDocumentationEntry(id);
     const absolutePath = path.join(
         /* turbopackIgnore: true */ process.cwd(),
@@ -32,7 +32,15 @@ export async function loadDocumentationPage(id: DocumentationId): Promise<Docume
         /* turbopackIgnore: true */ absolutePath,
         'utf8',
     );
-    const { content, data } = matter(fileContent);
+    return matter(fileContent);
+}
+
+export async function loadDocumentationPage(
+    id: DocumentationId,
+    source?: Awaited<ReturnType<typeof readDocumentationSource>>,
+): Promise<DocumentationPageProps> {
+    const entry = getDocumentationEntry(id);
+    const { content, data } = source ?? await readDocumentationSource(id);
     const processedContent = await remark().use(gfm).use(html).process(content);
     const { contentHtml, headings } = await renderMarkdownWithHighlight(
         processedContent.toString(),

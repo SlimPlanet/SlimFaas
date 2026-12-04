@@ -4,6 +4,7 @@
     max-width: 1480px; margin: 0 auto; padding: 2.5rem 2rem 4rem; align-items: start;
     &__sidebar { position: sticky; top: 102px; max-height: calc(100vh - 125px); overflow-y: auto; scrollbar-width: thin; }
     &__main { min-width: 0; }
+    &__formats { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-bottom: 1rem; font-size: .875rem; }
     &__edit { font-size: .8rem; }
     @media (max-width: 1250px) { grid-template-columns: 210px minmax(0, 1fr); gap: 2rem; }
     @media (max-width: 800px) {
