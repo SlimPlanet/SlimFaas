@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Builder;
@@ -24,7 +25,11 @@ public sealed class TransportPolicyTests
         var names = new SubjectAlternativeNameBuilder();
         names.AddIpAddress(IPAddress.Loopback);
         request.CertificateExtensions.Add(names.Build());
-        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(10));
+        using var selfSigned = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(10));
+        // Schannel needs a key container to use the private key for the server handshake.
+        using var certificate = X509CertificateLoader.LoadPkcs12(
+            selfSigned.ExportPkcs12(Pkcs12ExportPbeParameters.Pbes2Aes256Sha256, password: null),
+            password: null, X509KeyStorageFlags.UserKeySet);
 
         var upstream = WebApplication.CreateSlimBuilder();
         upstream.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen => listen.UseHttps(certificate)));
@@ -41,9 +46,15 @@ public sealed class TransportPolicyTests
         });
         using var client = application.Services.GetRequiredService<IHttpClientFactory>().CreateClient("InsecureHttpClient");
         if (validate == true)
-            await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(address));
+        {
+            var error = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(address));
+            Assert.Equal(HttpRequestError.SecureConnectionError, error.HttpRequestError);
+            Assert.IsType<AuthenticationException>(error.InnerException);
+        }
         else
+        {
             Assert.Equal("upstream", await client.GetStringAsync(address));
+        }
     }
 
     [Theory]
