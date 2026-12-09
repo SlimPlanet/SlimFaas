@@ -1,0 +1,45 @@
+name: Group Dependabot security updates
+
+on:
+  schedule:
+    - cron: "15 9 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List eligible updates without changing any pull requests
+        type: boolean
+        default: true
+
+concurrency:
+  group: dependabot-security-groups
+  cancel-in-progress: false
+
+jobs:
+  aggregate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      DRY_RUN: ${{ inputs.dry_run == true }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ inputs.dry_run == true && github.token || secrets.DEPENDABOT_AUTOMATION_TOKEN }}
+      - name: Assemble eligible updates
+        env:
+          GH_TOKEN: ${{ inputs.dry_run == true && github.token || secrets.DEPENDABOT_AUTOMATION_TOKEN }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            python3 .bin/dependabot-security.py aggregate --dry-run
+          else
+            read -r login id < <(gh api user --jq '[.login, .id] | @tsv')
+            git config user.name "$login"
+            git config user.email "${id}+${login}@users.noreply.github.com"
+            python3 .bin/dependabot-security.py aggregate
+          fi

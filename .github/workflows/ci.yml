@@ -19,6 +19,7 @@ jobs:
           python-version: '3.14.8'
       - run: python3 .bin/install-release-tools.py actionlint
       - run: actionlint -color
+      - run: python3 .bin/test-dependabot-security.py
       - run: python3 .bin/test-release.py
       - run: python3 .bin/release.py check-title
   unit_tests:

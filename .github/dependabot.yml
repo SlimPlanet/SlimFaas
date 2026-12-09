@@ -1,70 +1,59 @@
-﻿version: 2
+version: 2
 
-# A zero PR limit disables scheduled version updates for the entry.
-# Keep Dependabot security updates enabled in the repository settings.
+# Only security updates produce PRs. The daily grouping workflow combines
+# eligible Dependabot sources into one review on dependabot-security/all.
 updates:
-  # ───────────────────────────── pnpm (JavaScript/TypeScript) ─────────────────
-  # SlimFaasPlanetSaver (tests + publie sur npm)
   - package-ecosystem: npm
-    directory: "/src/SlimFaasPlanetSaver"
-    schedule: { interval: weekly, day: monday, time: "07:00", timezone: "Europe/Paris" }
+    directories:
+      - /src/SlimFaas/ClientApp
+      - /src/SlimFaasMcp/ClientApp
+      - /src/SlimFaasPlanetSaver
+      - /src/SlimFaasSite
+      - /samples/FibonacciReact
+    schedule: { interval: weekly }
     open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(pnpm:planet-saver)", include: scope }
+    groups:
+      javascript-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message: { prefix: "deps(npm)" }
 
-  # SlimFaasSite (site vitrine déployé via Pages)
-  - package-ecosystem: npm
-    directory: "/src/SlimFaasSite"
-    schedule: { interval: weekly, day: monday, time: "07:05", timezone: "Europe/Paris" }
-    open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(pnpm:site)", include: scope }
-
-  # FibonacciReact — SlimFaas demo
-  - package-ecosystem: npm
-    directory: "/samples/FibonacciReact"
-    schedule: { interval: weekly, day: monday, time: "07:10", timezone: "Europe/Paris" }
-    open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(pnpm:site-demo-fibonacci-react)", include: scope }
-
-  # ─────────────────────────────────── NuGet (.NET 11) ────────────────────────
   - package-ecosystem: nuget
-    directory: "/"   # scanne tous les .csproj/.props/.targets
-    schedule: { interval: weekly, day: monday, time: "07:20", timezone: "Europe/Paris" }
+    directory: /
+    schedule: { interval: weekly }
     open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(nuget)", include: scope }
+    groups:
+      nuget-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message: { prefix: "deps(nuget)" }
 
-  # ─────────────────────────────── Docker (base images) ───────────────────────
-  # Racine
-  - package-ecosystem: docker
-    directory: "/"
-    schedule: { interval: weekly, day: monday, time: "07:30", timezone: "Europe/Paris" }
+  - package-ecosystem: uv
+    directory: /client/python/slimfaas-client
+    schedule: { interval: weekly }
     open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(docker:slimfaas)", include: scope }
+    groups:
+      python-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message: { prefix: "deps(python)" }
 
-  # Dockerfiles par service
   - package-ecosystem: docker
-    directory: "/src/SlimFaasMcp"
-    schedule: { interval: weekly, day: monday, time: "07:31", timezone: "Europe/Paris" }
+    directories: ["/", "/src/SlimFaasMcp", "/src/SlimFaasKafka", "/samples/*", "/benchmarks/platform"]
+    schedule: { interval: weekly }
     open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(docker:slimfaas-mcp)", include: scope }
-  - package-ecosystem: docker
-    directory: "/samples/Fibonacci"
-    schedule: { interval: weekly, day: monday, time: "07:32", timezone: "Europe/Paris" }
-    open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(docker:fibonacci-api)", include: scope }
-  - package-ecosystem: docker
-    directory: "/samples/FibonacciBatch"
-    schedule: { interval: weekly, day: monday, time: "07:33", timezone: "Europe/Paris" }
-    open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(docker:fibonacci-batch)", include: scope }
-  - package-ecosystem: docker
-    directory: "/samples/FibonacciReact"
-    schedule: { interval: weekly, day: monday, time: "07:34", timezone: "Europe/Paris" }
-    open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(docker:fibonacci-webapp)", include: scope }
+    groups:
+      docker-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message: { prefix: "deps(docker)" }
 
-  # ───────────────────────────── GitHub Actions (CI) ──────────────────────────
   - package-ecosystem: github-actions
-    directory: "/"
-    schedule: { interval: weekly, day: monday, time: "07:40", timezone: "Europe/Paris" }
+    directory: /
+    schedule: { interval: weekly }
     open-pull-requests-limit: 0
-    commit-message: { prefix: "deps(actions)", include: scope }
+    groups:
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    commit-message: { prefix: "deps(actions)" }
