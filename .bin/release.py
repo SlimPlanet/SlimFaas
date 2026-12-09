@@ -12,7 +12,7 @@ import time
 import urllib.parse
 
 from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metadata, check_published_file, download,
-                         emit, gh, make_inventory, next_version, python_version, run, sha256,
+                         emit, gh, gh_items, make_inventory, next_version, python_version, run, sha256,
                          release_directory, verify_inventory, version_parts)
 
 
@@ -120,18 +120,18 @@ def stable_candidate(source_sha):
 def check_ci(source_sha):
     """Require CI on the source and external checks on the reviewed PR head."""
     source_on_main(source_sha)
-    checks = gh(f"repos/{REPOSITORY}/commits/{source_sha}/check-runs?per_page=100")["check_runs"]
+    checks = gh_items(f"repos/{REPOSITORY}/commits/{source_sha}/check-runs", "check_runs")
     required = next((check for check in sorted(checks, key=lambda x: x["id"], reverse=True)
                      if check["name"] == "CI / required" and check["app"]["slug"] == "github-actions"), None)
     if not required or required["conclusion"] != "success":
         raise ValueError("The source commit has no successful CI / required check")
-    pulls = gh(f"repos/{REPOSITORY}/commits/{source_sha}/pulls")
+    pulls = gh_items(f"repos/{REPOSITORY}/commits/{source_sha}/pulls")
     pulls = [pr for pr in pulls if pr.get("merged_at") and pr["base"]["ref"] == "main" and pr["merge_commit_sha"] == source_sha]
     if len(pulls) != 1:
         raise ValueError("Release source must be a reviewed PR merge on main")
     head = pulls[0]["head"]["sha"]
-    checks = gh(f"repos/{REPOSITORY}/commits/{head}/check-runs?per_page=100")["check_runs"]
-    statuses = gh(f"repos/{REPOSITORY}/commits/{head}/status?per_page=100")["statuses"]
+    checks = gh_items(f"repos/{REPOSITORY}/commits/{head}/check-runs", "check_runs")
+    statuses = gh_items(f"repos/{REPOSITORY}/commits/{head}/status", "statuses")
     dco = next((check for check in sorted(checks, key=lambda x: x["id"], reverse=True)
                 if check["name"] == "DCO" and check["app"]["slug"] == "dco"), None)
     if not dco or dco["conclusion"] != "success":
