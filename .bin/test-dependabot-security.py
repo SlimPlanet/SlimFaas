@@ -172,15 +172,16 @@ class RollingGroup(unittest.TestCase):
         self.assertEqual([self.prs[n]["state"] for n in (1, 2, 3, 4)], ["closed", "closed", "open", "open"])
         security.aggregate(NOW, dry_run=False)
         self.assertEqual(self.git("rev-parse", "origin/" + security.BRANCH), head)
-        security.aggregate(NOW + timedelta(days=7), dry_run=False)
+        next_week = NOW + timedelta(days=7)
+        security.aggregate(next_week, dry_run=False)
         new_head = self.git("rev-parse", "origin/" + security.BRANCH)
         self.assertEqual(set(security.group_state(new_head)[1]), {1, 2, 3})
-        security.verify_group(new_head, NOW + timedelta(days=7))
+        security.verify_group(new_head, next_week)
         self.assertEqual(self.prs[3]["state"], "closed")
         changed = self.git("commit-tree", self.git("rev-parse", self.base + "^{tree}"), "-p", self.base,
                            "-m", self.git("show", "-s", "--format=%B", new_head))
         with self.assertRaisesRegex(ValueError, "tree differs"):
-            security.verify_group(changed, NOW + timedelta(days=7))
+            security.verify_group(changed, next_week)
 
     def test_ineligible_closed_source_reopens_before_group_is_replaced(self):
         self.source(1, "npm", "one")

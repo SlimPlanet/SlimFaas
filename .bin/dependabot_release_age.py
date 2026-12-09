@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from release_lib import SHA, download, gh, run
 
 AGE = timedelta(days=7)
+UV_LOCK = "uv.lock"
 PACKAGE_SYSTEMS = {"npm": "npm", "nuget": "nuget", "pip": "pypi", "pypi": "pypi"}
 
 
@@ -106,8 +107,8 @@ def python_requirements(content):
 
 
 def python_manifest_dates(filename, before, after, head):
-    lock = str(PurePosixPath(filename).with_name("uv.lock"))
-    versions = file_packages("uv.lock", contents_at(head, lock))
+    lock = str(PurePosixPath(filename).with_name(UV_LOCK))
+    versions = file_packages(UV_LOCK, contents_at(head, lock))
     for requirement in python_requirements(after) - python_requirements(before):
         name = re.match(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", requirement)[0]
         matches = [(package, version) for _, package, version in versions
@@ -118,17 +119,21 @@ def python_manifest_dates(filename, before, after, head):
             yield package, released_at("pypi", package, version)
 
 
+def npm_manifest_dates(before, after):
+    previous = package_declarations(before)
+    for key, spec in package_declarations(after).items():
+        if previous.get(key) != spec:
+            name = key[1]
+            yield name, released_at("npm", name, spec.lstrip("^~"))
+
+
 def extra_evidence(filename, before, after, head):
     name = PurePosixPath(filename).name
     if name == "package.json":
-        old = package_declarations(before)
-        for key, spec in package_declarations(after).items():
-            if old.get(key) != spec:
-                version = spec.lstrip("^~")
-                yield key[1], released_at("npm", key[1], version)
+        yield from npm_manifest_dates(before, after)
     elif name == "pyproject.toml":
         yield from python_manifest_dates(filename, before, after, head)
-    elif name in {"Directory.Packages.props", "uv.lock"}:
+    elif name in {"Directory.Packages.props", UV_LOCK}:
         for system, package, version in file_packages(name, after) - file_packages(name, before):
             yield package, released_at(system, package, version)
     elif name.lower().startswith("dockerfile"):

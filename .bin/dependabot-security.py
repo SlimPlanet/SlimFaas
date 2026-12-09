@@ -98,7 +98,7 @@ def source_trailers(message):
     for line in message.splitlines():
         if line.startswith(TRAILER):
             number, sha = line[len(TRAILER):].split("@")
-            if not re.fullmatch(r"[1-9][0-9]*", number) or int(number) in refs:
+            if not re.fullmatch(r"[1-9]\d*", number, re.ASCII) or int(number) in refs:
                 raise ValueError("Invalid Dependabot source number")
             refs[int(number)] = full_sha(sha)
     if not refs:
