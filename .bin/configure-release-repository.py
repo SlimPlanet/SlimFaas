@@ -3,7 +3,7 @@
 import argparse
 import json
 
-from release_lib import REPOSITORY, gh, run
+from release_lib import REPOSITORY, gh, gh_items, run
 
 
 def environment_settings(existing):
@@ -28,8 +28,8 @@ def main():
     base = f"repos/{REPOSITORY}"
     pull = gh(f"{base}/pulls/{args.pr}")
     head = pull["head"]["sha"]
-    checks = gh(f"{base}/commits/{head}/check-runs?per_page=100")["check_runs"]
-    statuses = gh(f"{base}/commits/{head}/status?per_page=100")["statuses"]
+    checks = gh_items(f"{base}/commits/{head}/check-runs", "check_runs")
+    statuses = gh_items(f"{base}/commits/{head}/status", "statuses")
     observed = {}
     for check in sorted(checks, key=lambda item: item["id"], reverse=True):
         observed.setdefault(check["name"], check)

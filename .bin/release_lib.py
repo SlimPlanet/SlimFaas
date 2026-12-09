@@ -37,6 +37,12 @@ def gh(endpoint, method="GET", data=None):
     return json.loads(run(*args, capture=True, input=json.dumps(data) if data is not None else None))
 
 
+def gh_items(endpoint, key=None):
+    """Collect every page of a REST list, including lists nested under a response key."""
+    pages = json.loads(run("gh", "api", "--paginate", "--slurp", f"{endpoint}?per_page=100", capture=True))
+    return [item for page in pages for item in (page if key is None else page[key])]
+
+
 def download(url):
     """Only a genuine HTTP 404 means a version does not exist. All other errors fail."""
     try:

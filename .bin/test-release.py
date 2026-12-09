@@ -194,6 +194,55 @@ class Inventory(unittest.TestCase):
         self.assertIn("--deny-self-hosted-runners", invocation)
 
 
+class ReleaseCi(unittest.TestCase):
+    def setUp(self):
+        head = "b" * 40
+        commits = f"repos/{lib.REPOSITORY}/commits"
+        checks = [{"id": i, "name": f"build {i}"} for i in range(175)]
+        self.required = {"id": 1000, "name": "CI / required", "app": {"slug": "github-actions"}, "conclusion": "success"}
+        self.dco = {"id": 1, "name": "DCO", "app": {"slug": "dco"}, "conclusion": "success"}
+        self.fossa = {"context": "License Compliance", "state": "success"}
+        pull = {"merged_at": "2026-12-09", "base": {"ref": "main"}, "merge_commit_sha": SOURCE, "head": {"sha": head}}
+        self.source_checks = [{"check_runs": checks[:100]}, {"check_runs": checks[100:] + [self.required]}]
+        pages = {
+            f"{commits}/{SOURCE}/check-runs": self.source_checks,
+            f"{commits}/{SOURCE}/pulls": [[{"merged_at": None}], [pull]],
+            f"{commits}/{head}/check-runs": [{"check_runs": checks[:100]}, {"check_runs": [self.dco]}],
+            f"{commits}/{head}/status": [{"statuses": [{"context": "lint"}]}, {"statuses": [self.fossa]}],
+        }
+
+        def gh_api(*args, **kwargs):
+            endpoint = args[-1].split("?")[0]
+            response = pages[endpoint]
+            if "--paginate" in args:
+                self.assertIn("--slurp", args)
+                return json.dumps(response)
+            return json.dumps(response[0])
+
+        self.enterContext(patch.object(lib, "run", side_effect=gh_api))
+        self.enterContext(patch.object(release, "source_on_main"))
+
+    def test_accepts_required_checks_on_later_pages(self):
+        release.check_ci(SOURCE)
+
+    def test_newest_trusted_check_must_succeed_across_pages(self):
+        first_page = self.source_checks[0]["check_runs"]
+        first_page[0] = dict(self.required, id=999)
+        first_page[1] = dict(self.required, id=1001, app={"slug": "other-app"})
+        self.required["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "CI / required"):
+            release.check_ci(SOURCE)
+
+    def test_requires_trusted_dco_and_successful_license_status_on_the_pr_head(self):
+        self.dco["app"] = {"slug": "other-app"}
+        with self.assertRaisesRegex(ValueError, "DCO"):
+            release.check_ci(SOURCE)
+        self.dco["app"] = {"slug": "dco"}
+        self.fossa["state"] = "pending"
+        with self.assertRaisesRegex(ValueError, "FOSSA"):
+            release.check_ci(SOURCE)
+
+
 class CollisionAndResume(unittest.TestCase):
     def test_release_lookup_includes_pending_tags_and_propagates_api_failures(self):
         for result in (None, {"databaseId": 123, "isDraft": True}, {"databaseId": 123, "isDraft": False}):
