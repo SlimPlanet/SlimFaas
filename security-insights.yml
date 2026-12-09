@@ -149,7 +149,7 @@ repository:
             name: Dependabot alerts and security update pull requests
             predicate-uri: https://docs.github.com/code-security/dependabot
             location: https://github.com/SlimPlanet/SlimFaas/security/dependabot
-        comment: Dependabot proposes security fixes. Eligible fixes are grouped in one pull request after seven days from release. Scheduled version updates are disabled.
+        comment: Dependabot groups security fixes by ecosystem. CI checks for a minimum release age of seven days before merge. Scheduled version updates are disabled.
       - name: OpenSSF Scorecard
         type: other
         version: 2.4.1

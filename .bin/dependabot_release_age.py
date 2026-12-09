@@ -1,7 +1,9 @@
-"""Publication evidence for the dependency formats maintained in SlimFaas."""
-from datetime import datetime, timedelta
+"""Check release ages across all directories in a Dependabot security pull request."""
+import argparse
+from datetime import datetime, timedelta, timezone
 from functools import cache
 import json
+import os
 from pathlib import PurePosixPath
 import re
 import tomllib
@@ -170,7 +172,44 @@ def release_evidence(files, changes, parent, head):
 
 
 def require_age(evidence, now):
-    for dependency, published in evidence:
-        eligible = published + AGE
-        if now < eligible:
-            raise ValueError(f"{dependency} is eligible on {eligible.isoformat()}")
+    newest = max(evidence, key=lambda item: item[1], default=None)
+    if newest is None:
+        raise ValueError("No verifiable dependency releases in the pull request")
+    dependency, published = newest
+    eligible = published + AGE
+    if now < eligible:
+        raise ValueError(f"{dependency} is eligible on {eligible.isoformat()}")
+
+
+def dependency_changes(repository, parent, head):
+    changes = []
+    page = 1
+    while True:
+        path = f"repos/{repository}/dependency-graph/compare/{parent}...{head}?per_page=100&page={page}"
+        response = run("gh", "api", "--include", path, capture=True)
+        headers, body = response.split("\n\n", 1)
+        fields = {k.lower(): v.strip() for line in headers.splitlines() if ":" in line
+                  for k, v in [line.split(":", 1)]}
+        if fields.get("x-github-dependency-graph-snapshot-warnings"):
+            raise ValueError(f"Incomplete dependency snapshots for {head}")
+        changes.extend(json.loads(body))
+        if 'rel="next"' not in fields.get("link", ""):
+            return changes
+        page += 1
+
+
+def check_pull_request(repository, base, head, now):
+    if not SHA.fullmatch(base) or not SHA.fullmatch(head):
+        raise ValueError("Both pull request revisions must be full commit SHAs")
+    parent = run("git", "merge-base", base, head, capture=True)
+    files = set(run("git", "diff", "--name-only", "--no-renames", parent, head, capture=True).splitlines())
+    changes = dependency_changes(repository, parent, head)
+    require_age(release_evidence(files, changes, parent, head), now)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", required=True)
+    args = parser.parse_args()
+    check_pull_request(os.environ["GITHUB_REPOSITORY"], args.base, args.head, datetime.now(timezone.utc))
