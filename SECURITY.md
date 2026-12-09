@@ -34,6 +34,6 @@ Include the affected component and version, a description of the impact, and ste
 
 ## Further reading
 
-- [Dependency management policy](docs/dependency-management.md)
+- [Dependency management policy and seven-day release-age check for Dependabot fixes](docs/dependency-management.md#updating-dependencies)
 - [OpenSSF Security Insights manifest](security-insights.yml)
 - [OpenSSF Scorecard](https://scorecard.dev/viewer/?uri=github.com/SlimPlanet/SlimFaas) and [CLOMonitor](https://clomonitor.io/projects/cncf/slimfaas) reports

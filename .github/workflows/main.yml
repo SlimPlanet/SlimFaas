@@ -17,6 +17,26 @@ env:
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
+  dependabot_release_age:
+    name: Dependabot release age
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check publication dates for the grouped update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git cat-file -e "$PR_HEAD^{commit}" || git fetch --no-tags --no-write-fetch-head origin "$PR_HEAD"
+          python3 .bin/dependabot_release_age.py --base "$PR_BASE" --head "$PR_HEAD"
   sonarcloud:
     needs: checks
     name: SonarCloud
@@ -214,18 +234,21 @@ jobs:
   required:
     name: CI / required
     if: always()
-    needs: [checks, sonarcloud, candidate]
+    needs: [checks, sonarcloud, candidate, dependabot_release_age]
     runs-on: ubuntu-24.04
     steps:
       - env:
           CHECKS: ${{ needs.checks.result }}
           CANDIDATE: ${{ needs.candidate.result }}
           SONAR: ${{ needs.sonarcloud.result }}
+          DEPENDABOT_AGE: ${{ needs.dependabot_release_age.result }}
           SONAR_OPTIONAL: ${{ github.event.pull_request.head.repo.fork == true || github.actor == 'dependabot[bot]' }}
+          EXPECTED_AGE_RESULT: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' && 'success' || 'skipped' }}
         run: |
           test "$CHECKS" = success
           test "$CANDIDATE" = success
           test "$SONAR" = success || { test "$SONAR_OPTIONAL" = true && test "$SONAR" = skipped; }
+          test "$DEPENDABOT_AGE" = "$EXPECTED_AGE_RESULT"
   release_bot:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASES_ENABLED == 'true'
     needs: required
