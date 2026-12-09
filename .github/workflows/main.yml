@@ -179,6 +179,8 @@ jobs:
             $localReportPath = Join-Path $env:GITHUB_WORKSPACE $localCoverageReport
             Push-Location $localRuntime
             try {
+              # Match the Raft membership test's timing for instrumented disk writes on Windows.
+              $env:SlimData__Configuration = '{"lowerElectionTimeout":"3000","upperElectionTimeout":"5000","requestTimeout":"00:00:10","rpcTimeout":"00:00:05"}'
               dotnet-coverage collect -f xml -o $localReportPath --include-files SlimFaas.dll --include-files SlimData.dll -- python $localScript --runtime SlimFaas.dll --output $localLogs
               $localExitCode = $LASTEXITCODE
             } finally {
