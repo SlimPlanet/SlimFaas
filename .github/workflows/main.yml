@@ -252,7 +252,10 @@ jobs:
           test "$SONAR" = success || { test "$SONAR_OPTIONAL" = true && test "$SONAR" = skipped; }
           test "$DEPENDABOT_AGE" = "$EXPECTED_AGE_RESULT"
   release_bot:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASES_ENABLED == 'true'
+    # The required gate already evaluates optional checks that can be skipped.
+    if: >-
+      ${{ !cancelled() && needs.required.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASES_ENABLED == 'true' }}
     needs: required
     runs-on: ubuntu-24.04
     environment: release-bot
@@ -283,7 +286,7 @@ jobs:
         run: python3 .bin/release.py stable-candidate
   publish:
     needs: release_bot
-    if: needs.release_bot.outputs.created == 'true'
+    if: ${{ !cancelled() && needs.release_bot.result == 'success' && needs.release_bot.outputs.created == 'true' }}
     permissions:
       contents: write
       id-token: write
@@ -300,6 +303,7 @@ jobs:
   # Keep PyPI OIDC at the top level: PyPI does not support reusable callers.
   publish_pypi:
     needs: [release_bot, publish]
+    if: ${{ !cancelled() && needs.release_bot.result == 'success' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
@@ -326,6 +330,9 @@ jobs:
           attestations: true
   finalize:
     needs: [release_bot, publish, publish_pypi]
+    if: >-
+      ${{ !cancelled() && needs.release_bot.result == 'success' &&
+      needs.publish.result == 'success' && needs.publish_pypi.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -354,45 +361,42 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
       - run: python3 .bin/release.py finalize
+  build_release_website:
+    needs: finalize
+    if: ${{ !cancelled() && needs.finalize.result == 'success' && github.repository == 'SlimPlanet/SlimFaas' }}
+    uses: ./.github/workflows/SiteBuild.yml
+    with:
+      upload_pages_artifact: true
   deploy_website:
-    needs: required
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    needs: [release_bot, build_release_website]
+    if: ${{ !cancelled() && needs.release_bot.result == 'success' && needs.build_release_website.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     permissions:
-      contents: write
+      contents: read
+      pages: write
+      id-token: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          check-latest: true
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        name: Install pnpm
-        with:
-          version: ${{ env.PNPM_VERSION }}
-          run_install: false
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: ./src/SlimFaasSite
-
-      - name: Build site
-        run: pnpm build
-        working-directory: ./src/SlimFaasSite
-
-      - name: Add CNAME file
-        run: echo 'slimfaas.dev' > out/CNAME
-        working-directory: ./src/SlimFaasSite
-
+      - name: Check that the release is still latest
+        id: latest_release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release_bot.outputs.tag }}
+        run: |
+          latest=$(curl --fail-with-body --silent --show-error \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest" | jq --raw-output --exit-status .tag_name)
+          if [[ "$latest" == "$RELEASE_TAG" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Pages deployment because $RELEASE_TAG is no longer the latest release"
+          fi
       - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
+        if: steps.latest_release.outputs.current == 'true'
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./src/SlimFaasSite/out
-          cname: slimfaas.dev
+          artifact_name: ${{ needs.build_release_website.outputs.pages_artifact }}

@@ -125,7 +125,10 @@ jobs:
           source_sha: ${{ needs.prepare.outputs.source_sha }}
   stage:
     needs: [prepare, sign]
-    if: needs.prepare.outputs.channel != 'validate'
+    # Stable releases sign the caller's build after skipping tests and build here.
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.sign.result == 'success' &&
+      needs.prepare.outputs.channel != 'validate' }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -153,6 +156,7 @@ jobs:
       - run: python3 .bin/release.py save-draft
   npm:
     needs: [prepare, stage]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stage.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: npm
     permissions:
@@ -182,6 +186,7 @@ jobs:
         run: npm publish "artifacts/release/slimfaas-planet-saver-$RELEASE_VERSION.tgz" --access public --tag "release-$RELEASE_VERSION"
   nuget:
     needs: [prepare, stage]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stage.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: nuget
     permissions:
@@ -244,6 +249,7 @@ jobs:
           attestations: true
   images:
     needs: [prepare, stage]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.stage.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: docker
     permissions:

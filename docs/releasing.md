@@ -78,6 +78,11 @@ SHA; an arbitrary tag, branch or SHA cannot be passed as a publication source.
 6. Finalization verifies the staged GitHub assets, registry contents and image
    signatures, promotes the npm and Docker channels, and publishes the GitHub release. Stable releases become
    `latest`; previews update only their `alpha` or `beta` channel.
+7. After a stable release is finalized, the main workflow builds the
+   documentation from the same commit and deploys it to
+   [slimfaas.dev](https://slimfaas.dev/) through GitHub Pages. Pull requests
+   and previews still validate the static export. The deploy job checks that
+   the release is still `latest` before updating the site.
 
 The distribution matrix is in [release-products.json](../.github/release-products.json).
 Each file has `<filename>.sbom.spdx.json` and `<filename>.sbom.cdx.json`; image
@@ -150,6 +155,10 @@ does not establish registry trust.
    pointer is unchanged. Only then merge the first stable release PR. Remove old
    `GIT_TOKEN`, `NPM_TOKEN`, `NUGET_API_KEY`, and `PYPI_API_TOKEN` secrets after
    confirming no other workflow uses them.
+8. Before the next stable release, select **GitHub Actions** in **Settings →
+   Pages → Build and deployment → Source**. Keep the existing custom domain
+   `slimfaas.dev` and allow `main` to deploy to the `github-pages` environment.
+   The workflow uploads the static export directly to Pages.
 
 ```bash
 # Read-only inspection; --apply is allowed only after the migration is on main.
@@ -249,6 +258,10 @@ Unsigned artifacts expire after 7 days. Registry job retries need the original
 `signed-candidate` Actions artifact, which is retained for 30 days. Staged
 draft assets persist. Recover within GitHub's workflow rerun window. If that window expires, retain
 the failed draft for audit and prepare a new version instead of rebuilding it.
+
+If GitHub Pages fails after a stable release has finalized, use **Re-run failed
+jobs** on that main run while its Pages artifact is available. The artifact is
+retained for 30 days. A retry skips deployment if a newer release is now `latest`.
 
 These controls follow OpenSSF/Sigstore supply-chain practices used by CNCF
 projects; they do not constitute a CNCF certification or a claimed SLSA level.
