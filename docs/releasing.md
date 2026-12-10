@@ -71,10 +71,12 @@ SHA; an arbitrary tag, branch or SHA cannot be passed as a publication source.
    provenance. The signed index covers `release.json`, all payloads, dependency
    evidence and SBOMs. Verification binds them to the expected SHA and workflow.
 5. After CI, DCO and FOSSA checks pass, the signed candidate is attached to a draft
-   GitHub release. Registry jobs verify it again, publish the existing bytes, and
-   check existing versions for collisions. Docker images are signed by digest.
-6. Finalization verifies registry contents and image signatures, promotes the npm
-   and Docker channels, and publishes the GitHub release. Stable releases become
+   GitHub release. Registry jobs download the same run's `signed-candidate`
+   Actions artifact with read-only repository permissions. Each job verifies the
+   candidate against the expected version and source commit before publishing.
+   Existing versions are checked for collisions. Docker images are signed by digest.
+6. Finalization verifies the staged GitHub assets, registry contents and image
+   signatures, promotes the npm and Docker channels, and publishes the GitHub release. Stable releases become
    `latest`; previews update only their `alpha` or `beta` channel.
 
 The distribution matrix is in [release-products.json](../.github/release-products.json).
@@ -207,8 +209,8 @@ On a source checkout, also validate `slimfaas.local.yaml`, run `local up`, and c
 The failure tests cover version parsing, PEP 440, disallowed refs, tag mismatches,
 path traversal, missing/tampered files, signature failures, registry errors and
 collisions, and refusal to promote channels after failure. The `validate` mode
-uses the production builders and cryptographic verification in GitHub Actions,
-retaining the signed candidate without creating tags/releases or writing registries.
+uses the production builders and exercises the registry jobs' download and
+verification steps in a read-only job. The signed candidate is retained in Actions.
 Only an explicit alpha can prove the real registry permissions work.
 
 For a transient publication failure, use **Re-run failed jobs** on the original
@@ -219,20 +221,22 @@ command is:
 gh workflow run release.yml --ref main -f mode=resume -f tag=0.85.0-alpha.42
 ```
 
-Resume verifies the draft, reads its signed producer run ID, and requests failed
-jobs of that original run. This preserves its OIDC source SHA; it never starts a
+Resume resolves the tag's commit on `main`. The protected recovery job verifies
+the release assets against that commit, reads the signed producer run ID, and
+requests failed jobs of that original run. This preserves its OIDC source SHA; it never starts a
 new build for an already-published candidate. Successful publications are compared
 before being skipped. Different bytes or digests fail closed. If staging stopped
 before uploading the signed candidate, use the original run for a retry.
 
-A rerun always uses the original commit. If staging a preview requires a code
-fix, confirm that the draft is empty and that every registry job was skipped.
-Keep the failed tag and draft for audit. After the fix is merged and CI passes
+A rerun always uses the original commit. If a preview failed before the first
+registry write and requires a workflow fix, check the staging and publication
+logs for each registry. The draft can already contain the complete signed candidate.
+Keep the failed tag and draft for audit. After merging the fix and checking CI
 on `main`, dispatch a new preview to get a new version.
 
-Unsigned artifacts expire after 7 days and signed candidates after 30 days.
-Staged draft assets persist. Recover
-promptly within GitHub's workflow rerun window. If that window expires, retain
+Unsigned artifacts expire after 7 days. Registry job retries need the original
+`signed-candidate` Actions artifact, which is retained for 30 days. Staged
+draft assets persist. Recover within GitHub's workflow rerun window. If that window expires, retain
 the failed draft for audit and prepare a new version instead of rebuilding it.
 
 These controls follow OpenSSF/Sigstore supply-chain practices used by CNCF

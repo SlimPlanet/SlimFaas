@@ -341,6 +341,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/verify-release
         with:
+          from-release: 'true'
           version: ${{ env.RELEASE_VERSION }}
           source_sha: ${{ env.RELEASE_SHA }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
