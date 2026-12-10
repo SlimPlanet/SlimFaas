@@ -102,12 +102,14 @@ The base demo enables both listeners and installs two standard NetworkPolicies. 
 | Same-namespace workload | `slimfaas-private:5000/function/…` | Both public and private paths succeed. |
 | Other namespace | `slimfaas-private:5000` | The CNI blocks the connection. |
 | Ordinary pod in either namespace | Protected function Service or pod IP | The CNI blocks the connection. SlimFaas pods can reach the backend. |
+| SlimFaas replica in `slimfaas-demo` | `slimfaas:3262` or another SlimFaas pod IP on TCP 3262 | The internal SlimData API and Raft replication are reachable. |
+| Ordinary application pod in either namespace | Same SlimData Service or pod IP on TCP 3262 | The CNI blocks the connection. |
 
-The same rules apply to `/async-function`. The public port serves only these two invocation routes. Use the internal Service for the dashboard, events, callbacks, probes and other APIs, which keep their existing endpoint-specific checks. The dedicated WebSocket port is reachable within the namespace, and Raft traffic is limited to SlimFaas peers.
+The same rules apply to `/async-function`. The public port serves only these two invocation routes. Use the internal Service for the dashboard, events, callbacks, probes and other APIs, which keep their existing endpoint-specific checks. The dedicated WebSocket port is reachable within the namespace, and port 3262 admits only pods selected by `app: slimfaas` in the same namespace. If you change the Raft port, update the container, discovery Service and NetworkPolicy together. [SlimData peer access](security.md#restrict-the-slimdata-api-to-slimfaas-peers).
 
 `fibonacci4` declares `SlimFaas/DefaultVisibility: "Private"` on its pod template. The backend policy selects those pods by their existing `app: fibonacci4` label. When adding a private function, apply a corresponding pod selector and review all policies selecting it. Kubernetes combines their allowed ingress rules. [Application and network security](security.md).
 
-To check enforcement after deployment, run the access chapter of the guided tour from the repository root. It creates temporary curl pods in the demo namespace and a temporary second namespace, exercises both listeners and checks direct calls to the private backend's Service and pod IP. The test removes its fixtures and requires permission to create a namespace.
+To check enforcement after deployment, run the access chapter of the guided tour from the repository root. It creates temporary curl pods in two namespaces, exercises both function listeners, and checks direct calls to the private backend. It also checks SlimData through its headless Service and by pod IP, using the real `slimfaas-0` replica as an allowed caller and the two curl pods as denied callers. The test removes its fixtures and requires permission to create a namespace.
 
 ```bash
 bash demo/kubernetes-access-tour.sh "$(kubectl config current-context)" slimfaas-demo

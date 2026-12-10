@@ -130,7 +130,7 @@ curl -i http://127.0.0.1:30024/function/fibonacci4/hello/tour  # 403
 
 In Bruno, select **Kubernetes** and run **Manual / 01 Private function** and **Manual / 19 Public listener rejects private function**. Keep `baseUrl` on the private forward for the other chapters.
 
-Port-forwarding checks SlimFaas routing. To exercise the CNI as well, run `bash demo/kubernetes-access-tour.sh "$(kubectl config current-context)" slimfaas-demo`. A pod in another namespace can call the public listener but cannot connect to the private listener. An ordinary pod in the demo namespace can invoke `fibonacci4` through SlimFaas, while direct connections to its Service and pod IP are blocked. [Kubernetes setup and access rules](get-started-kubernetes.md#isolate-public-and-private-function-calls).
+Port-forwarding checks SlimFaas routing. To exercise the CNI as well, run `bash demo/kubernetes-access-tour.sh "$(kubectl config current-context)" slimfaas-demo`. A pod in another namespace can call the public listener but cannot connect to the private listener. An ordinary pod in the demo namespace can invoke `fibonacci4` through SlimFaas, while direct connections to its Service and pod IP are blocked. The same test checks that another SlimFaas replica can read the SlimData protocol on port 3262 and that both application pods are blocked. [Kubernetes setup and access rules](get-started-kubernetes.md#isolate-public-and-private-function-calls).
 
 Delete the downloaded sample when finished:
 

@@ -77,6 +77,15 @@ def exercise_cluster(first_start):
     assert b"<html" in request("/")[1].lower(), "Dashboard missing"
     assert request("/function/fibonacci1/hello/local")[1] == b"Hello local!"
     if first_start:
+        # Exercise the replica's own application and SlimData sockets.
+        with urllib.request.urlopen("http://127.0.0.1:3262/SlimData/protocol", timeout=5) as response:
+            assert response.status == 200 and response.read().startswith(b"SLDC/")
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:30021/SlimData/leader", timeout=5):
+                raise AssertionError("SlimData leader discovery was served on the application listener")
+        except urllib.error.HTTPError as error:
+            with error:
+                assert error.code == 404, error.code
         result = json.loads(request("/function/fibonacci1/fibonacci", "POST", {"Input": 10})[1])
         assert result["result"] == 55, result
         assert request("/data/sets/dotnet11-restart", "POST", b"persisted")[0] == 200

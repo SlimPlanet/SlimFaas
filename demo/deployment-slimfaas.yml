@@ -85,6 +85,7 @@ spec:
       ports:
         - {protocol: TCP, port: 5000}
         - {protocol: TCP, port: 5003}
+    # Only SlimFaas peers in this namespace may call the SlimData API and Raft listener.
     - from:
         - podSelector:
             matchLabels:

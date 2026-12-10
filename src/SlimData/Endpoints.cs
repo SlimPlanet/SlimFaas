@@ -236,9 +236,7 @@ public static class Endpoints
             .CreateLogger("SlimData.Endpoints");
         
         var slimDataInfo = context.RequestServices.GetRequiredService<SlimDataInfo>();
-        int[] currentPorts = [context.Connection.LocalPort, context.Request.Host.Port ?? 0];
-
-        if (!currentPorts.Contains(slimDataInfo.Port))
+        if (context.Connection.LocalPort != slimDataInfo.Port)
         {
             context.Response.StatusCode = StatusCodes.Status404NotFound;
             return;

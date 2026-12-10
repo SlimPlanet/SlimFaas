@@ -77,3 +77,30 @@ backend=${addresses%%$'\n'*}
 [[ "$backend" != *:* ]] || backend="[$backend]"
 check_blocked "$namespace" "$backend:5000/hello/direct"
 check_http "$namespace" 200 "$private/function/fibonacci4/hello/private"
+
+# Use two real StatefulSet members for the positive control. The headless Service
+# and pod IP are two ways to reach the same policy-protected TCP listener.
+raft_service="slimfaas.$namespace.svc:3262/SlimData/protocol"
+peer_ip=$("${k[@]}" -n "$namespace" get pod slimfaas-1 -o jsonpath='{.status.podIP}')
+[[ -n "$peer_ip" ]]
+[[ "$peer_ip" != *:* ]] || peer_ip="[$peer_ip]"
+raft_peer="$peer_ip:3262/SlimData/protocol"
+
+check_raft_peer() {
+  local protocol
+  protocol=$("${k[@]}" -n "$namespace" exec slimfaas-0 -c slimfaas -- \
+    wget -Y off -q -T 5 -O - "http://$1") # NOSONAR - S5332: read-only protocol check on the demo Raft listener.
+  [[ "$protocol" == SLDC/* ]]
+  echo "slimfaas-0 -> $1 returned $protocol"
+}
+
+check_raft_peer "$raft_service"
+check_raft_peer "$raft_peer"
+for ns in "$namespace" "$outsider"; do
+  check_blocked "$ns" "$raft_service"
+  check_blocked "$ns" "$raft_peer"
+done
+check_raft_peer "$raft_peer"
+check_http "$namespace" 404 "$private/SlimData/leader"
+check_http "$namespace" 404 "slimfaas-http.$namespace.svc:5003/SlimData/leader"
+check_http "$outsider" 404 "$public/SlimData/leader"

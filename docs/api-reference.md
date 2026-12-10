@@ -177,7 +177,7 @@ These routes are documented for architecture and operations. They are not introd
 | Local supervisor configuration | GET `/v1/jobs/configuration` | Native job configuration. |
 | Local supervisor jobs | GET, POST `/v1/jobs`; DELETE `/v1/jobs/{name}` | Inspect/create/delete managed native executions. |
 
-Raft consensus additionally uses DotNext's protocol handler on the internal listener. `/SlimData/ListLength` appears in redirect configuration but is not registered as an application handler; do not treat it as a supported public command. Keep SlimData listeners private to the cluster. The native supervisor binds loopback and requires its per-session token header; let `slimfaas local` manage it.
+Raft consensus additionally uses DotNext's protocol handler on the internal listener. `/SlimData/ListLength` appears in redirect configuration but is not registered as an application handler; do not treat it as a supported public command. The Kubernetes demo reserves TCP 3262 for SlimFaas peers in the same namespace. [SlimData network access](security.md#restrict-the-slimdata-api-to-slimfaas-peers). The native supervisor binds loopback and requires its per-session token header; let `slimfaas local` manage it.
 
 ## Application routes versus SlimFaas routes
 

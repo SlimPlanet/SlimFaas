@@ -788,7 +788,9 @@ app.UseHttpMetrics(options =>
     options.ReduceStatusCodeCardinality();
 });
 app.UseMetricServer();
-startup.Configure(app);
+// SlimData registers its own routes and Raft protocol middleware on this listener.
+app.MapWhen(context => context.Connection.LocalPort == uri.Port, startup.Configure);
+app.UseEndpoints(static _ => { });
 
 app.Run(async context =>
 {
