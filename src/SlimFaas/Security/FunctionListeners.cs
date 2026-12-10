@@ -21,8 +21,8 @@ internal sealed record FunctionListeners(int PublicPort, int PrivatePort)
 
     internal Task RouteAsync(HttpContext context, RequestDelegate next)
     {
-        var port = context.Connection.LocalPort;
-        var path = context.Request.Path;
+        int port = context.Connection.LocalPort;
+        PathString path = context.Request.Path;
         bool invocation = path.StartsWithSegments("/function", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWithSegments("/async-function", StringComparison.OrdinalIgnoreCase);
         if (invocation && (port == PublicPort || port == PrivatePort))

@@ -21,7 +21,8 @@ cleanup() {
 }
 trap cleanup EXIT
 for ns in "$namespace" "$outsider"; do
-  "${k[@]}" -n "$ns" run "$probe" --restart=Never --image="$probe_image" --command -- sleep 900
+  "${k[@]}" -n "$ns" run "$probe" --restart=Never --image="$probe_image" \
+    --overrides='{"spec":{"automountServiceAccountToken":false}}' --command -- sleep 900
   "${k[@]}" -n "$ns" wait --for=condition=Ready "pod/$probe" --timeout=120s
 done
 
@@ -30,8 +31,7 @@ done
 probe_http() {
   local ns=$1 target=$2
   shift 2
-  "${k[@]}" -n "$ns" exec "$probe" -- curl --noproxy '*' --proto '=http' -sS -o /dev/null \
-    "$@" "http://$target" # NOSONAR - S5332: these isolated demo listeners serve HTTP.
+  "${k[@]}" -n "$ns" exec "$probe" -- curl --disable --noproxy '*' --proto '=http' -sS -o /dev/null "$@" "http://$target" # NOSONAR - S5332: credential-free HTTP probe of the demo listeners.
 }
 
 check_http() {
@@ -88,8 +88,9 @@ raft_peer="$peer_ip:3262/SlimData/protocol"
 
 check_raft_peer() {
   local protocol
-  protocol=$("${k[@]}" -n "$namespace" exec slimfaas-0 -c slimfaas -- \
-    wget -Y off -q -T 5 -O - "http://$1") # NOSONAR - S5332: read-only protocol check on the demo Raft listener.
+  protocol=$(
+    "${k[@]}" -n "$namespace" exec slimfaas-0 -c slimfaas -- wget -Y off -q -T 5 -O - "http://$1" # NOSONAR - S5332: read-only check on the demo Raft listener.
+  )
   [[ "$protocol" == SLDC/* ]]
   echo "slimfaas-0 -> $1 returned $protocol"
 }
