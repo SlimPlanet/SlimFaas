@@ -12,11 +12,11 @@ get {
 
 tests {
   test("Expected HTTP status", function () {
-    expect([200, 404]).to.include(res.getStatus());
+    expect([200, 403, 404]).to.include(res.getStatus());
   });
 }
 
 docs {
   Run individually. See https://slimfaas.dev/guided-tour and https://slimfaas.dev/api-reference.
-  External callers normally get 404; native local callers can share trusted loopback addresses and receive 200.
+  Expect 403 on the Kubernetes public listener and 200 on its private listener. With a single listener, external callers receive 404 and trusted callers receive 200.
 }

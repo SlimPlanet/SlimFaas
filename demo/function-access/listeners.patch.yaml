@@ -1,0 +1,13 @@
+spec:
+  template:
+    spec:
+      containers:
+        - name: slimfaas
+          env:
+            - name: SlimFaas__PublicPort
+              value: "5001"
+            - name: SlimFaas__PrivatePort
+              value: "5000"
+          ports:
+            - name: public-http
+              containerPort: 5001

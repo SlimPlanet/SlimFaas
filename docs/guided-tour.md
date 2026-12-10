@@ -107,7 +107,9 @@ curl -i -X POST "$BASE_URL/function/fibonacci1/fibonacci4" \
   -H 'Content-Type: application/json' --data '{"input":10}'
 ```
 
-`fibonacci4` is private. An external caller normally receives `404`; a trusted function can call it through the second route. In native local mode, local callers can share the same trusted loopback address as function processes and be classified as internal. Kubernetes port-forward can also change the source identity. Treat this as a demonstration of configuration, not a test of network isolation. Use Kubernetes with the intended ingress/source-IP configuration to validate access boundaries.
+`fibonacci4` is private. With a single listener, an external caller normally receives `404`. A trusted function can call it through the second route. Native local processes share loopback addresses, and Kubernetes port-forward can change the observed source address.
+
+With separate Kubernetes listeners, use the internal Service for this tour. Calling `/function/fibonacci4/hello/tour` through the public Service returns `403`. To verify both routing and CNI isolation from actual pods, run the [public/private Kubernetes test](get-started-kubernetes.md#isolate-public-and-private-function-calls).
 
 Delete the downloaded sample when finished:
 

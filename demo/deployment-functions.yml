@@ -222,6 +222,8 @@ kind: Deployment
 metadata:
   name: fibonacci4
   namespace: slimfaas-demo
+  annotations:
+    slimfaas.io/access: private
 spec:
   selector:
     matchLabels:
@@ -230,6 +232,7 @@ spec:
     metadata:
       labels:
         app: fibonacci4
+        slimfaas.io/protected: "true"
       annotations:
         SlimFaas/Function: "true"
         SlimFaas/TimeoutSecondBeforeSetReplicasMin: "120"

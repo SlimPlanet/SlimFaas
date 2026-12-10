@@ -92,6 +92,37 @@ The `fibonacci` job is configured by SlimFaas. The additional `fibonacci5` CronJ
 
 Keep `podManagementPolicy: OrderedReady`: one healthy Raft member starts before the next. Image downloads and volume provisioning can make the initial startup take several minutes. The demo exposes data APIs publicly; review this choice when adapting it to your own environment.
 
+## Isolate public and private function calls
+
+Run a SlimFaas image that supports `SlimFaas__PublicPort` and `SlimFaas__PrivatePort` on a cluster whose CNI enforces Kubernetes NetworkPolicy. In the example, pods in `slimfaas-demo` are trusted to call private functions. Run the ingress controller and untrusted workloads outside that namespace.
+
+| Caller | Destination | Result |
+| --- | --- | --- |
+| Ingress or workload | `slimfaas-public:5001/function/…` | Public paths succeed. Private paths return HTTP 403. |
+| Same-namespace workload | `slimfaas-private:5000/function/…` | Both public and private paths succeed. |
+| Other namespace | `slimfaas-private:5000` | The CNI blocks the connection. |
+| Ordinary pod in either namespace | Protected function Service or pod IP | The CNI blocks the connection. SlimFaas pods can reach the backend. |
+
+The same rules apply to `/async-function`. The public port serves only these two invocation routes. Use the internal Service for the dashboard, events, callbacks, probes and other APIs, which keep their existing endpoint-specific checks. The dedicated WebSocket port is reachable within the namespace, and Raft traffic is limited to SlimFaas peers.
+
+1. Before enabling the private listener, remove any external route, NodePort or LoadBalancer that forwards to port 5000 or directly to a protected function. Keep the existing headless Service and its PVCs. For a live migration, apply the policies and complete the rollout before switching external traffic.
+2. Select protected function pods with the pod-template label `slimfaas.io/protected: "true"`. The demo sets it on `fibonacci4`. Its controller annotation `slimfaas.io/access: private` configures routing. Standard NetworkPolicy selects **labels**, so both settings matter. Restrict permission to change trusted pod labels, workload specs and policies. Ingress permissions from other NetworkPolicies are additive.
+3. Apply the Services and policies, then enable both declared ports together. These commands assume the base demo above is already running.
+
+```bash
+kubectl -n slimfaas-demo apply -f demo/function-access/network.yaml
+kubectl -n slimfaas-demo patch statefulset slimfaas --type=strategic \
+  --patch-file demo/function-access/listeners.patch.yaml
+kubectl -n slimfaas-demo rollout status statefulset/slimfaas --timeout=300s
+demo/function-access/test.sh "$(kubectl config current-context)" slimfaas-demo
+```
+
+The test creates temporary curl pods in the demo namespace and a second namespace, calls both Services, checks direct access to the private backend and removes its fixtures. It requires permission to create a temporary namespace. Port-forwarding uses the Kubernetes control plane and cannot validate CNI enforcement.
+
+4. Route the external Ingress or Gateway to `slimfaas-public:5001`. Adapt the example host and TLS settings, then apply `kubectl -n slimfaas-demo apply -f demo/function-access/ingress.yaml`. Keep the private Service as ClusterIP. The base demo's optional NodePort and Ingress manifests target its single-listener setup.
+
+**Cilium** is the recommended advanced CNI. Use its standard Kubernetes NetworkPolicy support with policy enforcement in the default mode. Enable Hubble to inspect forwarded and dropped flows during the test. The policies also work with other enforcing CNIs. For kind, create the cluster with `networking.disableDefaultCNI: true`, install Cilium with `ipam.mode=kubernetes` and wait for its DaemonSet before deploying the demo. [Cilium installation on kind](https://docs.cilium.io/en/stable/installation/kind/) · [Hubble setup](https://docs.cilium.io/en/stable/observability/hubble/setup/) · [Kubernetes NetworkPolicy semantics](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
+
 ## Open the dashboard
 
 Start the port-forward in a terminal and leave it running:

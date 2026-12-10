@@ -602,7 +602,8 @@ builder.Configuration.AddInMemoryCollection(slimDataConfiguration!);
 builder.Host.JoinCluster();
 
 Uri uri = new(publicEndPoint);
-var slimfaasPorts = serviceProviderStarter.GetService<ISlimFaasPorts>();
+var slimfaasPorts = serviceProviderStarter.GetRequiredService<ISlimFaasPorts>();
+var functionListeners = FunctionListeners.Create(slimFaasOptions, slimfaasPorts.Ports, uri.Port);
 
 var maxRequestBodySize = builder.Configuration.GetValue<long?>("Kestrel:Limits:MaxRequestBodySize")
                          ?? 524_288_000L;
@@ -621,11 +622,6 @@ builder.WebHost.ConfigureKestrel((context, serverOptions) =>
         lo.KestrelServerOptions.Limits.MaxRequestBodySize = maxRequestBodySize;
     });
 
-    if (slimfaasPorts == null)
-    {
-        startupLogger.LogNoSlimfaasPorts();
-        return;
-    }
     startupLogger.LogInitializingSlimfaasPorts();
     foreach (int slimFaasPort in slimfaasPorts.Ports.Where(p => p != uri.Port))
     {
@@ -663,6 +659,9 @@ builder.Services.ConfigureHttpJsonOptions(opt =>
 });
 
 WebApplication app = builder.Build();
+if (functionListeners is not null)
+    app.Use(functionListeners.RouteAsync);
+
 // DotNext requires snapshot restoration before any service constructs the Raft WAL.
 await app.Services.GetRequiredService<SlimPersistentState>().RestoreAsync();
 
@@ -746,11 +745,6 @@ app.Use(SlimDataCapacityErrorHandler.InvokeAsync);
 
 app.Use(async (context, next) =>
 {
-    if (slimfaasPorts == null)
-    {
-        await next.Invoke();
-        return;
-    }
     if (!HostPort.IsSamePort(context.Connection.LocalPort, context.Request.Host.Port ?? 0, slimfaasPorts.Ports))
     {
         await next.Invoke();

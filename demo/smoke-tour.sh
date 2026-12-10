@@ -180,7 +180,7 @@ request 404 GET /function/fibonacci1
 request 405 POST /function/fibonacci1/hello/tour
 request 500 GET /function/fibonacci1/error
 request 200,404 GET /function/fibonacci4/hello/tour
-echo 'INFO Private access depends on caller identity; local loopback and port-forward are not isolation tests.'
+echo 'INFO This tour uses the internal or single-listener endpoint. Run demo/function-access/test.sh to verify Kubernetes isolation.'
 wait_queue_empty
 request 202 POST /async-function/fibonacci1/fibonacci -H 'Content-Type: application/json' --data '{"input":10}'
 wait_queue_empty

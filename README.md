@@ -119,9 +119,7 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
 
 ### 🔐 Private/Public Functions and Jobs
 
-- Mark functions as **public** or **private**:
-    - Private: only accessible from within the cluster or from trusted pods.
-    - Public: fronted by Ingress / API Gateways as usual.
+Mark functions as **public** or **private**. On Kubernetes, expose public functions through an Ingress and restrict the private listener and protected function pods with standard NetworkPolicies. [Configure public and private listeners](docs/get-started-kubernetes.md#isolate-public-and-private-function-calls).
 
 ### 📣 Publish/Subscribe Internal Events
 

@@ -20,6 +20,7 @@ public static class FunctionAnnotationNames
     public const string SubscribeStream = "SlimFaas/SubscribeStream";
     public const string StreamMaxAge = "SlimFaas/StreamMaxAge";
     public const string StreamMaxLength = "SlimFaas/StreamMaxLength";
+    public const string Access = "slimfaas.io/access";
     public const string DefaultVisibility = "SlimFaas/DefaultVisibility";
     public const string PathsStartWithVisibility = "SlimFaas/PathsStartWithVisibility";
     public const string DefaultTrust = "SlimFaas/DefaultTrust";
@@ -69,7 +70,7 @@ public static class FunctionMetadataParser
         => Parse(annotations, functionName, null);
 
     internal static FunctionMetadata Parse(IReadOnlyDictionary<string, string> annotations, string functionName,
-        ReplicaAnnotationWarnings? warnings)
+        ReplicaAnnotationWarnings? warnings, IDictionary<string, string>? controllerAnnotations = null)
     {
         var schedule = ParseOptionalJson(annotations, FunctionAnnotationNames.Schedule,
             ScheduleConfigSerializerContext.Default.ScheduleConfig) ?? new ScheduleConfig();
@@ -96,10 +97,8 @@ public static class FunctionMetadataParser
         if (oldIdle)
             warnings?.Report(functionName, FunctionAnnotationNames.ReplicasMin, FunctionAnnotationNames.MinIdleReplicas);
 
-        FunctionVisibility visibility = ParseEnum(
-            annotations,
-            FunctionAnnotationNames.DefaultVisibility,
-            FunctionVisibility.Public);
+        var access = ParseAccess(annotations, controllerAnnotations);
+        var visibility = access ?? ParseEnum(annotations, FunctionAnnotationNames.DefaultVisibility, FunctionVisibility.Public);
 
         return new FunctionMetadata(
             ParseConfiguration(annotations),
@@ -118,7 +117,7 @@ public static class FunctionMetadataParser
                 visibility,
                 static (value, itemVisibility) => new SubscribeEvent(value, itemVisibility)),
             visibility,
-            ParseVisibilityList<PathVisibility>(
+            access == FunctionVisibility.Private ? [] : ParseVisibilityList<PathVisibility>(
                 annotations,
                 FunctionAnnotationNames.PathsStartWithVisibility,
                 FunctionVisibility.Public,
@@ -129,6 +128,20 @@ public static class FunctionMetadataParser
             ParseStreams(annotations, visibility),
             ParseStreamMaxAge(annotations),
             ParseInt(annotations, FunctionAnnotationNames.StreamMaxLength, 100000, minimum: 1));
+    }
+
+    private static FunctionVisibility? ParseAccess(IReadOnlyDictionary<string, string> annotations,
+        IDictionary<string, string>? controllerAnnotations)
+    {
+        if (controllerAnnotations?.TryGetValue(FunctionAnnotationNames.Access, out var value) != true &&
+            !annotations.TryGetValue(FunctionAnnotationNames.Access, out value))
+            return null;
+
+        if (string.Equals(value, "private", StringComparison.OrdinalIgnoreCase))
+            return FunctionVisibility.Private;
+        if (string.Equals(value, "public", StringComparison.OrdinalIgnoreCase))
+            return FunctionVisibility.Public;
+        throw new FormatException("slimfaas.io/access must be public or private.");
     }
 
     private static List<SubscribeStream> ParseStreams(
