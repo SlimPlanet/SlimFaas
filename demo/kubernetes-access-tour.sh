@@ -2,8 +2,8 @@
 # Run against the network-isolated Kubernetes demo using normal pod networking.
 set -euo pipefail
 
-context=${1:?Usage: test.sh CONTEXT NAMESPACE}
-namespace=${2:?Usage: test.sh CONTEXT NAMESPACE}
+context=${1:?Usage: kubernetes-access-tour.sh CONTEXT NAMESPACE}
+namespace=${2:?Usage: kubernetes-access-tour.sh CONTEXT NAMESPACE}
 k=(kubectl --context "$context")
 probe_image=${CURL_IMAGE:-curlimages/curl:8.17.0}
 
@@ -64,12 +64,15 @@ check_http "$namespace" 200 "$private/function/fibonacci1/hello/public"
 check_http "$outsider" 200 "$public/function/fibonacci1/hello/public"
 check_http "$outsider" 403 "$public/function/fibonacci4/hello/private"
 check_http "$namespace" 403 "$public/function/fibonacci4/hello/private"
+check_http "$outsider" 404 "$public/status-functions"
 check_http "$namespace" 403 "$public/async-function/fibonacci4/hello/private"
 check_http "$namespace" 202 "$private/async-function/fibonacci4/hello/private"
 check_http "$outsider" 202 "$public/async-function/fibonacci1/hello/public"
 check_blocked "$outsider" "$private/function/fibonacci1/hello/public"
 check_blocked "$namespace" "fibonacci4.$namespace.svc:5000/hello/direct"
-backend=$("${k[@]}" -n "$namespace" get endpoints fibonacci4 -o jsonpath='{.subsets[0].addresses[0].ip}')
+addresses=$("${k[@]}" -n "$namespace" get endpointslices -l kubernetes.io/service-name=fibonacci4 \
+  -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.addresses[0]}{"\n"}{end}')
+backend=${addresses%%$'\n'*}
 [[ -n "$backend" ]]
 [[ "$backend" != *:* ]] || backend="[$backend]"
 check_blocked "$namespace" "$backend:5000/hello/direct"

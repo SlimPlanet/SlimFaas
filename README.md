@@ -119,7 +119,7 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
 
 ### 🔐 Private/Public Functions and Jobs
 
-Mark functions as **public** or **private**. On Kubernetes, expose public functions through an Ingress and restrict the private listener and protected function pods with standard NetworkPolicies. See [Security](docs/security.md) for pod-to-pod authentication and [the Kubernetes guide](docs/get-started-kubernetes.md#isolate-public-and-private-function-calls) for the listener configuration.
+Mark functions as **public** or **private**. The Kubernetes demo installs standard NetworkPolicies for the private listener and the private function pods. Its optional Ingress serves public function calls. See [Security](docs/security.md) for pod-to-pod authentication and [the Kubernetes guide](docs/get-started-kubernetes.md#isolate-public-and-private-function-calls) for the listener configuration.
 
 ### 📣 Publish/Subscribe Internal Events
 

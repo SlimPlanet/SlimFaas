@@ -17,6 +17,10 @@ data:
         "fibonacci-ws": {
           "Image": "axaguildev/fibonacci-batch:latest",
           "ImagesWhitelist": [],
+          "Resources": {
+            "Requests": { "cpu": "100m", "memory": "128Mi" },
+            "Limits": { "cpu": "400m", "memory": "256Mi" }
+          },
           "DependsOn": [],
           "Environments": [
             { "Name": "SLIMFAAS_WS_URL", "Value": "ws://slimfaas-1.slimfaas.slimfaas-demo.svc.cluster.local:5003/ws" },
@@ -62,6 +66,55 @@ data:
         }]
       }
     }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: slimfaas-listeners
+  namespace: slimfaas-demo
+spec:
+  podSelector:
+    matchLabels:
+      app: slimfaas
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 5001}
+    - from:
+        - podSelector: {}
+      ports:
+        - {protocol: TCP, port: 5000}
+        - {protocol: TCP, port: 5003}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: slimfaas
+      ports:
+        - {protocol: TCP, port: 3262}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: slimfaas-public
+  namespace: slimfaas-demo
+spec:
+  type: ClusterIP
+  selector:
+    app: slimfaas
+  ports:
+    - {name: http, port: 5001, targetPort: 5001}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: slimfaas-private
+  namespace: slimfaas-demo
+spec:
+  type: ClusterIP
+  selector:
+    app: slimfaas
+  ports:
+    - {name: http, port: 5000, targetPort: 5000}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -130,6 +183,10 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 8
           env:
+            - name: SlimFaas__PublicPort
+              value: "5001"
+            - name: SlimFaas__PrivatePort
+              value: "5000"
             # Keep Raft identities tied to the governing discovery service.
             # S5332: this demo URL matches the existing in-cluster HTTP Raft listener.
             - name: SlimFaas__BaseSlimDataUrl
@@ -180,6 +237,8 @@ spec:
           ports:
             - containerPort: 5000
               name: slimfaas
+            - containerPort: 5001
+              name: public-http
             - containerPort: 5003
               name: slimfaas-ws
             - containerPort: 3262
