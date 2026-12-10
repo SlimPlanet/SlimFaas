@@ -3,6 +3,7 @@ using Microsoft.Extensions.Primitives;
 using SlimFaas.Jobs;
 using SlimFaas.Kubernetes;
 using SlimFaas.Local;
+using SlimFaas.Security;
 using SlimFaas.WebSocket;
 
 using ZLinq;
@@ -84,11 +85,12 @@ public static class SyncFunctionEndpoints
         }
 
         var visibility = FunctionEndpointsHelpers.GetFunctionVisibility(logger, function, functionPath);
-        if (visibility == FunctionVisibility.Private &&
-            !FunctionEndpointsHelpers.MessageComeFromNamespaceInternal(logger, context, replicasService, jobService))
+        if (visibility != FunctionVisibility.Public &&
+            !(FunctionListeners.AllowsPrivateInvocation(context) ??
+              FunctionEndpointsHelpers.MessageComeFromNamespaceInternal(logger, context, replicasService, jobService)))
         {
-            logger.LogNotFound404BecauseIsPrivate(functionName);
-            return Results.NotFound();
+            logger.LogPrivateInvocationDenied(functionName);
+            return FunctionListeners.Denied(context);
         }
 
         var activityCaller = FunctionEndpointsHelpers.ResolveNetworkActivityCaller(

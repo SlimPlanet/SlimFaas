@@ -1,5 +1,5 @@
 name: Load and verify release
-description: Download the original draft assets and verify their signatures, source, and contents.
+description: Download the signed candidate and verify its signatures, source, and contents.
 inputs:
   version:
     required: true
@@ -7,13 +7,23 @@ inputs:
   source_sha:
     required: true
     description: Expected source commit
+  from-release:
+    default: 'false'
+    description: Read GitHub release assets for finalization or recovery
 runs:
   using: composite
   steps:
     - name: Install pinned verification tools
       shell: bash
       run: python3 .bin/install-release-tools.py gh cosign regctl
+    - name: Download signed candidate from this workflow run
+      if: inputs.from-release != 'true'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: signed-candidate
+        path: artifacts/release
     - name: Download original release assets
+      if: inputs.from-release == 'true'
       shell: bash
       env:
         RELEASE_VERSION: ${{ inputs.version }}

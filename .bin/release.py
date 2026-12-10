@@ -12,8 +12,10 @@ import time
 import urllib.parse
 
 from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metadata, check_published_file, download,
-                         emit, gh, make_inventory, next_version, python_version, run, sha256,
+                         emit, gh, gh_items, make_inventory, next_version, python_version, run, sha256,
                          release_directory, verify_inventory, version_parts)
+
+COSIGN_IMAGE_WITHOUT_SIGNATURE = 10
 
 
 def find_release(version):
@@ -48,22 +50,13 @@ def prepare(mode, tag):
             raise ValueError("Complete release setup, then set RELEASES_ENABLED=true")
         source_on_main(source_sha)
     if mode == "resume":
-        metadata = find_release(tag)
-        if metadata is None:
-            raise ValueError(f"No release to resume for {tag}")
-        with tempfile.TemporaryDirectory() as temporary:
-            run("gh", "release", "download", tag, "--repo", REPOSITORY, "--pattern", "release.json", "--dir", temporary)
-            manifest = json.loads((Path(temporary) / "release.json").read_text())
-        source_sha = manifest["source_sha"]
-        source_on_main(source_sha)
-        if manifest["version"] != tag or manifest["repository"] != REPOSITORY:
-            raise ValueError("Resume manifest does not match the selected release")
-        version = tag
-        channel = version_parts(version)[3] or "stable"
+        channel = version_parts(tag)[3] or "stable"
         if channel == "dev":
             raise ValueError("Validation candidates cannot be published")
-        check_tag(version, source_sha)
-        emit(version=version, source_sha=source_sha, channel=channel, resume=True, published=not metadata["isDraft"])
+        # The protected resume job verifies the signed release against this tag and commit.
+        source_sha = run("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}", capture=True)
+        source_on_main(source_sha)
+        emit(version=tag, source_sha=source_sha, channel=channel, resume=True)
         return
     if mode == "stable":
         if tag != current or version_parts(tag)[3]:
@@ -78,7 +71,7 @@ def prepare(mode, tag):
     else:
         version = f"{current}-dev.{os.environ['GITHUB_RUN_NUMBER']}"
         channel = "validate"
-    emit(version=version, source_sha=source_sha, channel=channel, resume=False, published=False)
+    emit(version=version, source_sha=source_sha, channel=channel, resume=False)
 
 
 def check_tag(version, source_sha):
@@ -120,18 +113,18 @@ def stable_candidate(source_sha):
 def check_ci(source_sha):
     """Require CI on the source and external checks on the reviewed PR head."""
     source_on_main(source_sha)
-    checks = gh(f"repos/{REPOSITORY}/commits/{source_sha}/check-runs?per_page=100")["check_runs"]
+    checks = gh_items(f"repos/{REPOSITORY}/commits/{source_sha}/check-runs", "check_runs")
     required = next((check for check in sorted(checks, key=lambda x: x["id"], reverse=True)
                      if check["name"] == "CI / required" and check["app"]["slug"] == "github-actions"), None)
     if not required or required["conclusion"] != "success":
         raise ValueError("The source commit has no successful CI / required check")
-    pulls = gh(f"repos/{REPOSITORY}/commits/{source_sha}/pulls")
+    pulls = gh_items(f"repos/{REPOSITORY}/commits/{source_sha}/pulls")
     pulls = [pr for pr in pulls if pr.get("merged_at") and pr["base"]["ref"] == "main" and pr["merge_commit_sha"] == source_sha]
     if len(pulls) != 1:
         raise ValueError("Release source must be a reviewed PR merge on main")
     head = pulls[0]["head"]["sha"]
-    checks = gh(f"repos/{REPOSITORY}/commits/{head}/check-runs?per_page=100")["check_runs"]
-    statuses = gh(f"repos/{REPOSITORY}/commits/{head}/status?per_page=100")["statuses"]
+    checks = gh_items(f"repos/{REPOSITORY}/commits/{head}/check-runs", "check_runs")
+    statuses = gh_items(f"repos/{REPOSITORY}/commits/{head}/status", "statuses")
     dco = next((check for check in sorted(checks, key=lambda x: x["id"], reverse=True)
                 if check["name"] == "DCO" and check["app"]["slug"] == "dco"), None)
     if not dco or dco["conclusion"] != "success":
@@ -240,10 +233,20 @@ def check_images(manifest):
 
 
 def verify_image_signature(image):
-    run("cosign", "verify", "--certificate-identity-regexp",
-        r"https://github\.com/SlimPlanet/SlimFaas/\.github/workflows/(main|release)\.yml@refs/heads/main",
-        "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
-        f"{image['name']}@{image['digest']}")
+    reference = f"{image['name']}@{image['digest']}"
+    retry_delay_seconds = 10
+    # Docker Hub can take time to expose the signature through the OCI referrers API.
+    for retries_left in range(6, -1, -1):
+        try:
+            run("cosign", "verify", "--certificate-identity-regexp",
+                r"https://github\.com/SlimPlanet/SlimFaas/\.github/workflows/(main|release)\.yml@refs/heads/main",
+                "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", reference)
+            return
+        except subprocess.CalledProcessError as error:
+            if error.returncode != COSIGN_IMAGE_WITHOUT_SIGNATURE or retries_left == 0:
+                raise
+            print(f"Cosign found no signature for {reference}. Retrying in {retry_delay_seconds} seconds.", flush=True)
+            time.sleep(retry_delay_seconds)
 
 
 def publish_images(directory, manifest):

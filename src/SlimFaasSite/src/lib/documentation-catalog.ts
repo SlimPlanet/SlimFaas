@@ -106,6 +106,13 @@ export const DOCUMENTATION_CATALOG = {
         title: 'SlimFaas Jobs',
         description: 'Define, schedule, and run one-off SlimFaas jobs.',
     },
+    security: {
+        sourcePath: 'docs/security.md',
+        route: '/security',
+        label: 'Security',
+        title: 'SlimFaas Security',
+        description: 'Secure pod-to-pod calls with application authentication, function visibility and Kubernetes NetworkPolicies.',
+    },
     opentelemetry: {
         sourcePath: 'docs/opentelemetry.md',
         route: '/opentelemetry',
@@ -191,7 +198,7 @@ export function legacyDeadLetterTarget(hash: string): string {
 export const DOCUMENTATION_GROUPS: { label: string; ids: DocumentationId[] }[] = [
     { label: 'Start here', ids: ['get-started', 'get-started-kubernetes', 'get-started-local', 'get-started-docker-compose', 'guided-tour'] },
     { label: 'Features', ids: ['functions', 'async-functions', 'events', 'streams', 'jobs', 'data-sets', 'data-files', 'clients', 'planet-saver', 'kafka'] },
-    { label: 'Operate', ids: ['user-interface', 'autoscaling', 'opentelemetry', 'benchmarking'] },
+    { label: 'Operate', ids: ['security', 'user-interface', 'autoscaling', 'opentelemetry', 'benchmarking'] },
     { label: 'Reference', ids: ['api-reference', 'how-it-works', 'local-mode'] },
 ];
 

@@ -36,6 +36,14 @@ public sealed class NetworkActivitySyncWorkerTests
     }
 
     [Fact]
+    public void SplitListenersUseThePrivatePortForPeerRequests()
+    {
+        var pod = new PodInformation("slimfaas-1", true, true, "10.0.0.2", "slimfaas", [5001, 3262, 5000]);
+        var options = new SlimFaasOptions { PublicPort = 5001, PrivatePort = 5000 };
+        Assert.Equal(5000, SlimFaasPeerEndpoint.Resolve(pod, options, "demo")!.Port);
+    }
+
+    [Fact]
     public async Task Metadata_and_idle_sessions_do_not_scrape_and_a_new_activity_session_bootstraps_again()
     {
         int calls = 0;
