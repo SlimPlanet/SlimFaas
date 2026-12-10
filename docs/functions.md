@@ -121,33 +121,35 @@ SlimFaas exposes a route to check the readiness status of all registered functio
 
 ## 5. Private vs. Public Functions
 
-By default, functions are **Public** (accessible from anywhere). You can specify them as **Private**—restricting access to calls originating from within the same namespace.
+Functions default to **Public**. To make a Kubernetes Deployment or StatefulSet private, set `SlimFaas/DefaultVisibility` to `Private` on its pod template. Use `SlimFaas/PathsStartWithVisibility` to make exceptions for specific path prefixes. For example, the public listener can serve paths beginning with `/health` on this private function.
 
 ```yaml
-metadata:
-    annotations:
+spec:
+  template:
+    metadata:
+      annotations:
+        SlimFaas/Function: "true"
         SlimFaas/DefaultVisibility: "Private"
-        # or define paths:
-        SlimFaas/PathsStartWithVisibility: "Private:/mypath,Public:/otherpath"
-        SlimFaas/DefaultTrusted: "Trusted"
+        SlimFaas/PathsStartWithVisibility: "Public:/health"
 ```
-This helps you control which services can call certain endpoints.
 
-`SlimFaas/PathsStartWithVisibility` rules are evaluated in their declared order. The first matching path prefix determines visibility; matching ignores case and an optional leading `/`. Rules that do not match are skipped silently. If no rule matches, `SlimFaas/DefaultVisibility` applies (Public when omitted).
+With separate function listeners, the public port returns `403` for private paths and the private port accepts both visibilities. SlimFaas uses the local TCP port for that decision. The cluster network controls which pods can reach each listener. The receiving application authenticates callers and authorizes operations. See [Security](security.md).
+
+`SlimFaas/PathsStartWithVisibility` rules are evaluated in their declared order. The first matching path prefix determines visibility; matching ignores case and an optional leading `/`. Rules that do not match are skipped silently. If no rule matches, the configured function visibility applies.
 
 The `Public:` and `Private:` prefixes are parsed when the configuration is loaded. In status responses, each rule therefore has separate `Path` and `Visibility` fields; the prefix is not part of `Path`. Event subscription visibility is configured separately through [`SlimFaas/SubscribeEvents`](events.md#1-subscribe-to-events).
 
-An **Untrusted** function will be considered as outside the namespace and will not be able to access Private actions.  By default, a function is **Trusted**.
+In single-listener mode, an **Untrusted** function will be considered as outside the namespace and will not be able to access Private actions.  By default, a function is **Trusted**.
 
 ```yaml
 metadata:
     annotations:
-        SlimFaas/DefaultTrusted: "Trusted" # Trusted or Untrusted
+        SlimFaas/DefaultTrust: "Trusted" # Trusted or Untrusted
 ```
 
 ### How callers are classified
 
-A call is **internal** when the source address of its TCP connection is the address of a Trusted function pod or of a job pod. The comparison is exact (`10.0.0.1` never matches `10.0.0.10` or `110.0.0.1`), and IPv4-mapped IPv6 addresses compare equal to their IPv4 form.
+In the default single-listener setup, a call is **internal** when the source address of its TCP connection is the address of a Trusted function pod or of a job pod. The comparison is exact (`10.0.0.1` never matches `10.0.0.10` or `110.0.0.1`), and IPv4-mapped IPv6 addresses compare equal to their IPv4 form.
 
 The `X-Forwarded-For` header is **ignored by default**: a caller cannot become internal by forging it. If a reverse proxy sits between the callers and SlimFaas and must pass the original client address, declare it in `SlimFaas:TrustedProxies` (IP addresses or CIDR networks). SlimFaas then honours **one hop** of `X-Forwarded-For`, and only for connections coming from those proxies:
 

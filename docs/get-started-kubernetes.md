@@ -4,7 +4,7 @@ Deploy a persistent three-node SlimFaas cluster and example workloads, then expl
 
 ## Before you start
 
-You need Git, kubectl, a running Kubernetes cluster, and permission to create resources in a demonstration namespace. A local cluster from kind, minikube or Docker Desktop works; the manifests require a **default StorageClass** capable of provisioning ReadWriteOnce volumes. SlimFaas requests a 2 GiB data volume and a 1 GiB backup volume per replica; the MySQL dependency also needs storage.
+You need Git, kubectl, a running Kubernetes cluster, and permission to create resources in a demonstration namespace. Choose a CNI that enforces Kubernetes NetworkPolicy (for example Cilium) and a **default StorageClass** capable of provisioning ReadWriteOnce volumes. A cluster that accepts policy objects without enforcing them will still allow direct connections. SlimFaas requests a 2 GiB data volume and a 1 GiB backup volume per replica; the MySQL dependency also needs storage.
 
 ```bash
 kubectl config current-context
@@ -19,7 +19,7 @@ All commands below run from the repository root. Check the selected context befo
 When the SlimFaas pod has sidecars with declared TCP ports, declare the configured
 Raft TCP port on exactly one container: the SlimFaas runtime. SlimFaas opens that
 container's HTTP/WebSocket ports and leaves sidecar listeners alone. For example,
-keep `5000`, `5003` and `3262` on the runtime container, and a monitoring sidecar's
+keep `5000`, `5001`, `5003` and `3262` on the runtime container, and a monitoring sidecar's
 port on the sidecar. A custom `SlimFaas__BaseSlimDataUrl` selects its corresponding
 Raft port. Ambiguous ownership is rejected rather than binding another container's
 ports. Namespace RBAC must allow listing Services as well as Pods so peer service
@@ -35,7 +35,7 @@ The base manifests include [DLQ repair and durable Streams](guided-tour.md#repai
 `fibonacci1` captures terminal failures, both first functions subscribe to `orders`,
 and DLQ/Stream management is Public. The base job configuration also includes the
 [independent persistent WebSocket worker](guided-tour.md#10-run-an-independent-websocket-job),
-using the in-cluster HTTP/WebSocket service addresses with no DependsOn.
+using the in-cluster HTTP/WebSocket service addresses. Its job configuration supplies CPU and memory requests and limits and has no function dependencies.
 Every tour creates a new worker; explicitly delete a previous job before a third run.
 Use a disposable cluster or isolated trusted namespace,
 with compatible runtime/sample images from the same checkout. No extra patches or
@@ -51,7 +51,7 @@ kubectl apply -f demo/deployment-mysql.yml
 kubectl apply -f demo/deployment-functions.yml
 kubectl apply -f demo/deployment-cron.yaml
 kubectl -n slimfaas-demo rollout status statefulset/slimfaas --timeout=300s
-kubectl -n slimfaas-demo get pods,pvc
+kubectl -n slimfaas-demo get pods,pvc,networkpolicy
 ```
 
 > **Note — Kubernetes watch:** SlimFaas keeps its view of the cluster up to date
@@ -86,18 +86,45 @@ kubectl -n slimfaas-demo get pods,pvc
 > propagate instead of a few hundred milliseconds. Lower that value if Service
 > objects change frequently in your cluster.
 
-The first manifest creates the namespace, ServiceAccount and RBAC. The SlimFaas manifest creates its configuration, StatefulSet, discovery Service and application Service. Functions carry annotations for visibility, inactivity, concurrency, dependencies and scaling. `fibonacci2` depends on `fibonacci1` and MySQL; MySQL is included to demonstrate orchestration dependencies. The sample API itself does not query it.
+The first manifest creates the namespace, ServiceAccount and RBAC. The SlimFaas manifest installs the listener policy, public and private Services, runtime configuration, StatefulSet and discovery Service. The functions manifest installs the policy protecting `fibonacci4` before deploying the example functions. Functions carry annotations for visibility, inactivity, concurrency, dependencies and scaling. `fibonacci2` depends on `fibonacci1` and MySQL; MySQL is included to demonstrate orchestration dependencies. The sample API itself does not query it.
 
 The `fibonacci` job is configured by SlimFaas. The additional `fibonacci5` CronJob is suspended in Kubernetes and discovered by SlimFaas through its annotations. Functions can scale to zero before you finish these steps, so their absence from the pod list alone is not a startup failure.
 
 Keep `podManagementPolicy: OrderedReady`: one healthy Raft member starts before the next. Image downloads and volume provisioning can make the initial startup take several minutes. The demo exposes data APIs publicly; review this choice when adapting it to your own environment.
+
+## Isolate public and private function calls
+
+The base demo enables both listeners and installs two standard NetworkPolicies. The public listener accepts function invocations from any namespace. Pods in `slimfaas-demo` can also reach the private listener. Run your ingress controller and untrusted workloads outside that namespace.
+
+| Caller | Destination | Result |
+| --- | --- | --- |
+| Ingress or workload | `slimfaas-public:5001/function/…` | Public paths succeed. Private paths return HTTP 403. |
+| Same-namespace workload | `slimfaas-private:5000/function/…` | Both public and private paths succeed. |
+| Other namespace | `slimfaas-private:5000` | The CNI blocks the connection. |
+| Ordinary pod in either namespace | Protected function Service or pod IP | The CNI blocks the connection. SlimFaas pods can reach the backend. |
+| SlimFaas replica in `slimfaas-demo` | `slimfaas:3262` or another SlimFaas pod IP on TCP 3262 | The internal SlimData API and Raft replication are reachable. |
+| Ordinary application pod in either namespace | Same SlimData Service or pod IP on TCP 3262 | The CNI blocks the connection. |
+
+The same rules apply to `/async-function`. The public port serves only these two invocation routes. Use the internal Service for the dashboard, events, callbacks, probes and other APIs, which keep their existing endpoint-specific checks. The dedicated WebSocket port is reachable within the namespace, and port 3262 admits only pods selected by `app: slimfaas` in the same namespace. If you change the Raft port, update the container, discovery Service and NetworkPolicy together. [SlimData peer access](security.md#restrict-the-slimdata-api-to-slimfaas-peers).
+
+`fibonacci4` declares `SlimFaas/DefaultVisibility: "Private"` on its pod template. The backend policy selects those pods by their existing `app: fibonacci4` label. When adding a private function, apply a corresponding pod selector and review all policies selecting it. Kubernetes combines their allowed ingress rules. [Application and network security](security.md).
+
+To check enforcement after deployment, run the access chapter of the guided tour from the repository root. It creates temporary curl pods in two namespaces, exercises both function listeners, and checks direct calls to the private backend. It also checks SlimData through its headless Service and by pod IP, using the real `slimfaas-0` replica as an allowed caller and the two curl pods as denied callers. The test removes its fixtures and requires permission to create a namespace.
+
+```bash
+bash demo/kubernetes-access-tour.sh "$(kubectl config current-context)" slimfaas-demo
+```
+
+If updating an older demo, remove any external route to port 5000 or to a private backend before rolling out the new configuration. Reapply any optional Ingress or NodePort from this checkout after the three SlimFaas replicas are ready. Keep the existing headless Service and its PVCs.
+
+**Cilium** is the recommended advanced CNI. Use its standard Kubernetes NetworkPolicy support with policy enforcement in the default mode. Enable Hubble to inspect forwarded and dropped flows during the test. The policies also work with other enforcing CNIs. For kind, create the cluster with `networking.disableDefaultCNI: true`, install Cilium with `ipam.mode=kubernetes` and wait for its DaemonSet before deploying the demo. [Cilium installation on kind](https://docs.cilium.io/en/stable/installation/kind/) · [Hubble setup](https://docs.cilium.io/en/stable/observability/hubble/setup/) · [Kubernetes NetworkPolicy semantics](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
 
 ## Open the dashboard
 
 Start the port-forward in a terminal and leave it running:
 
 ```bash
-kubectl -n slimfaas-demo port-forward service/slimfaas-http 30021:5000
+kubectl -n slimfaas-demo port-forward service/slimfaas-private 30021:5000
 ```
 
 Open **http://127.0.0.1:30021/**. In a second terminal:
@@ -123,12 +150,14 @@ liveness checks. Retained-state initialization can wait for the existing
 startup allowance to cover your restoration budget; liveness must not repeatedly
 replace a recovering process before its HTTP listener opens.
 
-The two Services have different purposes:
+The demo uses the following Services:
 
 | Service | Configuration | Use |
 |---|---|---|
 | `slimfaas` | Headless, `publishNotReadyAddresses: true` | Stable per-pod DNS for Raft, including unready members. |
-| `slimfaas-http` | ClusterIP, `publishNotReadyAddresses: false` | Application HTTP/WebSocket traffic; Ingress and Route backends. |
+| `slimfaas-public` | ClusterIP, port 5001 | Public synchronous and asynchronous functions. Target this Service from an Ingress or Gateway. |
+| `slimfaas-private` | ClusterIP, port 5000 | Dashboard, tour APIs and calls to public or private functions from the demo namespace. |
+| `slimfaas-http` | ClusterIP, ports 5000 and 5003 | Internal HTTP and WebSocket traffic for existing clients and jobs. The same listener policy applies. |
 
 Keep the StatefulSet's `serviceName` and the Raft URL template tied to the
 discovery Service. The demo pins `SlimFaas__BaseSlimDataUrl` explicitly so adding
@@ -224,7 +253,7 @@ own maintenance procedure. Validate those changes in a disposable cluster first.
 
 ## Discover the features
 
-Follow the [Guided Tour](guided-tour.md) and select **Kubernetes** in Bruno. The default HTTP base URL is the port-forward above. The source IP seen by SlimFaas depends on the access method; the tour explains how that can affect the private-function example.
+Follow the [Guided Tour](guided-tour.md) and select **Kubernetes** in Bruno. Use the private port-forward above for the dashboard and all tour chapters. The [private access exercise](guided-tour.md#understand-private-access) compares both listeners and checks isolation from actual pods.
 
 The core tour does not require Kafka. To explore lag-based wake-up later, follow the [Kafka guide](kafka.md) and its demonstration manifests.
 
@@ -236,15 +265,15 @@ For clusters exposing NodePort to the host:
 kubectl apply -f demo/slimfaas-nodeport.yml
 ```
 
-SlimFaas is exposed on node port `30021`. With kind or a remote cluster, the node address and host port mappings may differ from localhost. This Service uses `externalTrafficPolicy: Local` to preserve source IP; send requests to a node with a serving SlimFaas pod.
+Node port `30021` forwards only to the public function listener on port 5001. The manifest also exposes the public `fibonacci1` sample directly on node port `30022`. Use the private port-forward above for the dashboard. With kind or a remote cluster, the node address and host port mappings may differ from localhost. This Service uses `externalTrafficPolicy: Local` to preserve source IP; send requests to a node with a serving SlimFaas pod.
 
-For Ingress, adapt `demo/slimfaas-ingress.yml` to your ingress controller and hostname, then apply it. Configure TLS and streaming support, including unbuffered SSE. WebSocket clients use the separate `5003` service port by default; see [Clients](clients.md).
+For Ingress, adapt `demo/slimfaas-ingress.yml` to your ingress controller and hostname, then apply it. It targets `slimfaas-public:5001` for function invocations. Configure TLS at the ingress controller. Internal WebSocket clients use `slimfaas-http:5003`. [Clients](clients.md).
 
 ## Adapt the installation
 
 Use the demo as an executable starting point. For your own namespace, update every manifest's namespace, ServiceAccount bindings, service addresses and job environment URLs together. Keep the Raft port internal and preserve durable storage when restarting nodes.
 
-SlimFaas verifies the API server certificate with the CA projected into its pod. If your API server presents a certificate that cannot be validated, `SlimFaas__KubernetesSkipTlsVerify=true` restores the unverified connection and logs a warning at startup; prefer fixing the certificate. If an ingress controller or reverse proxy must pass the original client address for Private functions, declare its own address in `SlimFaas__TrustedProxies__0` (a fixed IP or a proxy-only subnet, never the pod CIDR: every address in that list may claim any client address); otherwise `X-Forwarded-For` is ignored. See [Functions](functions.md#how-callers-are-classified).
+SlimFaas verifies the API server certificate with the CA projected into its pod. If your API server presents a certificate that cannot be validated, `SlimFaas__KubernetesSkipTlsVerify=true` restores the unverified connection and logs a warning at startup; prefer fixing the certificate. If you configure a single listener in another installation and a reverse proxy must pass the original client address for private functions, declare its own address in `SlimFaas__TrustedProxies__0` (a fixed IP or a proxy-only subnet, never the pod CIDR: every address in that list may claim any client address); otherwise `X-Forwarded-For` is ignored. See [Functions](functions.md#how-callers-are-classified).
 
 Add `SlimFaas/Function: "true"` and the desired scaling annotations to your workload's pod-template metadata. Ensure its Service, HTTP port and health probes match the application. See [Functions](functions.md), [Autoscaling](autoscaling.md), [Jobs](jobs.md) and [How It Works](how-it-works.md) for complete configuration details.
 

@@ -12,11 +12,15 @@ get {
 
 tests {
   test("Expected HTTP status", function () {
-    expect([200, 404]).to.include(res.getStatus());
+    if (bru.getEnvName() === "Kubernetes") {
+      expect(res.getStatus()).to.equal(200);
+    } else {
+      expect([200, 404]).to.include(res.getStatus());
+    }
   });
 }
 
 docs {
   Run individually. See https://slimfaas.dev/guided-tour and https://slimfaas.dev/api-reference.
-  External callers normally get 404; native local callers can share trusted loopback addresses and receive 200.
+  The Kubernetes environment points baseUrl at the private Service. Expect 200. Run Manual / 19 against the public Service for the same path. Local and Compose use a single listener: external callers receive 404 and trusted callers receive 200.
 }

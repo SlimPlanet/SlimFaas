@@ -30,6 +30,7 @@ public static class AsyncFunctionEndpoints
             HandleAsyncFunction)
             .WithName("HandleAsyncFunction")
             .Produces(202)
+            .Produces(403)
             .Produces(404)
             .DisableAntiforgery()
             .AddEndpointFilter<HostPortEndpointFilter>();
@@ -51,6 +52,7 @@ public static class AsyncFunctionEndpoints
                 HandleAsyncFunction(functionName, "", context, logger, replicasService, jobService, slimFaasQueue, accessPolicy, webSocketFunctionRepository, activityTracker, fileSync, db, fileOptions, options))
             .WithName("HandleAsyncFunctionRoot")
             .Produces(202)
+            .Produces(403)
             .Produces(404)
             .DisableAntiforgery()
             .AddEndpointFilter<HostPortEndpointFilter>();
@@ -108,7 +110,7 @@ public static class AsyncFunctionEndpoints
 
         if (!accessPolicy.CanAccessFunction(context, function, functionPath))
         {
-            return Results.NotFound();
+            return FunctionListeners.Denied(context);
         }
         if (function.Namespace == "websocket-virtual") functionName = function.Deployment;
 

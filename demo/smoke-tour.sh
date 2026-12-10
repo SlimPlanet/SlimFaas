@@ -179,8 +179,12 @@ request 404 GET /function/unknown-tour-function/hello/tour
 request 404 GET /function/fibonacci1
 request 405 POST /function/fibonacci1/hello/tour
 request 500 GET /function/fibonacci1/error
-request 200,404 GET /function/fibonacci4/hello/tour
-echo 'INFO Private access depends on caller identity; local loopback and port-forward are not isolation tests.'
+if [[ -n ${TOUR_KUBE_CONTEXT:-} ]]; then
+  request 200 GET /function/fibonacci4/hello/tour
+  bash "$TOUR_ROOT/kubernetes-access-tour.sh" "$TOUR_KUBE_CONTEXT" "${TOUR_KUBE_NAMESPACE:-slimfaas-demo}"
+else
+  request 200,404 GET /function/fibonacci4/hello/tour
+fi
 wait_queue_empty
 request 202 POST /async-function/fibonacci1/fibonacci -H 'Content-Type: application/json' --data '{"input":10}'
 wait_queue_empty
@@ -408,4 +412,4 @@ done
 request 200 GET /status-jobs
 jq -e --arg id "$ws_job_id" 'any(.[] | select(.Name == "fibonacci-ws") | .RunningJobs[]; .ElementId == $id and .Status == "Running")' "$TOUR_TMP/body" >/dev/null
 echo "PASS New independent persistent WebSocket job processed sync, async, events and Stream $WS_MESSAGE_ID; ACK preserved its body."
-echo 'PASS SlimFaas tour including DLQ repair, durable Streams and a WebSocket job. Manual scenarios: internal interfaces and access isolation.'
+echo 'PASS SlimFaas tour including DLQ repair, durable Streams and a WebSocket job. Manual scenarios: internal diagnostic interfaces.'

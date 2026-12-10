@@ -16,7 +16,7 @@ Choose where your functions will run. Each guide opens the same live dashboard a
 | You need | A cluster, kubectl, a default StorageClass | Bundle and extraction tools, or Git + .NET 11 SDK + Node.js 26/npm | Docker Engine and Compose v2, or Podman with Compose |
 | Functions run as | Kubernetes workloads | Native processes | Containers managed through the Docker API |
 | SlimFaas nodes in this demo | 3, persistent volumes | 3, persistent local directory | 1, persistent Docker volumes |
-| Dashboard | `http://127.0.0.1:30021` with port-forward | `http://127.0.0.1:30020` | `http://127.0.0.1:30021` |
+| Dashboard | `http://127.0.0.1:30021` with a port-forward to `slimfaas-private:5000` | `http://127.0.0.1:30020` | `http://127.0.0.1:30021` |
 | Typical use | Cluster evaluation and deployment | Application development and debugging | Container-based local evaluation |
 
 Use one demo at a time: the local cluster's direct node ports overlap with the other demos. The local entrypoint distributes requests among real SlimFaas/Raft nodes; it is not a simulated Kubernetes cluster.
