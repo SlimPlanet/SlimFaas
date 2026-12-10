@@ -139,7 +139,7 @@ public partial class KubernetesService
                 {
                     FunctionMetadata metadata = FunctionMetadataParser.Parse(
                         new Dictionary<string, string>(annotations, StringComparer.Ordinal),
-                        name, _annotationWarnings, deploymentListItem.Metadata.Annotations);
+                        name, _annotationWarnings);
                     ResourcesConfiguration? resources = ExtractResources(deploymentListItem.Spec.Template?.Spec?.Containers);
 
                     DeploymentInformation deploymentInformation = new(
@@ -384,7 +384,7 @@ public partial class KubernetesService
                 {
                     FunctionMetadata metadata = FunctionMetadataParser.Parse(
                         new Dictionary<string, string>(annotations, StringComparer.Ordinal),
-                        name, _annotationWarnings, deploymentListItem.Metadata.Annotations);
+                        name, _annotationWarnings);
                     ResourcesConfiguration? resources = ExtractResources(deploymentListItem.Spec.Template?.Spec?.Containers);
                     DeploymentInformation deploymentInformation = new(
                         name,

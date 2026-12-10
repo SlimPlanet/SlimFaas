@@ -6,36 +6,6 @@ namespace SlimFaas.Tests.Kubernetes;
 
 public sealed class FunctionMetadataParserTests
 {
-    [Theory]
-    [InlineData("public", "private", FunctionVisibility.Private)]
-    [InlineData("private", "public", FunctionVisibility.Public)]
-    [InlineData("private", null, FunctionVisibility.Private)]
-    public void AccessOverridesLegacyVisibilityAndControllerTakesPrecedence(
-        string templateAccess, string? controllerAccess, FunctionVisibility expected)
-    {
-        var template = new Dictionary<string, string>
-        {
-            [FunctionAnnotationNames.DefaultVisibility] = "Public",
-            [FunctionAnnotationNames.PathsStartWithVisibility] = "Public:/legacy",
-            [FunctionAnnotationNames.Access] = templateAccess
-        };
-        var controller = new Dictionary<string, string>();
-        if (controllerAccess is not null)
-            controller.Add(FunctionAnnotationNames.Access, controllerAccess);
-
-        var metadata = FunctionMetadataParser.Parse(template, "demo", null, controller);
-        Assert.Equal(expected, metadata.Visibility);
-        Assert.Equal(expected == FunctionVisibility.Private ? 0 : 1, metadata.PathsStartWithVisibility.Count);
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData("1")]
-    [InlineData("privat")]
-    public void UnknownAccessIsRejected(string value) =>
-        Assert.Throws<FormatException>(() => FunctionMetadataParser.Parse(
-            new Dictionary<string, string> { [FunctionAnnotationNames.Access] = value }, "demo"));
-
     [Fact]
     public void ParsePrefersCanonicalMinimumsAndWarnsOncePerFunctionAndLegacyName()
     {

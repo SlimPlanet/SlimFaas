@@ -106,7 +106,7 @@ Run a SlimFaas image that supports `SlimFaas__PublicPort` and `SlimFaas__Private
 The same rules apply to `/async-function`. The public port serves only these two invocation routes. Use the internal Service for the dashboard, events, callbacks, probes and other APIs, which keep their existing endpoint-specific checks. The dedicated WebSocket port is reachable within the namespace, and Raft traffic is limited to SlimFaas peers.
 
 1. Before enabling the private listener, remove any external route, NodePort or LoadBalancer that forwards to port 5000 or directly to a protected function. Keep the existing headless Service and its PVCs. For a live migration, apply the policies and complete the rollout before switching external traffic.
-2. Select protected function pods with the pod-template label `slimfaas.io/protected: "true"`. The demo sets it on `fibonacci4`. Its controller annotation `slimfaas.io/access: private` configures routing. Standard NetworkPolicy selects **labels**, so both settings matter. Restrict permission to change trusted pod labels, workload specs and policies. Ingress permissions from other NetworkPolicies are additive.
+2. In the demo, `fibonacci4` already has the pod-template annotation `SlimFaas/DefaultVisibility: "Private"`. The example NetworkPolicy selects the same pods by their existing `app: fibonacci4` label. When deploying another private function, adapt the selector to its pod labels. Review all policies selecting those pods because Kubernetes combines their allowed ingress rules. See [Security](security.md).
 3. Apply the Services and policies, then enable both declared ports together. These commands assume the base demo above is already running.
 
 ```bash

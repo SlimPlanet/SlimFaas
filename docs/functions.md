@@ -121,21 +121,19 @@ SlimFaas exposes a route to check the readiness status of all registered functio
 
 ## 5. Private vs. Public Functions
 
-Functions default to **Public**. For Kubernetes Deployments and StatefulSets, set `metadata.annotations["slimfaas.io/access"]` to `public` or `private`. A controller annotation takes precedence over the same pod-template annotation, followed by the legacy pod-template setting `SlimFaas/DefaultVisibility`. Setting `slimfaas.io/access: private` makes every invocation path private, including paths previously marked public. Use the legacy default with explicit path exceptions for mixed visibility. Invalid access values exclude the workload from discovery.
-
-With separate function listeners, the public port returns `403` for private paths and the private port accepts both visibilities. SlimFaas uses the local TCP port for that decision. The CNI controls who can connect to each port and to the backend pods. See [Kubernetes network isolation](get-started-kubernetes.md#isolate-public-and-private-function-calls).
-
-For example, the following pod-template configuration uses a private default and explicit path exceptions.
+Functions default to **Public**. To make a Kubernetes Deployment or StatefulSet private, set `SlimFaas/DefaultVisibility` to `Private` on its pod template. Use `SlimFaas/PathsStartWithVisibility` to make exceptions for specific path prefixes. For example, the public listener can serve paths beginning with `/health` on this private function.
 
 ```yaml
-metadata:
-    annotations:
+spec:
+  template:
+    metadata:
+      annotations:
+        SlimFaas/Function: "true"
         SlimFaas/DefaultVisibility: "Private"
-        # or define paths:
-        SlimFaas/PathsStartWithVisibility: "Private:/mypath,Public:/otherpath"
-        SlimFaas/DefaultTrust: "Trusted"
+        SlimFaas/PathsStartWithVisibility: "Public:/health"
 ```
-This helps you control which services can call certain endpoints.
+
+With separate function listeners, the public port returns `403` for private paths and the private port accepts both visibilities. SlimFaas uses the local TCP port for that decision. The cluster network controls which pods can reach each listener. The receiving application authenticates callers and authorizes operations. See [Security](security.md).
 
 `SlimFaas/PathsStartWithVisibility` rules are evaluated in their declared order. The first matching path prefix determines visibility; matching ignores case and an optional leading `/`. Rules that do not match are skipped silently. If no rule matches, the configured function visibility applies.
 

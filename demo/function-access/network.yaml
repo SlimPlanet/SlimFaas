@@ -29,7 +29,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      slimfaas.io/protected: "true"
+      app: fibonacci4
   policyTypes: [Ingress]
   ingress:
     - from:
