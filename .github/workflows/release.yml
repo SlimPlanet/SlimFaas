@@ -106,6 +106,23 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+  validate:
+    needs: [prepare, sign]
+    if: needs.prepare.outputs.channel == 'validate'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_CHANNEL: validate
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/verify-release
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          source_sha: ${{ needs.prepare.outputs.source_sha }}
   stage:
     needs: [prepare, sign]
     if: needs.prepare.outputs.channel != 'validate'
@@ -267,6 +284,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/verify-release
         with:
+          from-release: 'true'
           version: ${{ env.RELEASE_VERSION }}
           source_sha: ${{ env.RELEASE_SHA }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -285,7 +303,8 @@ jobs:
     runs-on: ubuntu-24.04
     environment: release
     permissions:
-      contents: read
+      # GitHub requires push access to see draft releases.
+      contents: write
       actions: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -294,10 +313,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
           persist-credentials: false
       - uses: ./.github/actions/verify-release
         with:
+          from-release: 'true'
           version: ${{ env.RELEASE_VERSION }}
           source_sha: ${{ env.RELEASE_SHA }}
       - run: python3 .bin/release.py resume-run

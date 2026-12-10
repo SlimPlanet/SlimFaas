@@ -416,17 +416,27 @@ class CollisionAndResume(unittest.TestCase):
                 release.resume_run({"run_id": "123", "source_sha": SOURCE})
             self.assertEqual(command.call_count, 1)
 
-    def test_resume_reads_the_manifest_of_a_draft(self):
-        def download_manifest(*args):
-            (Path(args[-1]) / "release.json").write_text(json.dumps({
-                "version": VERSION, "repository": lib.REPOSITORY, "source_sha": SOURCE}))
-
-        with patch.dict(os.environ, GITHUB_SHA=SOURCE, GITHUB_REPOSITORY=lib.REPOSITORY, GITHUB_REF="refs/heads/main", RELEASES_ENABLED="true"), \
-                patch.object(release, "source_on_main"), patch.object(release, "check_tag"), \
-                patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}), \
-                patch.object(release, "run", side_effect=download_manifest), patch.object(release, "emit") as emit:
+    def test_resume_prepares_from_the_tag_without_draft_access(self):
+        main_sha = "b" * 40
+        with patch.dict(os.environ, GITHUB_SHA=main_sha, GITHUB_REPOSITORY=lib.REPOSITORY, GITHUB_REF="refs/heads/main", RELEASES_ENABLED="true"), \
+                patch.object(release, "source_on_main") as on_main, patch.object(release, "run", return_value=SOURCE) as command, \
+                patch.object(release, "find_release", side_effect=AssertionError("Read-only job consulted a draft")), \
+                patch.object(release, "emit") as emit:
             release.prepare("resume", VERSION)
-        emit.assert_called_once_with(version=VERSION, source_sha=SOURCE, channel="alpha", resume=True, published=False)
+        command.assert_called_once_with("git", "rev-parse", "--verify", f"refs/tags/{VERSION}^{{commit}}", capture=True)
+        self.assertEqual([call.args for call in on_main.call_args_list], [(main_sha,), (SOURCE,)])
+        emit.assert_called_once_with(version=VERSION, source_sha=SOURCE, channel="alpha", resume=True)
+
+    def test_resume_rejects_validation_versions_and_missing_tags(self):
+        with patch.dict(os.environ, GITHUB_SHA=SOURCE, GITHUB_REPOSITORY=lib.REPOSITORY, GITHUB_REF="refs/heads/main", RELEASES_ENABLED="true"), \
+                patch.object(release, "source_on_main"), patch.object(release, "emit") as emit, \
+                patch.object(release, "run", side_effect=subprocess.CalledProcessError(1, "git")) as command:
+            with self.assertRaisesRegex(ValueError, "Validation candidates"):
+                release.prepare("resume", "0.85.0-dev.6")
+            command.assert_not_called()
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.prepare("resume", VERSION)
+            emit.assert_not_called()
 
     def test_preview_cannot_run_from_fork_or_branch(self):
         for repository, ref in [("someone/SlimFaas", "refs/heads/main"), (lib.REPOSITORY, "refs/heads/topic")]:

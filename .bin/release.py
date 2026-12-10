@@ -48,22 +48,13 @@ def prepare(mode, tag):
             raise ValueError("Complete release setup, then set RELEASES_ENABLED=true")
         source_on_main(source_sha)
     if mode == "resume":
-        metadata = find_release(tag)
-        if metadata is None:
-            raise ValueError(f"No release to resume for {tag}")
-        with tempfile.TemporaryDirectory() as temporary:
-            run("gh", "release", "download", tag, "--repo", REPOSITORY, "--pattern", "release.json", "--dir", temporary)
-            manifest = json.loads((Path(temporary) / "release.json").read_text())
-        source_sha = manifest["source_sha"]
-        source_on_main(source_sha)
-        if manifest["version"] != tag or manifest["repository"] != REPOSITORY:
-            raise ValueError("Resume manifest does not match the selected release")
-        version = tag
-        channel = version_parts(version)[3] or "stable"
+        channel = version_parts(tag)[3] or "stable"
         if channel == "dev":
             raise ValueError("Validation candidates cannot be published")
-        check_tag(version, source_sha)
-        emit(version=version, source_sha=source_sha, channel=channel, resume=True, published=not metadata["isDraft"])
+        # The protected resume job verifies the signed release against this tag and commit.
+        source_sha = run("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}", capture=True)
+        source_on_main(source_sha)
+        emit(version=tag, source_sha=source_sha, channel=channel, resume=True)
         return
     if mode == "stable":
         if tag != current or version_parts(tag)[3]:
@@ -78,7 +69,7 @@ def prepare(mode, tag):
     else:
         version = f"{current}-dev.{os.environ['GITHUB_RUN_NUMBER']}"
         channel = "validate"
-    emit(version=version, source_sha=source_sha, channel=channel, resume=False, published=False)
+    emit(version=version, source_sha=source_sha, channel=channel, resume=False)
 
 
 def check_tag(version, source_sha):
