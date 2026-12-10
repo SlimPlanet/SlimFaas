@@ -1,6 +1,6 @@
 # Get Started with Docker Compose
 
-Use the Docker orchestrator to explore four functions, events, jobs and data in the SlimFaas dashboard. This demonstration uses one SlimFaas node and persistent Docker volumes.
+Use the Docker orchestrator to explore four functions, events, jobs and data in the SlimFaas dashboard. This demonstration uses one SlimFaas node and named Docker volumes. On each startup, the Docker orchestrator clears the node’s SlimData directory. Restarting SlimFaas resets the tour’s stored keys and stream history. Complete the tour in one session.
 
 ## Before you start
 
@@ -127,4 +127,4 @@ With Podman, use the same helper for cleanup:
 
 SlimFaas-created replicas and templates can survive Compose cleanup. Before removing any remaining containers, inspect only the demonstrated function labels and names with `docker ps -a`; remove the specific demo containers you identify. Do not use a global container prune.
 
-Named data and backup volumes are retained. To reset this dedicated demo, use the same `down` command with `--volumes` after removing its remaining managed containers. This deletes the demo's stored data.
+Compose retains the named volumes after `down`. SlimFaas clears the node’s data directory on its next startup. To remove the volumes themselves, use `down --volumes` after removing this demo’s remaining managed containers.
