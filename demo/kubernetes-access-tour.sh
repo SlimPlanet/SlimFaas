@@ -91,8 +91,11 @@ check_raft_peer() {
   protocol=$(
     "${k[@]}" -n "$namespace" exec slimfaas-0 -c slimfaas -- wget -Y off -q -T 5 -O - "http://$1" # NOSONAR - S5332: read-only check on the demo Raft listener.
   )
-  [[ "$protocol" == SLDC/* ]]
-  echo "slimfaas-0 -> $1 returned $protocol"
+  if [[ ! "$protocol" =~ ^SLDC/[0-9]+$ ]]; then
+    printf 'slimfaas-0 -> %s returned an invalid SlimData protocol identifier\n' "$1" >&2
+    return 1
+  fi
+  printf 'slimfaas-0 -> %s reached the SlimData protocol endpoint\n' "$1"
 }
 
 check_raft_peer "$raft_service"
