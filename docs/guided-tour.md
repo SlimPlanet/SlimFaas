@@ -6,7 +6,7 @@ In **Live Stream**, blue circles represent requests, purple diamonds publication
 
 ## Prepare your workspace
 
-Complete one of the [three installation guides](get-started.md) first. This tour uses the supplied Fibonacci demos, including the tutorial overlay for Compose. Run commands in Bash from the cloned repository root, or from the extracted precompiled local demo directory. Use the repository checkout for the Kubernetes exercises. Install `curl` and `jq`; Bruno is an alternative to the terminal examples.
+Complete one of the [three installation guides](get-started.md) first. This tour uses the supplied Fibonacci demos, including the base Compose services. Run commands in Bash from the cloned repository root, or from the extracted precompiled local demo directory. Use the repository checkout for the Kubernetes exercises. Install `curl` and `jq`; Bruno is an alternative to the terminal examples.
 
 On Windows, use **Git Bash** for the commands and scripts below; WSL is not required. Git Bash includes cURL, but `jq` is a separate prerequisite. Run `command -v curl jq` and `jq --version` before starting. If either tool is missing, install it and add its directory to this terminal's `PATH`. PowerShell can start the local bundle with `start.ps1`; its syntax is different from these Bash examples.
 
@@ -277,7 +277,7 @@ Additional ready replicas can increase async processing capacity up to ten simul
 |---|---|---|---|
 | Kubernetes | 10 | At most one additional pod per 10 seconds | 20 seconds, then at most one pod removed per 10 seconds |
 | Local, including the precompiled bundle | 10 | At most one additional process per 10 seconds | 20 seconds, then at most one process removed per 10 seconds |
-| Docker Compose tutorial overlay | 4 | Default policies: up to 4 pods or 100% per 15 seconds | Default 300-second stabilization |
+| Docker / Podman Compose | 4 | Default policies: up to 4 pods or 100% per 15 seconds | Default 300-second stabilization |
 
 For this `Value` trigger, the initial recommendation is `ceil(current replicas × metric / 10)`, then bounded by the replica ceiling, policies and stabilization. For example, a metric of `80` with one current replica recommends `8` before those limits. This is not a promise that eight replicas immediately become ready.
 
