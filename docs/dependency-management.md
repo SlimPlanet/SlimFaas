@@ -22,7 +22,12 @@ This page describes how SlimFaas selects, updates, pins and retires third-party 
 
 ## Updating dependencies
 
-- [Dependabot](../.github/dependabot.yml) is configured for security updates. Each entry sets `open-pull-requests-limit: 0` to disable scheduled version updates. Maintainers submit routine upgrades separately.
+[Dependabot](../.github/dependabot.yml) opens grouped security PRs per ecosystem across the configured directories. npm and pnpm share the JavaScript group. NuGet, Python, Docker and GitHub Actions each have their own group. Scheduled version updates are disabled with `open-pull-requests-limit: 0`.
+
+Dependabot can open a PR as soon as a fix is available. The **Dependabot release age** CI check verifies that every added version, including resolved transitive dependencies, has been published for at least 168 hours. It uses GitHub's automatic read-only token. GitHub's dependency diff and registry dates from deps.dev cover npm, NuGet and PyPI. The check also inspects changed declarations, container tag push dates and the GitHub release corresponding to each updated action SHA.
+
+Require **CI / required** on `main` to enforce the age check before merging. If a grouped PR is too young, the log reports when its newest version becomes eligible. Choose **Re-run failed jobs** after that time. Missing or inconsistent publication evidence also blocks the check and needs investigation.
+
 - Every update runs the full CI: unit tests, coverage, SonarCloud, FOSSA, Docker builds and the native AOT publish for the runtime projects.
 - Major updates and base-image changes are reviewed by a maintainer and tested with the local end-to-end demo (`dotnet run --project src/SlimFaas -- local validate -f ../../slimfaas.local.yaml`) before merge.
 - After any change, regenerate every affected lockfile and commit it together with the manifest change.

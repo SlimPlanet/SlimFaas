@@ -30,6 +30,10 @@ public class SlimFaasOptions
     /// </summary>
     public string[] TrustedProxies { get; set; } = [];
 
+    /// <summary>Pair of declared HTTP container ports used for CNI-isolated function invocation.</summary>
+    public int? PublicPort { get; set; }
+    public int? PrivatePort { get; set; }
+
     /// <summary>
     /// Jobs configuration in JSON format
     /// </summary>

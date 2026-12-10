@@ -12,6 +12,6 @@ spec:
         pathType: Prefix
         backend:
           service:
-            name: slimfaas
+            name: slimfaas-public
             port:
-              number: 5000
+              number: 5001

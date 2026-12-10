@@ -8,8 +8,8 @@ namespace SlimFaas.Endpoints
         [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Debug, Message = "{FunctionName} not found 404")]
         internal static partial void LogNotFound404(this global::Microsoft.Extensions.Logging.ILogger logger, string functionName);
 
-        [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Debug, Message = "{FunctionName} not found 404 because is private 404")]
-        internal static partial void LogNotFound404BecauseIsPrivate(this global::Microsoft.Extensions.Logging.ILogger logger, string functionName);
+        [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Debug, Message = "Private invocation denied for {FunctionName}")]
+        internal static partial void LogPrivateInvocationDenied(this global::Microsoft.Extensions.Logging.ILogger logger, string functionName);
 
         [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Debug, Message = "Request aborted by client for {FunctionName}")]
         internal static partial void LogRequestAbortedByClientFor(this global::Microsoft.Extensions.Logging.ILogger logger, string functionName);

@@ -6,7 +6,7 @@ In **Live Stream**, blue circles represent requests, purple diamonds publication
 
 ## Prepare your workspace
 
-Complete one of the [three installation guides](get-started.md) first. This tour uses the supplied Fibonacci demos, including the tutorial overlay for Compose. Run commands in Bash from the cloned repository root, or from the extracted precompiled local demo directory. Both contain the same `demo/` paths. Install `curl` and `jq`; Bruno is an alternative to the terminal examples.
+Complete one of the [three installation guides](get-started.md) first. This tour uses the supplied Fibonacci demos, including the base Compose services. Run commands in Bash from the cloned repository root, or from the extracted precompiled local demo directory. Use the repository checkout for the Kubernetes exercises. Install `curl` and `jq`; Bruno is an alternative to the terminal examples.
 
 On Windows, use **Git Bash** for the commands and scripts below; WSL is not required. Git Bash includes cURL, but `jq` is a separate prerequisite. Run `command -v curl jq` and `jq --version` before starting. If either tool is missing, install it and add its directory to this terminal's `PATH`. PowerShell can start the local bundle with `start.ps1`; its syntax is different from these Bash examples.
 
@@ -19,6 +19,8 @@ export BASE_URL=http://127.0.0.1:30020
 # Unique identifiers keep each run independent.
 export TOUR_ID="tour-$(date +%s)-$$"
 ```
+
+On Kubernetes, run `kubectl -n slimfaas-demo port-forward svc/slimfaas-private 30021:5000` in a separate terminal. Keep it open for the entire tour, including the dashboard, jobs, callbacks and Streams. The optional public NodePort serves function invocations only.
 
 Open `$BASE_URL/` in your browser. The live network map opens immediately. Select a function or job to see its details, or use **Views → Overview** for the tables. Animations are live: open the page before running the requests. Replica state may take a few updates to appear.
 
@@ -36,10 +38,16 @@ cd ../..
 
 The **Manual** folder contains persistent connections, callback diagnostics and operations whose result depends on the environment. Run those individually, following their request documentation. The collection contains only portable sample content; it does not need files from the original author's machine.
 
-For a repeatable terminal check after exploring the steps:
+For a repeatable terminal check on native local or Compose:
 
 ```bash
 BASE_URL="$BASE_URL" bash demo/smoke-tour.sh
+```
+
+On Kubernetes, include the two-namespace NetworkPolicy checks in the same run. Use the context of the private port-forward. This requires permission to create a temporary namespace.
+
+```bash
+BASE_URL="$BASE_URL" TOUR_KUBE_CONTEXT="$(kubectl config current-context)" bash demo/smoke-tour.sh
 ```
 
 The script checks readiness, executes the core operations, waits for its Fibonacci
@@ -107,7 +115,22 @@ curl -i -X POST "$BASE_URL/function/fibonacci1/fibonacci4" \
   -H 'Content-Type: application/json' --data '{"input":10}'
 ```
 
-`fibonacci4` is private. An external caller normally receives `404`; a trusted function can call it through the second route. In native local mode, local callers can share the same trusted loopback address as function processes and be classified as internal. Kubernetes port-forward can also change the source identity. Treat this as a demonstration of configuration, not a test of network isolation. Use Kubernetes with the intended ingress/source-IP configuration to validate access boundaries.
+`fibonacci4` is private. In the Kubernetes demo, the first call reaches it on the private listener and returns `200`. The second calls the public sample `fibonacci1`, which invokes `fibonacci4` through SlimFaas inside the namespace. Native local and Compose use a single listener. There, an external caller gets `404` for the private function and a trusted caller gets `200`. Native processes share loopback addresses.
+
+**Compare the two Kubernetes listeners.** Keep the private port-forward running and open a second terminal for the public one:
+
+```bash
+kubectl -n slimfaas-demo port-forward svc/slimfaas-public 30024:5001
+```
+
+```bash
+curl -i http://127.0.0.1:30024/function/fibonacci1/hello/tour  # 200
+curl -i http://127.0.0.1:30024/function/fibonacci4/hello/tour  # 403
+```
+
+In Bruno, select **Kubernetes** and run **Manual / 01 Private function** and **Manual / 19 Public listener rejects private function**. Keep `baseUrl` on the private forward for the other chapters.
+
+Port-forwarding checks SlimFaas routing. To exercise the CNI as well, run `bash demo/kubernetes-access-tour.sh "$(kubectl config current-context)" slimfaas-demo`. A pod in another namespace can call the public listener but cannot connect to the private listener. An ordinary pod in the demo namespace can invoke `fibonacci4` through SlimFaas, while direct connections to its Service and pod IP are blocked. The same test checks that another SlimFaas replica can read the SlimData protocol on port 3262 and that both application pods are blocked. [Kubernetes setup and access rules](get-started-kubernetes.md#isolate-public-and-private-function-calls).
 
 Delete the downloaded sample when finished:
 
@@ -254,7 +277,7 @@ Additional ready replicas can increase async processing capacity up to ten simul
 |---|---|---|---|
 | Kubernetes | 10 | At most one additional pod per 10 seconds | 20 seconds, then at most one pod removed per 10 seconds |
 | Local, including the precompiled bundle | 10 | At most one additional process per 10 seconds | 20 seconds, then at most one process removed per 10 seconds |
-| Docker Compose tutorial overlay | 4 | Default policies: up to 4 pods or 100% per 15 seconds | Default 300-second stabilization |
+| Docker / Podman Compose | 4 | Default policies: up to 4 pods or 100% per 15 seconds | Default 300-second stabilization |
 
 For this `Value` trigger, the initial recommendation is `ceil(current replicas × metric / 10)`, then bounded by the replica ceiling, policies and stabilization. For example, a metric of `80` with one current replica recommends `8` before those limits. This is not a promise that eight replicas immediately become ready.
 

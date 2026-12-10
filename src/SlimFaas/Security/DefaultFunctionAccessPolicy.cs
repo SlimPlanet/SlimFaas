@@ -1,4 +1,5 @@
 using System.Net;
+using SlimFaas.Endpoints;
 using SlimFaas.Jobs;
 using SlimFaas.Kubernetes;
 using SlimFaas.WebSocket;
@@ -45,24 +46,8 @@ public sealed class DefaultFunctionAccessPolicy(
             .SelectMany(f => f.Pods)
             .Select(p => p.Ip);
 
-    public FunctionVisibility ResolveVisibility(DeploymentInformation function, string path)
-    {
-        if (function.PathsStartWithVisibility is not { Count: > 0 })
-            return function.Visibility;
-
-        var p = path ?? string.Empty;
-
-        foreach (var rule in function.PathsStartWithVisibility)
-        {
-            if (string.IsNullOrWhiteSpace(rule.Path))
-                continue;
-
-            if (p.StartsWith(rule.Path, StringComparison.OrdinalIgnoreCase))
-                return rule.Visibility;
-        }
-
-        return function.Visibility;
-    }
+    public FunctionVisibility ResolveVisibility(DeploymentInformation function, string path) =>
+        FunctionEndpointsHelpers.GetFunctionVisibility(logger, function, path);
 
     public bool CanAccessFunction(HttpContext context,
         DeploymentInformation function, string path)
@@ -71,7 +56,7 @@ public sealed class DefaultFunctionAccessPolicy(
         if (visibility == FunctionVisibility.Public)
             return true;
 
-        return IsInternalRequest(context);
+        return FunctionListeners.AllowsPrivateInvocation(context) ?? IsInternalRequest(context);
     }
 
     public List<DeploymentInformation> GetAllowedSubscribers(HttpContext context, string eventName)

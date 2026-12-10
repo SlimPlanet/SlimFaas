@@ -105,6 +105,10 @@ services:
             "fibonacci-ws": {
               "Image": "slimfaas-tour-batch:local",
               "ImagesWhitelist": [],
+              "Resources": {
+                "Requests": { "cpu": "100m", "memory": "128Mi" },
+                "Limits": { "cpu": "400m", "memory": "256Mi" }
+              },
               "DependsOn": [],
               "Environments": [
                 { "Name": "SLIMFAAS_WS_URL", "Value": "ws://slimfaas:5003/ws" },

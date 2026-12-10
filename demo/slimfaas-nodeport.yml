@@ -9,7 +9,8 @@ spec:
     app: slimfaas
   ports:
     - name: "http"
-      port: 5000
+      port: 5001
+      targetPort: public-http
       nodePort: 30021
   externalTrafficPolicy: Local  # Preserve source IP
 ---

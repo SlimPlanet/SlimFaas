@@ -15,13 +15,13 @@ from pathlib import Path
 BASE_URL = "http://127.0.0.1:30020"
 
 
-def request(route, method="GET", data=None):
+def request(route, method="GET", data=None, *, timeout=120):
     headers = {}
     if isinstance(data, dict):
         data = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(BASE_URL + route, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=120) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.status, response.read()
 
 
@@ -50,18 +50,26 @@ def wait_for_ready(process):
             time.sleep(.2)
 
 
-def wait_for_job(job_id):
-    deadline = time.monotonic() + 120
-    while True:
-        jobs = json.loads(request("/job/fibonacci")[1])
-        matching = [item for item in jobs if item["Id"] == job_id]
-        if matching and matching[0]["Status"] == "Succeeded":
-            return
-        if matching and matching[0]["Status"] == "Failed":
-            raise RuntimeError(f"Smoke job failed: {matching}")
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Smoke job did not succeed: {jobs}")
-        time.sleep(.2)
+def wait_for_job(job_id, timeout=120):
+    deadline = time.monotonic() + timeout
+    status = "not listed"
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            jobs = json.loads(request("/job/fibonacci", timeout=remaining)[1])
+        except urllib.error.HTTPError as error:
+            if error.code != 503:
+                raise
+            error.close()
+            status = "HTTP 503"
+        else:
+            job = next((item for item in jobs if item["Id"] == job_id), None)
+            status = job["Status"] if job else "not listed"
+            if status == "Succeeded":
+                return
+            if status == "Failed":
+                raise RuntimeError(f"Smoke job failed: {job}")
+        time.sleep(min(.2, max(0, deadline - time.monotonic())))
+    raise TimeoutError(f"Smoke job {job_id} did not succeed. Last observation: {status}")
 
 
 def exercise_cluster(first_start):
@@ -69,6 +77,15 @@ def exercise_cluster(first_start):
     assert b"<html" in request("/")[1].lower(), "Dashboard missing"
     assert request("/function/fibonacci1/hello/local")[1] == b"Hello local!"
     if first_start:
+        # Exercise the replica's own application and SlimData sockets.
+        with urllib.request.urlopen("http://127.0.0.1:3262/SlimData/protocol", timeout=5) as response:
+            assert response.status == 200 and response.read().startswith(b"SLDC/")
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:30021/SlimData/leader", timeout=5):
+                raise AssertionError("SlimData leader discovery was served on the application listener")
+        except urllib.error.HTTPError as error:
+            with error:
+                assert error.code == 404, error.code
         result = json.loads(request("/function/fibonacci1/fibonacci", "POST", {"Input": 10})[1])
         assert result["result"] == 55, result
         assert request("/data/sets/dotnet11-restart", "POST", b"persisted")[0] == 200

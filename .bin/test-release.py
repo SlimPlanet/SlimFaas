@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import urllib.error
 import zipfile
 
@@ -194,6 +194,55 @@ class Inventory(unittest.TestCase):
         self.assertIn("--deny-self-hosted-runners", invocation)
 
 
+class ReleaseCi(unittest.TestCase):
+    def setUp(self):
+        head = "b" * 40
+        commits = f"repos/{lib.REPOSITORY}/commits"
+        checks = [{"id": i, "name": f"build {i}"} for i in range(175)]
+        self.required = {"id": 1000, "name": "CI / required", "app": {"slug": "github-actions"}, "conclusion": "success"}
+        self.dco = {"id": 1, "name": "DCO", "app": {"slug": "dco"}, "conclusion": "success"}
+        self.fossa = {"context": "License Compliance", "state": "success"}
+        pull = {"merged_at": "2026-12-09", "base": {"ref": "main"}, "merge_commit_sha": SOURCE, "head": {"sha": head}}
+        self.source_checks = [{"check_runs": checks[:100]}, {"check_runs": checks[100:] + [self.required]}]
+        pages = {
+            f"{commits}/{SOURCE}/check-runs": self.source_checks,
+            f"{commits}/{SOURCE}/pulls": [[{"merged_at": None}], [pull]],
+            f"{commits}/{head}/check-runs": [{"check_runs": checks[:100]}, {"check_runs": [self.dco]}],
+            f"{commits}/{head}/status": [{"statuses": [{"context": "lint"}]}, {"statuses": [self.fossa]}],
+        }
+
+        def gh_api(*args, **kwargs):
+            endpoint = args[-1].split("?")[0]
+            response = pages[endpoint]
+            if "--paginate" in args:
+                self.assertIn("--slurp", args)
+                return json.dumps(response)
+            return json.dumps(response[0])
+
+        self.enterContext(patch.object(lib, "run", side_effect=gh_api))
+        self.enterContext(patch.object(release, "source_on_main"))
+
+    def test_accepts_required_checks_on_later_pages(self):
+        release.check_ci(SOURCE)
+
+    def test_newest_trusted_check_must_succeed_across_pages(self):
+        first_page = self.source_checks[0]["check_runs"]
+        first_page[0] = dict(self.required, id=999)
+        first_page[1] = dict(self.required, id=1001, app={"slug": "other-app"})
+        self.required["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "CI / required"):
+            release.check_ci(SOURCE)
+
+    def test_requires_trusted_dco_and_successful_license_status_on_the_pr_head(self):
+        self.dco["app"] = {"slug": "other-app"}
+        with self.assertRaisesRegex(ValueError, "DCO"):
+            release.check_ci(SOURCE)
+        self.dco["app"] = {"slug": "dco"}
+        self.fossa["state"] = "pending"
+        with self.assertRaisesRegex(ValueError, "FOSSA"):
+            release.check_ci(SOURCE)
+
+
 class CollisionAndResume(unittest.TestCase):
     def test_release_lookup_includes_pending_tags_and_propagates_api_failures(self):
         for result in (None, {"databaseId": 123, "isDraft": True}, {"databaseId": 123, "isDraft": False}):
@@ -367,17 +416,27 @@ class CollisionAndResume(unittest.TestCase):
                 release.resume_run({"run_id": "123", "source_sha": SOURCE})
             self.assertEqual(command.call_count, 1)
 
-    def test_resume_reads_the_manifest_of_a_draft(self):
-        def download_manifest(*args):
-            (Path(args[-1]) / "release.json").write_text(json.dumps({
-                "version": VERSION, "repository": lib.REPOSITORY, "source_sha": SOURCE}))
-
-        with patch.dict(os.environ, GITHUB_SHA=SOURCE, GITHUB_REPOSITORY=lib.REPOSITORY, GITHUB_REF="refs/heads/main", RELEASES_ENABLED="true"), \
-                patch.object(release, "source_on_main"), patch.object(release, "check_tag"), \
-                patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}), \
-                patch.object(release, "run", side_effect=download_manifest), patch.object(release, "emit") as emit:
+    def test_resume_prepares_from_the_tag_without_draft_access(self):
+        main_sha = "b" * 40
+        with patch.dict(os.environ, GITHUB_SHA=main_sha, GITHUB_REPOSITORY=lib.REPOSITORY, GITHUB_REF="refs/heads/main", RELEASES_ENABLED="true"), \
+                patch.object(release, "source_on_main") as on_main, patch.object(release, "run", return_value=SOURCE) as command, \
+                patch.object(release, "find_release", side_effect=AssertionError("Read-only job consulted a draft")), \
+                patch.object(release, "emit") as emit:
             release.prepare("resume", VERSION)
-        emit.assert_called_once_with(version=VERSION, source_sha=SOURCE, channel="alpha", resume=True, published=False)
+        command.assert_called_once_with("git", "rev-parse", "--verify", f"refs/tags/{VERSION}^{{commit}}", capture=True)
+        self.assertEqual([call.args for call in on_main.call_args_list], [(main_sha,), (SOURCE,)])
+        emit.assert_called_once_with(version=VERSION, source_sha=SOURCE, channel="alpha", resume=True)
+
+    def test_resume_rejects_validation_versions_and_missing_tags(self):
+        with patch.dict(os.environ, GITHUB_SHA=SOURCE, GITHUB_REPOSITORY=lib.REPOSITORY, GITHUB_REF="refs/heads/main", RELEASES_ENABLED="true"), \
+                patch.object(release, "source_on_main"), patch.object(release, "emit") as emit, \
+                patch.object(release, "run", side_effect=subprocess.CalledProcessError(1, "git")) as command:
+            with self.assertRaisesRegex(ValueError, "Validation candidates"):
+                release.prepare("resume", "0.85.0-dev.6")
+            command.assert_not_called()
+            with self.assertRaises(subprocess.CalledProcessError):
+                release.prepare("resume", VERSION)
+            emit.assert_not_called()
 
     def test_preview_cannot_run_from_fork_or_branch(self):
         for repository, ref in [("someone/SlimFaas", "refs/heads/main"), (lib.REPOSITORY, "refs/heads/topic")]:
@@ -399,6 +458,42 @@ class CollisionAndResume(unittest.TestCase):
             release.finalize(Path("unused"), manifest)
         self.assertEqual(command.call_args.args, ("gh", "release", "edit", VERSION, "--repo", lib.REPOSITORY,
                                                   "--draft=false", "--prerelease=true", "--latest=false"))
+
+    def test_publish_images_waits_for_the_signature_without_republishing(self):
+        image = {"name": "axaguildev/slimfaas", "digest": "sha256:" + "a" * 64, "file": "slimfaas.oci.tar"}
+        directory = Path("unused")
+        tagged = f"{image['name']}:{VERSION}"
+        immutable = f"{image['name']}@{image['digest']}"
+        verify = call("cosign", "verify", "--certificate-identity-regexp",
+                      r"https://github\.com/SlimPlanet/SlimFaas/\.github/workflows/(main|release)\.yml@refs/heads/main",
+                      "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", immutable)
+        missing = subprocess.CalledProcessError(10, "cosign")
+        with patch.object(release, "image_digest", side_effect=[None, image["digest"]]), \
+                patch.object(release, "run", side_effect=[None, None, missing, None]) as command, \
+                patch.object(release.time, "sleep") as sleep:
+            release.publish_images(directory, {"version": VERSION, "images": [image]})
+        self.assertEqual(command.call_args_list, [
+            call("regctl", "image", "import", tagged, directory / image["file"]),
+            call("cosign", "sign", "--yes", immutable),
+            verify,
+            verify,
+        ])
+        sleep.assert_called_once_with(10)
+
+    def test_finalize_never_promotes_channels_when_image_signature_verification_fails(self):
+        image = {"name": "axaguildev/slimfaas", "digest": "sha256:" + "a" * 64}
+        manifest = {"version": VERSION, "images": [image]}
+        # Cosign uses 10 for an absent signature and 12 when none match the policy.
+        for exit_code, attempts in [(10, 7), (12, 1)]:
+            with self.subTest(exit_code=exit_code), patch.object(release, "registry_files"), \
+                    patch.object(release, "image_digest", return_value=image["digest"]), \
+                    patch.object(release, "run", side_effect=subprocess.CalledProcessError(exit_code, "cosign")) as command, \
+                    patch.object(release.time, "sleep") as sleep:
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    release.finalize(Path("unused"), manifest)
+                self.assertEqual(raised.exception.returncode, exit_code)
+                self.assertEqual(sleep.call_args_list, [call(10)] * (attempts - 1))
+                self.assertEqual([attempt.args[:2] for attempt in command.call_args_list], [("cosign", "verify")] * attempts)
 
     def test_queries_registry_digest_with_a_positional_reference(self):
         reference = f"axaguildev/slimfaas:{VERSION}"

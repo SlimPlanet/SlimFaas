@@ -46,10 +46,18 @@ public class AsyncFunctionEndpointTests
     [Theory]
     [InlineData("/async-function/fibonacci/download", HttpStatusCode.Accepted)]
     [InlineData("/async-function/wrong/download", HttpStatusCode.NotFound)]
-    public async Task CallFunctionInAsyncSyncModeAndReturnOk(string path, HttpStatusCode expected)
+    [InlineData("/async-function/fibonacci/compute", HttpStatusCode.Accepted, 9002)]
+    [InlineData("/async-function/fibonacci/private", HttpStatusCode.Forbidden, 9002)]
+    [InlineData("/async-function/fibonacci/private", HttpStatusCode.Accepted, 5000)]
+    [InlineData("/async-function/fibonacci/private", HttpStatusCode.NotFound, 5003)]
+    public async Task CallFunctionInAsyncSyncModeAndReturnOk(string path, HttpStatusCode expected, int? listenerPort = null)
     {
         Mock<IWakeUpFunction> wakeUpFunctionMock = new();
         Mock<IJobService> jobServiceMock = new();
+
+        if (listenerPort == 9002)
+            jobServiceMock.SetupGet(service => service.Jobs).Returns(
+                [new KubernetesJob("trusted-job", JobStatus.Running, ["10.42.0.17"], [], "id", 0, 0)]);
 
         using IHost host = await new HostBuilder()
             .ConfigureWebHost(webBuilder =>
@@ -62,7 +70,7 @@ public class AsyncFunctionEndpointTests
                         services.AddSingleton<ISendClient, SendClientMock>();
                         services.AddSingleton<ISlimFaasQueue, MemorySlimFaasQueue>();
                         services.AddSingleton<ISlimFaasPorts, SlimFaasPortsMock>();
-                        services.AddSingleton<IReplicasService, MemoryReplicasService>();
+                        services.AddSingleton<IReplicasService, MemoryReplicas2ReplicasService>();
                         services.AddSingleton<IWakeUpFunction>(_ => wakeUpFunctionMock.Object);
                         services.AddSingleton<IJobService>(_ => jobServiceMock.Object);
                         services.AddSingleton<IFunctionAccessPolicy, DefaultFunctionAccessPolicy>();
@@ -85,6 +93,16 @@ public class AsyncFunctionEndpointTests
                     })
                     .Configure(app =>
                     {
+                        if (listenerPort.HasValue)
+                        {
+                            app.Use(async (context, next) =>
+                            {
+                                context.Connection.LocalPort = listenerPort.Value;
+                                context.Connection.RemoteIpAddress = IPAddress.Parse("10.42.0.17");
+                                await next(context);
+                            });
+                            app.Use(new FunctionListeners(9002, 5000).RouteAsync);
+                        }
                         app.UseRouting();
                         app.UseEndpoints(endpoints => endpoints.MapSlimFaasEndpoints());
                     });
