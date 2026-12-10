@@ -129,8 +129,9 @@ does not establish registry trust.
    publication jobs are called from `main.yml`. Restrict trust
    to `main` where the registry exposes that setting. For npm, explicitly permit
    direct publishing for the `npm` identities and dist-tag operations for the
-   `release` identities (npm CLI 12.2.3 is pinned). Set `NUGET_USER` to the NuGet
-   account that owns the trusted publishing policy. No npm, PyPI or NuGet API key
+   `release` identities (npm CLI 12.2.3 is pinned). Set `NUGET_USER` in the `nuget`
+   environment to the NuGet.org username of the person who created the policy,
+   including when an organization owns it. No npm, PyPI or NuGet API key
    is read by these workflows. See the official [npm](https://docs.npmjs.com/trusted-publishers/),
    [PyPI](https://docs.pypi.org/trusted-publishers/adding-a-publisher/), and
    [NuGet](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing) setup guides.
@@ -213,9 +214,19 @@ uses the production builders and exercises the registry jobs' download and
 verification steps in a read-only job. The signed candidate is retained in Actions.
 Only an explicit alpha can prove the real registry permissions work.
 
-For a transient publication failure, use **Re-run failed jobs** on the original
-Actions run. Once the draft contains the signed candidate, the equivalent manual
-command is:
+Release jobs retry image signature verification up to six times at 10-second
+intervals when Cosign reports that no signature is visible in Docker Hub.
+Cosign must verify the signature before the release can proceed.
+
+If npm returns `E404` for the publish request, check that the package's trusted
+publisher matches the workflow and environment above and allows direct
+publication. If NuGet returns HTTP 401 with no matching trust policy, verify the
+policy against the workflow and environment and check the policy creator's
+username in `NUGET_USER`.
+
+For a transient publication failure or after fixing the registry trust settings,
+use **Re-run failed jobs** on the original Actions run. Once the draft contains
+the signed candidate, the equivalent manual command is below.
 
 ```bash
 gh workflow run release.yml --ref main -f mode=resume -f tag=0.85.0-alpha.42

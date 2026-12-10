@@ -15,6 +15,8 @@ from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metada
                          emit, gh, gh_items, make_inventory, next_version, python_version, run, sha256,
                          release_directory, verify_inventory, version_parts)
 
+COSIGN_IMAGE_WITHOUT_SIGNATURE = 10
+
 
 def find_release(version):
     """Look up a pending or published tag. REST's by-tag endpoint excludes drafts."""
@@ -231,10 +233,20 @@ def check_images(manifest):
 
 
 def verify_image_signature(image):
-    run("cosign", "verify", "--certificate-identity-regexp",
-        r"https://github\.com/SlimPlanet/SlimFaas/\.github/workflows/(main|release)\.yml@refs/heads/main",
-        "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
-        f"{image['name']}@{image['digest']}")
+    reference = f"{image['name']}@{image['digest']}"
+    retry_delay_seconds = 10
+    # Docker Hub can take time to expose the signature through the OCI referrers API.
+    for retries_left in range(6, -1, -1):
+        try:
+            run("cosign", "verify", "--certificate-identity-regexp",
+                r"https://github\.com/SlimPlanet/SlimFaas/\.github/workflows/(main|release)\.yml@refs/heads/main",
+                "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", reference)
+            return
+        except subprocess.CalledProcessError as error:
+            if error.returncode != COSIGN_IMAGE_WITHOUT_SIGNATURE or retries_left == 0:
+                raise
+            print(f"Cosign found no signature for {reference}. Retrying in {retry_delay_seconds} seconds.", flush=True)
+            time.sleep(retry_delay_seconds)
 
 
 def publish_images(directory, manifest):

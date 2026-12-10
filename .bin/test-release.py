@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import urllib.error
 import zipfile
 
@@ -458,6 +458,42 @@ class CollisionAndResume(unittest.TestCase):
             release.finalize(Path("unused"), manifest)
         self.assertEqual(command.call_args.args, ("gh", "release", "edit", VERSION, "--repo", lib.REPOSITORY,
                                                   "--draft=false", "--prerelease=true", "--latest=false"))
+
+    def test_publish_images_waits_for_the_signature_without_republishing(self):
+        image = {"name": "axaguildev/slimfaas", "digest": "sha256:" + "a" * 64, "file": "slimfaas.oci.tar"}
+        directory = Path("unused")
+        tagged = f"{image['name']}:{VERSION}"
+        immutable = f"{image['name']}@{image['digest']}"
+        verify = call("cosign", "verify", "--certificate-identity-regexp",
+                      r"https://github\.com/SlimPlanet/SlimFaas/\.github/workflows/(main|release)\.yml@refs/heads/main",
+                      "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com", immutable)
+        missing = subprocess.CalledProcessError(10, "cosign")
+        with patch.object(release, "image_digest", side_effect=[None, image["digest"]]), \
+                patch.object(release, "run", side_effect=[None, None, missing, None]) as command, \
+                patch.object(release.time, "sleep") as sleep:
+            release.publish_images(directory, {"version": VERSION, "images": [image]})
+        self.assertEqual(command.call_args_list, [
+            call("regctl", "image", "import", tagged, directory / image["file"]),
+            call("cosign", "sign", "--yes", immutable),
+            verify,
+            verify,
+        ])
+        sleep.assert_called_once_with(10)
+
+    def test_finalize_never_promotes_channels_when_image_signature_verification_fails(self):
+        image = {"name": "axaguildev/slimfaas", "digest": "sha256:" + "a" * 64}
+        manifest = {"version": VERSION, "images": [image]}
+        # Cosign uses 10 for an absent signature and 12 when none match the policy.
+        for exit_code, attempts in [(10, 7), (12, 1)]:
+            with self.subTest(exit_code=exit_code), patch.object(release, "registry_files"), \
+                    patch.object(release, "image_digest", return_value=image["digest"]), \
+                    patch.object(release, "run", side_effect=subprocess.CalledProcessError(exit_code, "cosign")) as command, \
+                    patch.object(release.time, "sleep") as sleep:
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    release.finalize(Path("unused"), manifest)
+                self.assertEqual(raised.exception.returncode, exit_code)
+                self.assertEqual(sleep.call_args_list, [call(10)] * (attempts - 1))
+                self.assertEqual([attempt.args[:2] for attempt in command.call_args_list], [("cosign", "verify")] * attempts)
 
     def test_queries_registry_digest_with_a_positional_reference(self):
         reference = f"axaguildev/slimfaas:{VERSION}"
