@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.90.1](https://github.com/SlimPlanet/SlimFaas/compare/0.90.0...0.90.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **release:** forward Docker Hub credentials to stable publishing ([#588](https://github.com/SlimPlanet/SlimFaas/issues/588)) ([280f296](https://github.com/SlimPlanet/SlimFaas/commit/280f296c3c3451ac09e32f85285b73cd7fc43e17))
+
 ## [0.90.0](https://github.com/SlimPlanet/SlimFaas/compare/0.89.2...0.90.0) (2026-12-10)
 
 
