@@ -296,6 +296,10 @@ jobs:
       pull-requests: read
       actions: write
     uses: ./.github/workflows/release.yml
+    # Forward only the Docker credentials. The called job resolves the values from its docker environment.
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
     with:
       mode: stable
       tag: ${{ needs.release_bot.outputs.tag }}
