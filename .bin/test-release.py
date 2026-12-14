@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -63,6 +64,21 @@ def image_fixture(path, source=SOURCE, architectures=("amd64", "arm64", "unknown
 
 
 class Versions(unittest.TestCase):
+    def test_dependabot_security_updates_have_valid_titles_and_no_cooldown(self):
+        config = re.sub(r"#.*", "", (lib.ROOT / ".github/dependabot.yml").read_text())
+        self.assertNotRegex(config, r"\bcooldown:")
+        prefixes = re.findall(r"""\bprefix:\s*["']?([^\s"',}]+)""", config)
+        self.assertTrue(prefixes)
+        self.assertEqual(len(prefixes), config.count("package-ecosystem:"))
+        self.assertNotRegex(config, r"""\binclude:\s*["']?scope\b""", "Dependabot would append a second scope")
+        for prefix in prefixes:
+            with self.subTest(prefix=prefix):
+                self.assertIsNotNone(lib.TITLE.fullmatch(f"{prefix}: bump the security group"))
+
+    def test_dependabot_site_title_requires_one_scope(self):
+        self.assertIsNotNone(lib.TITLE.fullmatch("deps(pnpm:site): bump minimatch"))
+        self.assertIsNone(lib.TITLE.fullmatch("deps(pnpm:site)(deps): bump minimatch"))
+
     def test_conventional_commits_and_breaking_changes(self):
         for commits, expected in [(["fix: correct routing"], "0.84.17"),
                                   (["feat(api): stream"], "0.85.0"),

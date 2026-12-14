@@ -1,7 +1,7 @@
 version: 2
 
-# Dependabot groups security fixes per ecosystem. CI enforces their release age.
-# The native cooldown applies only to scheduled version updates, which are disabled.
+# Group security fixes per ecosystem and disable scheduled version updates.
+# Each prefix already has a scope. Letting Dependabot append another breaks check-title.
 updates:
   - package-ecosystem: npm
     directories:
@@ -11,7 +11,6 @@ updates:
       - /src/SlimFaasSite
       - /samples/FibonacciReact
     schedule: { interval: weekly }
-    cooldown: { default-days: 7 }
     open-pull-requests-limit: 0
     groups:
       javascript-security:
@@ -22,7 +21,6 @@ updates:
   - package-ecosystem: nuget
     directory: /
     schedule: { interval: weekly }
-    cooldown: { default-days: 7 }
     open-pull-requests-limit: 0
     groups:
       nuget-security:
@@ -33,7 +31,6 @@ updates:
   - package-ecosystem: uv
     directory: /client/python/slimfaas-client
     schedule: { interval: weekly }
-    cooldown: { default-days: 7 }
     open-pull-requests-limit: 0
     groups:
       python-security:
@@ -44,7 +41,6 @@ updates:
   - package-ecosystem: docker
     directories: ["/", "/src/SlimFaasMcp", "/src/SlimFaasKafka", "/samples/*", "/benchmarks/platform"]
     schedule: { interval: weekly }
-    cooldown: { default-days: 7 }
     open-pull-requests-limit: 0
     groups:
       docker-security:
@@ -55,7 +51,6 @@ updates:
   - package-ecosystem: github-actions
     directories: ["/", "/.github/actions/*"]
     schedule: { interval: weekly }
-    cooldown: { default-days: 7 }
     open-pull-requests-limit: 0
     groups:
       actions-security:
