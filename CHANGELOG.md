@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.91.0](https://github.com/SlimPlanet/SlimFaas/compare/0.90.0...0.91.0) (2026-12-14)
+
+
+### Features
+
+* **proxy:** support end-to-end HTTP/2 for application traffic ([#598](https://github.com/SlimPlanet/SlimFaas/issues/598)) ([b669e39](https://github.com/SlimPlanet/SlimFaas/commit/b669e399ea9a99a50e8a3097545d3a3ca71bbf56))
+* **streams:** add durable broadcast delivery and idempotent publication ([#599](https://github.com/SlimPlanet/SlimFaas/issues/599)) ([e8a1320](https://github.com/SlimPlanet/SlimFaas/commit/e8a1320a281ba66fd834413fd11afe38b8cfdefe))
+
+
+### Bug Fixes
+
+* **ci:** remove the Dependabot release age gate and guard PR titles ([#603](https://github.com/SlimPlanet/SlimFaas/issues/603)) ([078d529](https://github.com/SlimPlanet/SlimFaas/commit/078d529b3d0e262c766f7c8897466290f3a2641d)), closes [#602](https://github.com/SlimPlanet/SlimFaas/issues/602)
+* **release:** forward Docker Hub credentials to stable publishing ([#588](https://github.com/SlimPlanet/SlimFaas/issues/588)) ([280f296](https://github.com/SlimPlanet/SlimFaas/commit/280f296c3c3451ac09e32f85285b73cd7fc43e17))
+* **release:** wait for registry indexing and verify npm 12 dist-tags ([#601](https://github.com/SlimPlanet/SlimFaas/issues/601)) ([787b8d0](https://github.com/SlimPlanet/SlimFaas/commit/787b8d0a1869a84e2d509c20ed15fc324dede152))
+
 ## [0.90.0](https://github.com/SlimPlanet/SlimFaas/compare/0.89.2...0.90.0) (2026-12-10)
 
 
