@@ -297,7 +297,8 @@ public sealed partial class SlimDataProtocolTests
         var member = new Mock<IRaftClusterMember>(MockBehavior.Strict);
         member.SetupGet(x => x.EndPoint).Returns(new UriEndPoint(new Uri("http://localhost:3263/")));
         var cluster = new Mock<IRaftHttpCluster>(MockBehavior.Strict);
-        cluster.SetupGet(x => x.LeadershipToken).Returns(CancellationToken.None);
+        var leadershipToken = CancellationToken.None;
+        cluster.Setup(x => x.GetLeadershipTicket(out leadershipToken)).Returns(new LeadershipTicket(1, 2));
         cluster.SetupGet(x => x.LocalMemberAddress).Returns(new Uri("http://localhost:3262/"));
         cluster.As<IRaftCluster>()
             .SetupGet(x => x.Members)
@@ -323,7 +324,8 @@ public sealed partial class SlimDataProtocolTests
         var member = new Mock<IRaftClusterMember>(MockBehavior.Strict);
         member.SetupGet(x => x.EndPoint).Returns(new UriEndPoint(new Uri("http://localhost:3263/")));
         var cluster = new Mock<IRaftHttpCluster>(MockBehavior.Strict);
-        cluster.SetupGet(x => x.LeadershipToken).Returns(CancellationToken.None);
+        var leadershipToken = CancellationToken.None;
+        cluster.Setup(x => x.GetLeadershipTicket(out leadershipToken)).Returns(new LeadershipTicket(1, 2));
         cluster.As<IRaftCluster>()
             .SetupGet(x => x.Members)
             .Returns([member.Object]);

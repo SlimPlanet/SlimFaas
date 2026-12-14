@@ -7,8 +7,10 @@ establishes its recorded invariants for that run; it does not certify LTS readin
 Disk-full recovery requires the original volumes and a process restart policy.
 The runtime monitors DotNext's terminal background WAL error with a bounded
 read-only barrier and stops the host so its supervisor can reopen retained
-storage. A slow follower remains running; a terminal WAL instance cannot heal
-merely by freeing disk space. Linux memory-mapped writes may terminate directly
+storage. The health check also recognizes a terminal WAL error when DotNext
+reports it as the reason for interrupting an apply wait. A slow follower
+remains running. Freeing disk space alone cannot repair a terminal WAL instance.
+Linux memory-mapped writes may terminate directly
 when their backing filesystem is exhausted. Preserve those failures and all
 confirmed/unknown operation records when testing recovery.
 

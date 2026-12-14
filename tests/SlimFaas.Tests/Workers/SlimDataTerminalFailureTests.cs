@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using DotNext.Net.Cluster.Consensus.Raft;
 using DotNext.Net.Cluster.Consensus.Raft.StateMachine;
+using DotNext.Threading;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -64,9 +65,11 @@ public sealed class SlimDataTerminalFailureTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Diagnostics_surfaces_terminal_WAL_failure_but_keeps_transient_failures_observable(bool terminal)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Diagnostics_surfaces_terminal_WAL_failure_but_keeps_transient_failures_observable(
+        bool terminal, bool interrupted)
     {
         string directory = Path.Combine(Path.GetTempPath(), "SlimDataTerminalFailureTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -77,6 +80,8 @@ public sealed class SlimDataTerminalFailureTests
             Exception failure = terminal
                 ? new UnreachableException("WAL entered a terminal state", new IOException("disk full"))
                 : new IOException("temporary diagnostics failure");
+            if (interrupted)
+                failure = new PendingTaskInterruptedException(innerException: failure);
             var cluster = new Mock<IRaftCluster>();
             cluster.SetupGet(value => value.AuditTrail).Throws(failure);
             await using var coordinator = new SlimDataCommandBatchCoordinator(cluster.Object,

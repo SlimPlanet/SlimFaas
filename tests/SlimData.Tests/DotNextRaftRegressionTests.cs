@@ -44,8 +44,11 @@ public sealed class DotNextRaftRegressionTests
             .Invoke(completion, null), "ValueTask awaiter");
         object result = Require(Require(awaiter.GetType().GetMethod("GetResult"), "ValueTaskAwaiter.GetResult method")
             .Invoke(awaiter, null), "ReplicationBarrier result");
-        Assert.False(Assert.IsType<bool>(Require(result.GetType().GetProperty("HasConsensus"),
-            "HasConsensus property").GetValue(result)));
+        // A dropped request has no replicated index, cancellation or higher term.
+        Assert.Null(Require(result.GetType().GetProperty("ReplicatedIndex"), "ReplicatedIndex property").GetValue(result));
+        Assert.Null(Require(result.GetType().GetProperty("HigherTerm"), "HigherTerm property").GetValue(result));
+        Assert.False(Assert.IsType<bool>(Require(result.GetType().GetProperty("IsCanceled"),
+            "IsCanceled property").GetValue(result)));
     }
 
     [Theory]

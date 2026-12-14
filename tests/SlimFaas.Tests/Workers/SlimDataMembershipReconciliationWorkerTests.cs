@@ -315,12 +315,17 @@ public sealed class SlimDataMembershipReconciliationWorkerTests
             IRaftClusterMember[] raftMembers = currentMembers.Select(CreateMember).ToArray();
             var cluster = new Mock<IRaftHttpCluster>(MockBehavior.Strict);
             cluster.SetupGet(x => x.LocalMemberAddress).Returns(LocalEndpoint);
-            cluster.SetupGet(x => x.LeadershipToken).Returns(() =>
-                Leadership ? CancellationToken.None : new CancellationToken(canceled: true));
+            var ticket = new LeadershipTicket(1, 2);
+            cluster.Setup(x => x.GetLeadershipTicket(out It.Ref<CancellationToken>.IsAny))
+                .Returns((out CancellationToken token) =>
+                {
+                    token = new CancellationToken(canceled: !Leadership);
+                    return Leadership ? ticket : (LeadershipTicket?)null;
+                });
             cluster.SetupGet(x => x.ConsensusToken).Returns(
                 consensus ? CancellationToken.None : new CancellationToken(canceled: true));
             CancellationToken leaseToken = lease ? CancellationToken.None : new CancellationToken(canceled: true);
-            cluster.Setup(x => x.TryGetLeaseToken(out leaseToken)).Returns(lease);
+            cluster.Setup(x => x.TryGetLeaseToken(ticket, out leaseToken)).Returns(lease);
             cluster.As<IRaftCluster>()
                 .SetupGet(x => x.Members)
                 .Returns(raftMembers);

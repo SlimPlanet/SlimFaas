@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using DotNext.Net.Cluster.Consensus.Raft;
 using DotNext.Net.Cluster.Consensus.Raft.StateMachine;
+using DotNext.Threading;
 using SlimData;
 using SlimFaas.Database;
 
@@ -82,6 +84,11 @@ public sealed class SlimDataDiagnosticsWorker(
         {
             IPersistentState wal = cluster.AuditTrail;
             await wal.WaitForApplyAsync(wal.LastCommittedEntryIndex, deadline.Token).ConfigureAwait(false);
+        }
+        catch (PendingTaskInterruptedException ex) when (ex.Reason is WriteAheadLog.InternalException failure)
+        {
+            // DotNext interrupts apply waiters when a background WAL task fails.
+            ExceptionDispatchInfo.Throw(failure);
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
         {

@@ -706,7 +706,7 @@ public sealed partial class SlimPersistentStateTests
             await using var state = new SlimPersistentState(root);
             await using var wal = await CreateRestoredWalAsync(state, walPath);
 
-            await AppendCommitWaitAsync(wal, new AddKeyValueCommand
+            await AppendSerializedCommitWaitAsync(wal, new AddKeyValueCommand
             {
                 Operation = KeyValueOperation.Set,
                 Key = "before-corruption",
@@ -720,7 +720,7 @@ public sealed partial class SlimPersistentStateTests
             using var applyTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await wal.WaitForApplyAsync(index, applyTimeout.Token);
 
-            await AppendCommitWaitAsync(wal, new AddKeyValueCommand
+            await AppendSerializedCommitWaitAsync(wal, new AddKeyValueCommand
             {
                 Operation = KeyValueOperation.Set,
                 Key = "after-corruption",
@@ -1029,7 +1029,7 @@ public sealed partial class SlimPersistentStateTests
                 state.GetSkippedCommandMetrics(),
                 metric => metric.CommandId == ListLeftPushBatchCommand.Id && metric.Count == 1L);
 
-            await AppendCommitWaitAsync(wal, new ListLeftPushBatchCommand
+            await AppendSerializedCommitWaitAsync(wal, new ListLeftPushBatchCommand
             {
                 Items =
                 [
