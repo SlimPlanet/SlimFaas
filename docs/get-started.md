@@ -33,7 +33,7 @@ A function is an HTTP application. On Kubernetes, add SlimFaas annotations to it
 
 ## HTTP listeners
 
-Application ports use HTTP/1.1 by default. Select declared application ports by number, independently of the [function's outgoing protocol](functions.md#http-versions-and-streaming). Each port can appear in only one list. The runtime rejects undeclared, Raft and dedicated WebSocket ports. Raft, cluster membership and SlimData consensus always use their own HTTP/1.1 transport.
+Incoming application ports use HTTP/1.1 by default. Outgoing requests to functions use [automatic protocol detection](functions.md#http-versions-and-streaming) by default. Select the incoming ports independently by number. Each port can appear in only one list. The runtime rejects undeclared, Raft and dedicated WebSocket ports. Raft, cluster membership and SlimData consensus always use their own HTTP/1.1 transport.
 
 | Environment variable | Purpose |
 |---|---|

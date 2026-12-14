@@ -349,7 +349,7 @@ dotnet benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dl
 artifacts/transport/native/SlimFaas local up -f demo/http2/slimfaas.local.yaml
 ```
 
-Run the measurement from the third terminal. Both the entrypoint and target must use the requested protocol. Each response is checked against the version reported by the target.
+Run the measurement from the third terminal. Both the entrypoint and target must use the requested protocol. The default `Auto` transport detects h2c on the target without a function override. Each response is checked against the version reported by the target.
 
 ```bash
 version=2
@@ -363,7 +363,7 @@ dotnet benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dl
   --output "artifacts/transport/$run"
 ```
 
-For HTTP/1.1, stop both processes. Restart the target with `--http-version 1.1` and append `-f demo/http2/http11.yaml` to the local command. Set `version=1.1`, `base=3192` and a fresh run name. For a comparison run HTTP/1.1, HTTP/2, HTTP/2 and HTTP/1.1 in order with fresh processes and output directories. Keep other traffic off the cluster.
+For HTTP/1.1, stop both processes. Restart the target with `--http-version 1.1` and use the same local command to exercise the automatic fallback. To skip detection and force HTTP/1.1, append `-f demo/http2/http11.yaml` to the local command. Set `version=1.1`, `base=3192` and a fresh run name. For a comparison run HTTP/1.1, HTTP/2, HTTP/2 and HTTP/1.1 in order with fresh processes and output directories. Keep other traffic off the cluster.
 
 `summary.md` reports successful requests per second, p50 and p99 latency, runtime CPU milliseconds per success, sampled peak aggregate working set, peak open upstream sockets for the selected protocol and failures. `transport.json` retains per-node samples and process start times. Measurements include idle pooled sockets and background cluster work. The monitor samples the runtime at the boundaries and every 500 ms during load. Warmup is excluded. The target delay creates overlap between requests. This short test does not characterize sustained SSE memory use or production capacity.
 

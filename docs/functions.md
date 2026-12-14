@@ -223,7 +223,9 @@ Every section is optional. When a section or property is omitted, SlimFaas appli
 
 ### HTTP versions and streaming
 
-Configure the two sides of the proxy independently. The [application listener](get-started.md#http-listeners) accepts client connections. Set `HttpTransport` once per function inside `SlimFaas/Configuration` for synchronous calls, queued deliveries, Pub/Sub and Durable Streams. Merge this section with any existing timeouts and retry policies.
+Configure the two sides of the proxy independently. The [application listener](get-started.md#http-listeners) accepts client connections. SlimFaas uses `Auto` for outgoing requests by default. It applies to synchronous calls, queued deliveries, Pub/Sub and Durable Streams. No annotation is required.
+
+To override the protocol or connection limits for one function, add `HttpTransport` inside `SlimFaas/Configuration` alongside any existing timeouts and retry policies. This example keeps automatic detection and allows up to four pooled connections to the same destination.
 
 ```yaml
 annotations:
@@ -231,8 +233,7 @@ annotations:
   SlimFaas/Configuration: |
     {
       "HttpTransport": {
-        "Protocol": "Http2OrLower",
-        "UseTls": true,
+        "Protocol": "Auto",
         "EnableMultipleHttp2Connections": true,
         "MaxConnectionsPerServer": 4
       }
@@ -241,12 +242,23 @@ annotations:
 
 | Protocol | Connection to the function |
 |---|---|
-| `Http11` (default) | HTTP/1.1 with the existing version policy. |
+| `Auto` (default) | On HTTPS, negotiate HTTP/2 or HTTP/1.1 using ALPN. On plain HTTP, detect h2c before sending the request and otherwise use HTTP/1.1. |
+| `Http11` | Use HTTP/1.1 and skip detection. |
 | `Http2OrLower` | On HTTPS, negotiate HTTP/2 or HTTP/1.1 using ALPN. Plain HTTP uses HTTP/1.1. |
 | `Http2` | Require HTTPS and HTTP/2. Negotiation fails if the destination only supports HTTP/1.1. |
 | `H2c` | Use HTTP/2 prior knowledge on a cleartext HTTP endpoint. The server must accept the HTTP/2 preface directly. |
 
 `UseTls` defaults to false. Set it to true to use HTTPS on the selected function port, including when the base URL template uses HTTP. An HTTPS URL stays HTTPS. Use a certificate trusted by SlimFaas that matches the destination host. For direct pod routing the host can be a pod IP. Configuring both `UseTls` and `H2c` is invalid.
+
+#### Automatic detection on plain HTTP
+
+Each SlimFaas node checks a newly ready function on a separate TCP connection, or on first use if the check has not started yet. It sends the HTTP/2 connection preface and an empty SETTINGS frame. It selects h2c only after receiving valid server settings. The probe carries no application headers, credentials or body. Concurrent requests share the same probe and can cancel their own wait independently.
+
+The node caches the result locally by host and port for five minutes. Removing or replacing a ready pod invalidates its entry. A timeout (one second), reset or inconclusive reply leads to HTTP/1.1 for up to five seconds. A successful HTTP/1.1 response confirms the choice for five minutes. A transport failure invalidates the choice for a future request. SlimFaas never resends a synchronous request to switch protocols. Durable retries still follow the configured delivery policy.
+
+HTTP/1.1 servers may log a rejected `PRI` request for the probe. Set `Protocol` to `Http11` to prevent probes, or to `H2c` for a known HTTP/2-only port. For a load-balanced hostname, use a protocol that all backends support. Probe sockets are short-lived and separate from the application connection pool.
+
+#### Connection limits and streaming
 
 HTTP/2 streams share a connection. With `EnableMultipleHttp2Connections` (default false), SlimFaas can open another connection when the peer reaches its concurrent stream limit. `MaxConnectionsPerServer` is a positive socket limit per destination and transport configuration on each SlimFaas node. It defaults to `2147483647`. Functions with the same settings share a pool. This limit is independent of the function's execution slots.
 

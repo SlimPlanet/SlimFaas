@@ -16,4 +16,4 @@ functions:
       SlimFaas/MinIdleReplicas: "1"
       SlimFaas/SubscribeEvents: "Public:notify"
       SlimFaas/SubscribeStream: "Public:updates"
-      SlimFaas/Configuration: '{"HttpTransport":{"Protocol":"H2c","EnableMultipleHttp2Connections":true,"MaxConnectionsPerServer":4}}'
+      # No protocol override. Auto detects the target on port 31980.

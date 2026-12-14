@@ -119,6 +119,7 @@ serviceCollectionStarter.AddOptions<SlimFaasOptions>()
         Enum.IsDefined(options.Streams.DefaultVisibility), "Invalid Streams visibility.")
     .ValidateOnStart();
 serviceCollectionStarter.AddSingleton<INamespaceProvider, NamespaceProvider>();
+serviceCollectionStarter.AddSingleton<FunctionProtocolDiscovery>();
 serviceCollectionStarter.AddSingleton<IReplicasService, ReplicasService>();
 serviceCollectionStarter.AddSingleton<StreamDemandStore>();
 serviceCollectionStarter.AddSingleton<HistoryHttpMemoryService, HistoryHttpMemoryService>();
@@ -551,7 +552,8 @@ serviceCollectionSlimFaas.AddSingleton<IMasterService, MasterSlimDataService>();
 
 serviceCollectionSlimFaas.AddHttpClient(SendClient.HttpClientName)
     .ConfigureHttpClient(client => client.Timeout = Timeout.InfiniteTimeSpan)
-    .ConfigurePrimaryHttpMessageHandler(() => new FunctionHttpHandler(allowUnsecureSSL));
+    .ConfigurePrimaryHttpMessageHandler(() => new FunctionHttpHandler(allowUnsecureSSL,
+        serviceProviderStarter.GetRequiredService<FunctionProtocolDiscovery>()));
 serviceCollectionSlimFaas.AddSingleton<ISendClient>(sp => new SendClient(
     sp.GetRequiredService<IHttpClientFactory>().CreateClient(SendClient.HttpClientName),
     sp.GetRequiredService<ILogger<SendClient>>(),

@@ -30,8 +30,9 @@ spec:
         app: fibonacci1
       annotations:
         SlimFaas/Function: "true"
+        # Auto is the default. Use Http11 here to skip h2c detection on a legacy server.
         SlimFaas/Configuration: >
-          {"DefaultAsync":{"HttpTimeout":30,"TimeoutRetries":[1],"HttpStatusRetries":[500,502,503,504],"DeadLetterQueue":{"Enabled":true,"MaxAgeSeconds":604800,"MaxLength":10000}}}
+          {"HttpTransport":{"Protocol":"Auto"},"DefaultAsync":{"HttpTimeout":30,"TimeoutRetries":[1],"HttpStatusRetries":[500,502,503,504],"DeadLetterQueue":{"Enabled":true,"MaxAgeSeconds":604800,"MaxLength":10000}}}
         SlimFaas/SubscribeStream: "Public:orders"
         SlimFaas/StreamMaxAge: "24h"
         SlimFaas/StreamMaxLength: "100000"

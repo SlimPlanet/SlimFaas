@@ -9,13 +9,14 @@ public enum FunctionHttpProtocol
     Http11,
     Http2OrLower,
     Http2,
-    H2c
+    H2c,
+    Auto
 }
 
 public sealed record FunctionHttpTransport
 {
     internal static readonly FunctionHttpTransport Default = new();
-    public FunctionHttpProtocol Protocol { get; init; }
+    public FunctionHttpProtocol Protocol { get; init; } = FunctionHttpProtocol.Auto;
     public bool UseTls { get; init; }
     public bool EnableMultipleHttp2Connections { get; init; }
     public int MaxConnectionsPerServer { get; init; } = int.MaxValue;
@@ -31,8 +32,11 @@ public sealed record FunctionHttpTransport
             (Protocol == FunctionHttpProtocol.H2c && tls))
             throw new HttpRequestException("Http2 requires an HTTPS destination and H2c requires an HTTP destination.");
 
-        request.Version = Protocol == FunctionHttpProtocol.Http11 ? HttpVersion.Version11 : HttpVersion.Version20;
-        request.VersionPolicy = Protocol is FunctionHttpProtocol.Http11 or FunctionHttpProtocol.Http2OrLower
+        // Cleartext Auto starts with a safe HTTP/1.1 policy. The function handler upgrades it
+        // to exact HTTP/2 only after discovering the destination's capabilities.
+        request.Version = Protocol == FunctionHttpProtocol.Http11 || (Protocol == FunctionHttpProtocol.Auto && !tls)
+            ? HttpVersion.Version11 : HttpVersion.Version20;
+        request.VersionPolicy = Protocol is FunctionHttpProtocol.Auto or FunctionHttpProtocol.Http11 or FunctionHttpProtocol.Http2OrLower
             ? HttpVersionPolicy.RequestVersionOrLower
             : HttpVersionPolicy.RequestVersionExact;
         request.Options.Set(FunctionHttpHandler.Transport, this);

@@ -22,6 +22,7 @@ public sealed class FunctionHttpTransportTests
     private static readonly FunctionHttpTransport H2c = new() { Protocol = FunctionHttpProtocol.H2c };
 
     [Theory]
+    [InlineData("Auto", 2, HttpVersionPolicy.RequestVersionOrLower)]
     [InlineData("Http11", 1, HttpVersionPolicy.RequestVersionOrLower)]
     [InlineData("Http2OrLower", 2, HttpVersionPolicy.RequestVersionOrLower)]
     [InlineData("Http2", 2, HttpVersionPolicy.RequestVersionExact)]
@@ -79,6 +80,9 @@ public sealed class FunctionHttpTransportTests
     }
 
     [Theory]
+    [InlineData(FunctionHttpProtocol.Auto, true, 2)]
+    [InlineData(FunctionHttpProtocol.Auto, false, 1)]
+    [InlineData(FunctionHttpProtocol.Auto, true, 2, true)]
     [InlineData(FunctionHttpProtocol.Http11, false, 1)]
     [InlineData(FunctionHttpProtocol.Http2OrLower, false, 1)]
     [InlineData(FunctionHttpProtocol.Http2OrLower, true, 2)]
@@ -89,7 +93,14 @@ public sealed class FunctionHttpTransportTests
     {
         using var key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddIpAddress(IPAddress.Loopback);
+        certificateRequest.CertificateExtensions.Add(names.Build());
+        using var selfSigned = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(10));
+        // Schannel needs a key container for the server handshake on Windows.
+        using var certificate = X509CertificateLoader.LoadPkcs12(
+            selfSigned.ExportPkcs12(Pkcs12ExportPbeParameters.Pbes2Aes256Sha256, password: null),
+            password: null, X509KeyStorageFlags.UserKeySet);
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseKestrelHttpsConfiguration().ConfigureKestrel(server =>
@@ -134,8 +145,10 @@ public sealed class FunctionHttpTransportTests
         }
     }
 
-    [Fact]
-    public async Task Queued_publish_and_stream_deliveries_use_h2c_and_keep_ids_on_retry()
+    [Theory]
+    [InlineData(FunctionHttpProtocol.Auto)]
+    [InlineData(FunctionHttpProtocol.H2c)]
+    public async Task Queued_publish_and_stream_deliveries_use_h2c_and_keep_ids_on_retry(FunctionHttpProtocol protocol)
     {
         var calls = new List<string>();
         await using var target = Server();
@@ -150,7 +163,7 @@ public sealed class FunctionHttpTransportTests
         var sender = Sender(http, url);
         var request = new CustomRequest([new("Connection", ["X-Hop"]), new("x-hop", ["secret"]),
             new("SlimFaas-Element-Id", ["stable"])], [1], "worker", "run", "POST", "");
-        var settings = new SlimFaasDefaultConfiguration { Transport = H2c, TimeoutRetries = [0] };
+        var settings = new SlimFaasDefaultConfiguration { Transport = new() { Protocol = protocol }, TimeoutRetries = [0] };
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var publish = await sender.SendHttpRequestAsync(request, settings, url, cancellation);
         using var queued = await sender.SendHttpRequestAsync(request, settings, url, cancellation, activityQueueName: "worker");
@@ -197,8 +210,10 @@ public sealed class FunctionHttpTransportTests
         finally { release.TrySetResult(); }
     }
 
-    [Fact]
-    public async Task Multiplexed_sse_is_incremental_and_cancellation_and_truncation_are_isolated()
+    [Theory]
+    [InlineData(FunctionHttpProtocol.Auto)]
+    [InlineData(FunctionHttpProtocol.H2c)]
+    public async Task Multiplexed_sse_is_incremental_and_cancellation_and_truncation_are_isolated(FunctionHttpProtocol protocol)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = deadline.Token;
@@ -230,7 +245,7 @@ public sealed class FunctionHttpTransportTests
             }
         });
         await target.StartAsync(token);
-        await using var proxy = await StartProxyAsync(target, H2c, token);
+        await using var proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token);
         using var client = Client(proxy);
         try
         {
@@ -317,8 +332,10 @@ public sealed class FunctionHttpTransportTests
         finally { finish.TrySetResult(); captured.TrySetCanceled(token); }
     }
 
-    [Fact]
-    public async Task H2c_upload_and_download_cross_the_proxy_before_the_producer_finishes()
+    [Theory]
+    [InlineData(FunctionHttpProtocol.Auto)]
+    [InlineData(FunctionHttpProtocol.H2c)]
+    public async Task H2c_upload_and_download_cross_the_proxy_before_the_producer_finishes(FunctionHttpProtocol protocol)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = deadline.Token;
@@ -332,7 +349,7 @@ public sealed class FunctionHttpTransportTests
             await context.Request.Body.CopyToAsync(context.Response.Body, context.RequestAborted);
         });
         await target.StartAsync(token);
-        await using var proxy = await StartProxyAsync(target, H2c, token);
+        await using var proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token);
         using var client = Client(proxy);
         byte[] tail = RandomNumberGenerator.GetBytes(256 * 1024);
         using var body = new UploadContent(received.Task, tail, token);
@@ -341,8 +358,10 @@ public sealed class FunctionHttpTransportTests
         Assert.Equal(tail, await response.Content.ReadAsByteArrayAsync(token));
     }
 
-    [Fact]
-    public async Task Http11_default_strips_connection_tokens_and_never_follows_a_redirect()
+    [Theory]
+    [InlineData(FunctionHttpProtocol.Auto)]
+    [InlineData(FunctionHttpProtocol.Http11)]
+    public async Task Http11_strips_connection_tokens_and_never_follows_a_redirect(FunctionHttpProtocol protocol)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = deadline.Token;
@@ -358,7 +377,7 @@ public sealed class FunctionHttpTransportTests
             return Results.Redirect("/run", preserveMethod: true);
         });
         await target.StartAsync(token);
-        await using var proxy = await StartProxyAsync(target, new(), token, http2: false);
+        await using var proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token, http2: false);
         using var client = Client(proxy, http2: false);
         using var request = new HttpRequestMessage(HttpMethod.Post, "/function/worker/run") { Content = new StringContent("body") };
         request.Headers.Connection.Add("x-hop");
@@ -369,6 +388,81 @@ public sealed class FunctionHttpTransportTests
         Assert.False(response.Headers.Contains("X-Secret"));
         Assert.Empty(response.Headers.Connection);
         Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Default_transport_discovers_each_port_once_before_sending_a_post(bool http2)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var target = Server(http2: http2);
+        int posts = 0, probes = 0;
+        target.MapPost("/run", async context =>
+        {
+            Interlocked.Increment(ref posts);
+            using var reader = new StreamReader(context.Request.Body);
+            Assert.Equal("payload", await reader.ReadToEndAsync(context.RequestAborted));
+            await context.Response.WriteAsync(context.Request.Protocol);
+        });
+        await target.StartAsync(deadline.Token);
+        var discovery = new FunctionProtocolDiscovery(TimeProvider.System, (host, port, token) =>
+        {
+            Interlocked.Increment(ref probes);
+            return H2cProbe.DetectAsync(host, port, token);
+        });
+        using var http = new HttpClient(new FunctionHttpHandler(false, discovery));
+        var sender = Sender(http, target.Urls.Single());
+        var settings = new SlimFaasSyncConfiguration();
+        Assert.Equal(FunctionHttpProtocol.Auto, settings.Transport.Protocol);
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
+        {
+            var context = new DefaultHttpContext { RequestAborted = deadline.Token };
+            context.Request.Method = "POST";
+            using var body = new MemoryStream("payload"u8.ToArray());
+            context.Request.Body = body;
+            using var response = await sender.SendHttpRequestSync(context, "worker", "run", "", settings);
+            Assert.Equal(http2 ? "HTTP/2" : "HTTP/1.1", await response.Content.ReadAsStringAsync(deadline.Token));
+        }));
+        Assert.Equal(8, posts);
+        Assert.Equal(1, probes);
+    }
+
+    [Fact]
+    public async Task Cleartext_reset_after_post_never_replays_and_allows_later_rediscovery()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var target = Server();
+        int calls = 0, probes = 0;
+        target.MapPost("/run", async context =>
+        {
+            await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
+            if (Interlocked.Increment(ref calls) == 1)
+                context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResetFeature>()!.Reset(13);
+        });
+        await target.StartAsync(deadline.Token);
+        var discovery = new FunctionProtocolDiscovery(TimeProvider.System, (host, port, token) =>
+        {
+            Interlocked.Increment(ref probes);
+            return H2cProbe.DetectAsync(host, port, token);
+        });
+        using var http = new HttpClient(new FunctionHttpHandler(false, discovery));
+        var sender = Sender(http, target.Urls.Single());
+        async Task Post()
+        {
+            var context = new DefaultHttpContext { RequestAborted = deadline.Token };
+            context.Request.Method = "POST";
+            using var body = new MemoryStream([1, 2]);
+            context.Request.Body = body;
+            using var response = await sender.SendHttpRequestSync(context, "worker", "run", "", new());
+            Assert.Equal(HttpVersion.Version20, response.Version);
+        }
+        await Assert.ThrowsAnyAsync<HttpRequestException>(Post);
+        Assert.Equal(1, calls);
+        Assert.Equal(1, probes);
+        await Post();
+        Assert.Equal(2, calls);
+        Assert.Equal(2, probes);
     }
 
     private sealed class UploadContent(Task received, byte[] tail, CancellationToken token) : HttpContent

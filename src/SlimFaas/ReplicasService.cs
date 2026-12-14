@@ -27,7 +27,8 @@ public class ReplicasService(
     Func<DateTime>? nowProvider = null,
     ScalingDiagnosticsStore? diagnostics = null,
     ExternalMetricsSourceStore? externalSources = null,
-    StreamDemandStore? streamDemand = null)
+    StreamDemandStore? streamDemand = null,
+    FunctionProtocolDiscovery? protocols = null)
     : IReplicasService
 {
     private readonly bool _isTurnOnByDefault = slimFaasOptions.Value.PodScaledUpByDefaultWhenInfrastructureHasNeverCalled;
@@ -64,6 +65,9 @@ public class ReplicasService(
                     metricsRegistry.RegisterFromQuery(trigger.Query);
             }
         }
+
+        if (!ReferenceEquals(deployments, Deployments))
+            protocols?.Update(deployments, slimFaasOptions.Value, kubeNamespace);
 
         // Remplacement atomique de l'instance.
         Interlocked.Exchange(ref _deployments, deployments);
