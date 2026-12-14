@@ -16,6 +16,8 @@ from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metada
                          release_directory, verify_inventory, version_parts)
 
 COSIGN_IMAGE_WITHOUT_SIGNATURE = 10
+REGISTRY_INDEXING_TIMEOUT_SECONDS = 900
+REGISTRY_INDEXING_RETRY_INTERVAL_SECONDS = 10
 
 
 def find_release(version):
@@ -180,22 +182,22 @@ def save_draft(directory, version, source_sha):
                 run("gh", "release", "upload", version, path, "--repo", REPOSITORY)
 
 
-def registry_files(directory, manifest, require_all=False):
-    """Validate existing packages before either publishing or skipping them."""
-    version = manifest["version"]
+def npm_package_available(path, version):
     encoded = urllib.parse.quote(NPM_PACKAGE, safe="")
     npm_data = download(f"https://registry.npmjs.org/{encoded}/{version}")
-    npm_exists = False
-    if npm_data:
-        url = json.loads(npm_data)["dist"]["tarball"]
-        if urllib.parse.urlparse(url).hostname != "registry.npmjs.org":
-            raise ValueError("Unexpected npm tarball host")
-        npm_exists = check_published_file(directory / f"slimfaas-planet-saver-{version}.tgz", download(url))
-    nuget_url = f"https://api.nuget.org/v3-flatcontainer/slimfaasclient/{version}/slimfaasclient.{version}.nupkg"
-    nuget_exists = check_published_file(directory / f"SlimFaasClient.{version}.nupkg", download(nuget_url), nuget=True)
-    py = python_version(version)
+    if npm_data is None:
+        return False
+    url = json.loads(npm_data)["dist"]["tarball"]
+    if urllib.parse.urlparse(url).hostname != "registry.npmjs.org":
+        raise ValueError("Unexpected npm tarball host")
+    return check_published_file(path, download(url))
+
+
+def missing_python_files(directory, py):
     pypi_data = download(f"https://pypi.org/pypi/slimfaas-client/{py}/json")
-    existing = {entry["filename"]: entry["digests"]["sha256"] for entry in json.loads(pypi_data)["urls"]} if pypi_data else {}
+    existing = {} if pypi_data is None else {
+        entry["filename"]: entry["digests"]["sha256"] for entry in json.loads(pypi_data)["urls"]
+    }
     missing_python = []
     expected_python = [f"slimfaas_client-{py}-py3-none-any.whl", f"slimfaas_client-{py}.tar.gz"]
     if set(existing) - set(expected_python):
@@ -206,9 +208,48 @@ def registry_files(directory, manifest, require_all=False):
                 raise ValueError(f"PyPI version collision: {name}")
         else:
             missing_python.append(name)
-    if require_all and (not npm_exists or not nuget_exists or missing_python):
-        raise ValueError("Not all packages are visible in their registries")
-    return npm_exists, nuget_exists, missing_python
+    return missing_python
+
+
+def registry_files(directory, version, registries=("npm", "NuGet", "PyPI")):
+    """Verify visible files and return missing filenames by registry."""
+    missing = {}
+    if "npm" in registries:
+        name = f"slimfaas-planet-saver-{version}.tgz"
+        if not npm_package_available(directory / name, version):
+            missing["npm"] = [name]
+    if "NuGet" in registries:
+        name = f"SlimFaasClient.{version}.nupkg"
+        url = f"https://api.nuget.org/v3-flatcontainer/slimfaasclient/{version}/slimfaasclient.{version}.nupkg"
+        if not check_published_file(directory / name, download(url), nuget=True):
+            missing["NuGet"] = [name]
+    if "PyPI" in registries:
+        files = missing_python_files(directory, python_version(version))
+        if files:
+            missing["PyPI"] = files
+    return missing
+
+
+def wait_for_registry_indexing(directory, version):
+    packages = {
+        "npm": f"{NPM_PACKAGE}@{version}",
+        "NuGet": f"SlimFaasClient@{version}",
+        "PyPI": f"slimfaas-client@{python_version(version)}",
+    }
+    start = time.monotonic()
+    deadline = start + REGISTRY_INDEXING_TIMEOUT_SECONDS
+    pending = registry_files(directory, version)
+    while pending:
+        now = time.monotonic()
+        details = ", ".join(f"{registry} {packages[registry]} ({', '.join(files)})"
+                            for registry, files in pending.items())
+        if now >= deadline:
+            raise ValueError(f"Registry indexing timed out after {now - start:.0f}s. Still missing: {details}")
+        delay = min(REGISTRY_INDEXING_RETRY_INTERVAL_SECONDS, deadline - now)
+        print(f"Waiting for registry indexing ({now - start:.0f}s / {REGISTRY_INDEXING_TIMEOUT_SECONDS}s). "
+              f"Pending: {details}. Next verification in {delay:.1f}s.", flush=True)
+        time.sleep(delay)
+        pending = registry_files(directory, version, pending.keys())
 
 
 def image_digest(reference):
@@ -263,17 +304,23 @@ def publish_images(directory, manifest):
         verify_image_signature(image)
 
 
+def parse_npm_dist_tags(output):
+    """npm 12 wraps the single package's dist-tags object in an array."""
+    try:
+        tags = json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ValueError("Invalid npm dist-tags JSON") from error
+    if isinstance(tags, list):
+        if len(tags) != 1:
+            raise ValueError("Expected exactly one npm dist-tags result")
+        tags = tags[0]
+    if not isinstance(tags, dict) or not all(isinstance(value, str) for value in tags.values()):
+        raise ValueError("Expected an npm dist-tags object with string versions")
+    return tags
+
+
 def finalize(directory, manifest):
-    # Account for registry indexing delay, bounded to five minutes. No writes retried here.
-    deadline = time.monotonic() + 300
-    while True:
-        try:
-            registry_files(directory, manifest, require_all=True)
-            break
-        except ValueError as error:
-            if str(error) != "Not all packages are visible in their registries" or time.monotonic() >= deadline:
-                raise
-            time.sleep(10)
+    wait_for_registry_indexing(directory, manifest["version"])
     for image in manifest["images"]:
         if image_digest(f"{image['name']}:{manifest['version']}") != image["digest"]:
             raise ValueError("Published image does not match the release manifest")
@@ -290,9 +337,10 @@ def finalize(directory, manifest):
             raise ValueError("Refusing to move latest backwards; this release has been superseded")
     # npm >=11.21 supports OIDC for dist-tag operations as well as publish.
     run("npm", "dist-tag", "add", f"{NPM_PACKAGE}@{manifest['version']}", destination)
-    tags = json.loads(run("npm", "view", NPM_PACKAGE, "dist-tags", "--json", capture=True))
+    tags = parse_npm_dist_tags(run("npm", "view", NPM_PACKAGE, "dist-tags", "--json", capture=True))
     if tags.get(destination) != manifest["version"]:
-        raise ValueError("npm channel promotion failed")
+        raise ValueError(f"npm channel promotion failed. Expected {NPM_PACKAGE}@{destination} "
+                         f"to point to {manifest['version']}")
     for image in manifest["images"]:
         run("regctl", "image", "copy", f"{image['name']}@{image['digest']}", f"{image['name']}:{destination}")
         if image_digest(f"{image['name']}:{destination}") != image["digest"]:
@@ -353,12 +401,12 @@ def main():
         if args.command == "save-draft":
             save_draft(args.directory, args.version, args.sha)
         elif args.command == "registry-status":
-            npm, nuget, missing = registry_files(args.directory, manifest)
+            missing = registry_files(args.directory, manifest["version"])
             pending = ROOT / "artifacts/pypi-pending"
             pending.mkdir(parents=True, exist_ok=True)
-            for name in missing:
+            for name in missing.get("PyPI", []):
                 shutil.copy2(args.directory / name, pending / name)
-            emit(npm_exists=npm, nuget_exists=nuget, pypi_pending=bool(missing))
+            emit(npm_exists="npm" not in missing, nuget_exists="NuGet" not in missing, pypi_pending="PyPI" in missing)
         elif args.command == "publish-images":
             publish_images(args.directory, manifest)
         elif args.command == "finalize":

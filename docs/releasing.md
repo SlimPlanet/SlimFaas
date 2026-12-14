@@ -223,15 +223,40 @@ uses the production builders and exercises the registry jobs' download and
 verification steps in a read-only job. The signed candidate is retained in Actions.
 Only an explicit alpha can prove the real registry permissions work.
 
+### Troubleshooting finalization
+
+For alpha, beta and stable releases, `finalize` checks npm, NuGet and PyPI
+immediately. It polls only registries with missing files every 10 seconds for
+up to 15 minutes. A monotonic deadline shortens the last wait so the workflow
+can check once more at the deadline. It proceeds as soon as every file is
+verified. These retries only read registry data. They never publish packages.
+
+The log shows elapsed time, the next delay and each pending registry, package,
+version and filename. On timeout, check the listed files against the original
+publication logs and the registry's indexing status. PyPI needs both the wheel
+and source archive under the PEP 440 version. If indexing finishes later, use
+the recovery procedure below. Authentication errors, unexpected responses and
+integrity mismatches stop verification immediately. Investigate any collision
+against the signed candidate before retrying.
+
 Release jobs retry image signature verification up to six times at 10-second
 intervals when Cosign reports that no signature is visible in Docker Hub.
 Cosign must verify the signature before the release can proceed.
+
+If npm promotion succeeds but verification fails, inspect the public tags with
+`npm view @axa-fr/slimfaas-planet-saver dist-tags --json`. The pinned npm 12.2.3
+wraps the tags object in a single-element array. The verifier also accepts the
+older object format. The requested `alpha`, `beta` or `latest` tag must match the
+signed version exactly before Docker promotion and GitHub release publication.
+Check the tag even if the workflow failed, since npm may already have moved it.
 
 If npm returns `E404` for the publish request, check that the package's trusted
 publisher matches the workflow and environment above and allows direct
 publication. If NuGet returns HTTP 401 with no matching trust policy, verify the
 policy against the workflow and environment and check the policy creator's
 username in `NUGET_USER`.
+
+### Recovering a partial release
 
 For a transient publication failure or after fixing the registry trust settings,
 use **Re-run failed jobs** on the original Actions run. Once the draft contains
@@ -248,9 +273,18 @@ new build for an already-published candidate. Successful publications are compar
 before being skipped. Different bytes or digests fail closed. If staging stopped
 before uploading the signed candidate, use the original run for a retry.
 
-A rerun always uses the original commit. If a preview failed before the first
-registry write and requires a workflow fix, check the staging and publication
-logs for each registry. The draft can already contain the complete signed candidate.
+A rerun, including `resume`, always uses the original workflow commit. Merging
+a fix cannot change the parser used by an earlier run. If a workflow defect
+blocks finalization after publication, record the producer run ID and current
+channel targets. Keep the draft, tag, signed assets and provenance intact.
+Verify them against the original source SHA using the consumer checks above.
+Do not rebuild, overwrite or republish that version, move its tag, or bypass
+verification by publishing the draft manually. If the original run cannot
+finish, retain it for audit and roll forward with a new approved version.
+
+If a preview failed before the first registry write and requires a workflow
+fix, check the staging and publication logs for each registry. The draft can
+already contain the complete signed candidate.
 Keep the failed tag and draft for audit. After merging the fix and checking CI
 on `main`, dispatch a new preview to get a new version.
 
