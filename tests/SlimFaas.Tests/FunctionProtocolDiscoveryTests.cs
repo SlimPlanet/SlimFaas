@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using SlimData;
 using SlimFaas.Kubernetes;
 using SlimFaas.Options;
 using SlimFaas.Workers;
@@ -121,7 +122,7 @@ public sealed class FunctionProtocolDiscoveryTests
         Assert.Equal(1, calls);
         Sync();
         Sync(function);
-        cache.Forget("worker", original);
+        cache.Cache.Forget("worker", original);
         Assert.False((await cache.Resolve("worker", First)).Http2);
         Assert.Equal(2, calls);
     }

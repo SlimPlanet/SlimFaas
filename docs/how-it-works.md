@@ -214,6 +214,15 @@ Each SlimFaas node serves requests and observes the cluster. `ReplicasSynchroniz
 
 SlimData holds replicated queue state, configuration and small values. `ClusterMembershipAnnounceWorker` announces a member to a leader; `SlimDataMembershipReconciliationWorker` reconciles membership with the orchestrator topology. Node readiness includes Raft recovery and protocol compatibility.
 
+### SlimData and Raft HTTP transport
+
+SlimData and Raft share the private peer port (normally `3262`). The listener checks the connection preface without consuming it and dispatches the connection to the HTTP/1.1 or cleartext HTTP/2 (h2c) pipeline. No additional port or Service is required.
+
+- SlimData prefers HTTP/2 for command batches, command compatibility checks and file transfers, including HEAD requests and range reads. For plain HTTP, it checks h2c on a separate connection before sending the request. Each node caches the result for five minutes per peer host and port, independently of function discovery. Older peers can keep using HTTP/1.1 during a rolling upgrade. HTTPS clients negotiate using ALPN.
+- DotNext Raft RPCs, including elections, heartbeats, replication and snapshot installation, use a separate HTTP/1.1 transport. Membership announcements also require HTTP/1.1. Only HTTP/1.1 reaches the consensus handler. The listener rejects HTTP/2 requests bearing a Raft message header or targeting the membership announcement route with HTTP 505.
+
+The negotiated version does not change the command encoding, producer ordering, Raft log or snapshot format. See [SlimData HTTP metrics](opentelemetry.md#slimdata-http-metrics) to check each operation.
+
 Raft HTTP sockets release unsent data when a connection closes. This prevents
 cancelled large uploads to a silent peer from retaining TCP buffers across
 retries; it does not change the request/election deadlines or persisted Raft

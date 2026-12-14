@@ -518,8 +518,8 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
             HttpMethod.Post,
             new Uri($"{endpoint}{UnifiedBatchResource}"))
         {
-            Version = System.Net.HttpVersion.Version11,
-            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             Content = new ByteArrayContent(payload)
         };
         HttpClient httpClient = _batchHttpClient ??= _httpClientFactory.CreateClient(HttpClientName);

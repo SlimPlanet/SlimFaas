@@ -18,6 +18,7 @@ public class Startup(IConfiguration configuration)
     private static readonly List<string> ClusterMembers = [with(capacity: 2)];
     private static Uri? LocalEndpoint;
     internal const string MembershipAnnounceResource = "/SlimData/members/announce";
+    internal const string CommandBatchResource = "/SlimData/CommandBatch";
     internal const string ProtocolResource = "/SlimData/protocol";
     internal const string WalMemoryManagement = "SlimData:WalMemoryManagement";
 
@@ -30,11 +31,16 @@ public class Startup(IConfiguration configuration)
     {
         const string LeaderResource = "/SlimData/leader";
         const string ListLengthResource = "/SlimData/ListLength";
-        const string CommandBatchResource = "/SlimData/CommandBatch";
         const string HealthResource = "/health";
        
-        app.UseMiddleware<RaftAppendEntriesCommitIndexGuard>();
-        app.UseConsensusProtocolHandler()
+        // Keep DotNext's entire request pipeline off HTTP/2, including unknown RPC types.
+        app.Use(RequireRaftHttp11);
+        app.UseWhen(static context => HttpProtocol.IsHttp11(context.Request.Protocol), static raft =>
+        {
+            raft.UseMiddleware<RaftAppendEntriesCommitIndexGuard>();
+            raft.UseConsensusProtocolHandler();
+        });
+        app
             .RedirectToLeader(LeaderResource)
             .RedirectToLeader(ListLengthResource)
             .RedirectToLeader(CommandBatchResource)
@@ -49,6 +55,18 @@ public class Startup(IConfiguration configuration)
                 endpoints.MapPost(CommandBatchResource, Endpoints.CommandBatchAsync);
                 endpoints.MapPost(MembershipAnnounceResource, Endpoints.AnnounceMemberAsync);
             });
+    }
+
+    internal static Task RequireRaftHttp11(HttpContext context, RequestDelegate next)
+    {
+        if (!HttpProtocol.IsHttp11(context.Request.Protocol) &&
+            (context.Request.Headers.ContainsKey(RaftAppendEntriesCommitIndexGuard.MessageTypeHeader) ||
+             context.Request.Path.StartsWithSegments(MembershipAnnounceResource, StringComparison.OrdinalIgnoreCase)))
+        {
+            context.Response.StatusCode = StatusCodes.Status505HttpVersionNotsupported;
+            return Task.CompletedTask;
+        }
+        return next(context);
     }
 
     public void ConfigureServices(IServiceCollection services)
@@ -81,6 +99,7 @@ public class Startup(IConfiguration configuration)
                 "SlimData membership removal missing cycles must be positive.")
             .ValidateOnStart();
         services.AddClusterFileOptions(configuration);
+        services.AddSingleton<IConnectionListenerFactory, SlimDataListener.Factory>();
         services.AddSingleton<RaftAppendEntriesCommitIndexGuard>();
         services.AddSingleton<SlimDataQueueSignal>();
         services.AddSingleton<SlimDataCommandBatchCoordinator>();
@@ -92,12 +111,9 @@ public class Startup(IConfiguration configuration)
             sp.GetRequiredService<SlimDataProtocolCompatibility>());
         services.AddHostedService<SlimDataProtocolCompatibilityWorker>();
 
-        services.AddHttpClient(SlimDataProtocolClient.HttpClientName, client =>
-            {
-                client.Timeout = Timeout.InfiniteTimeSpan;
-                client.DefaultRequestVersion = HttpVersion.Version11;
-                client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
-            })
+        services.AddSingleton<H2cProtocolCache>();
+        services.AddHttpClient(SlimDataProtocolClient.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+            .PreferSlimDataHttp2()
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
             {
                 AllowAutoRedirect = false,
@@ -108,10 +124,8 @@ public class Startup(IConfiguration configuration)
                 UseProxy = false
             });
 
-        services.AddHttpClient("ClusterFilesTransfer", c =>
-            {
-                c.Timeout = Timeout.InfiniteTimeSpan;
-            })
+        services.AddHttpClient("ClusterFilesTransfer", client => client.Timeout = Timeout.InfiniteTimeSpan)
+            .PreferSlimDataHttp2()
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
             {
                 AllowAutoRedirect = false,

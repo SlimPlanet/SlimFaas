@@ -170,14 +170,14 @@ These routes are documented for architecture and operations. They are not introd
 | SlimData health | GET `/health` on the SlimData listener | Internal liveness; distinct from public Raft readiness. |
 | SlimData protocol | GET `/SlimData/protocol` | Protocol compatibility information. |
 | SlimData writes | POST `/SlimData/CommandBatch` | Serialized internal command batches; not a JSON application API. |
-| Membership | POST `/SlimData/members/announce` | Node announcement and membership handling. |
-| Peer file transfer | GET `/cluster/files/{id}` | Internal file retrieval, including range reads. |
+| Membership | POST `/SlimData/members/announce` | Node announcement and membership handling over HTTP/1.1. |
+| Peer file transfer | HEAD, GET `/cluster/files/{id}` | Internal file retrieval, including range reads. |
 | Local supervisor topology | GET `/v1/topology` | Optional `namespace` query; process topology snapshot. |
 | Local supervisor scaling | PUT `/v1/functions/{name}/scale` | Process replica command. |
 | Local supervisor configuration | GET `/v1/jobs/configuration` | Native job configuration. |
 | Local supervisor jobs | GET, POST `/v1/jobs`; DELETE `/v1/jobs/{name}` | Inspect/create/delete managed native executions. |
 
-Raft consensus additionally uses DotNext's protocol handler on the internal listener. `/SlimData/ListLength` appears in redirect configuration but is not registered as an application handler; do not treat it as a supported public command. The Kubernetes demo reserves TCP 3262 for SlimFaas peers in the same namespace. [SlimData network access](security.md#restrict-the-slimdata-api-to-slimfaas-peers). The native supervisor binds loopback and requires its per-session token header; let `slimfaas local` manage it.
+SlimData batches, protocol checks and file transfers prefer HTTP/2 on the internal listener. DotNext's Raft protocol handler accepts only HTTP/1.1 on that same port. `/SlimData/ListLength` appears in redirect configuration but is not registered as an application handler; do not treat it as a supported public command. The Kubernetes demo reserves TCP 3262 for SlimFaas peers in the same namespace. [SlimData network access](security.md#restrict-the-slimdata-api-to-slimfaas-peers). The native supervisor binds loopback and requires its per-session token header; let `slimfaas local` manage it.
 
 ## Application routes versus SlimFaas routes
 

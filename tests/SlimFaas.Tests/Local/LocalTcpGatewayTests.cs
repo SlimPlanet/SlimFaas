@@ -1,4 +1,5 @@
 using System.Text;
+using SlimData;
 using SlimFaas.Local;
 
 namespace SlimFaas.Tests.Local;

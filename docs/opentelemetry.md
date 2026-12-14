@@ -165,6 +165,16 @@ Scrape `/metrics` for the two Prometheus series below. Both use `direction` (`in
 - `slimfaas_application_http_requests_total` counts incoming requests and upstream responses at header arrival, using the observed version. Incoming requests include probes and metric scrapes. Failed negotiation has no upstream response.
 - `slimfaas_application_http_connections` counts open connections, including idle pooled sockets. Several simultaneous HTTP/2 streams may share one socket.
 
+## SlimData HTTP metrics
+
+`slimfaas_slimdata_http_requests_total` counts incoming requests on the private peer port by `operation` and negotiated `protocol`. Operations are `batch`, `files`, `protocol`, `raft` and `membership`. These counts include rejected requests. During normal operation, batches, file transfers and protocol checks prefer HTTP/2. Raft messages and membership announcements use HTTP/1.1.
+
+To check the negotiated protocols across the cluster, use the following PromQL query.
+
+```promql
+sum by (operation, protocol) (rate(slimfaas_slimdata_http_requests_total[5m]))
+```
+
 ## SlimData Raft progress
 
 Raft transition messages use the structured fields `LastLogIndex`,

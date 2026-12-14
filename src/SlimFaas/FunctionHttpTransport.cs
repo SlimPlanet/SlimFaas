@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json.Serialization;
+using SlimData;
 
 namespace SlimFaas;
 
@@ -39,6 +40,8 @@ public sealed record FunctionHttpTransport
         request.VersionPolicy = Protocol is FunctionHttpProtocol.Auto or FunctionHttpProtocol.Http11 or FunctionHttpProtocol.Http2OrLower
             ? HttpVersionPolicy.RequestVersionOrLower
             : HttpVersionPolicy.RequestVersionExact;
-        request.Options.Set(FunctionHttpHandler.Transport, (this, functionName));
+        request.Options.Set(FunctionHttpHandler.Transport, this);
+        if (Protocol == FunctionHttpProtocol.Auto && !tls)
+            request.Options.Set(H2cNegotiationHandler.FunctionName, functionName);
     }
 }

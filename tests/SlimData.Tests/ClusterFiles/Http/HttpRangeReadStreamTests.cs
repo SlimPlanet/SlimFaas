@@ -125,6 +125,8 @@ public sealed class HttpRangeReadStreamTests
         var contents = new List<TrackingContent>();
         using var client = new HttpClient(new DelegateHandler(request =>
         {
+            Assert.Equal(HttpVersion.Version20, request.Version);
+            Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, request.VersionPolicy);
             var content = new TrackingContent(new MemoryStream());
             contents.Add(content);
             var response = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)

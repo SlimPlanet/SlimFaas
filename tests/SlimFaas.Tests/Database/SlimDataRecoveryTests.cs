@@ -30,6 +30,8 @@ public sealed partial class SlimDataRecoveryTests
         var requests = new ConcurrentQueue<byte[]>();
         using var handler = new Handler(async (request, token) =>
         {
+            Assert.Equal(HttpVersion.Version20, request.Version);
+            Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, request.VersionPolicy);
             byte[] bytes = await request.Content!.ReadAsByteArrayAsync(token);
             requests.Enqueue(bytes);
             if (requests.Count == 1)

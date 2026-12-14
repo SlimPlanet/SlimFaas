@@ -72,18 +72,25 @@ def wait_for_job(job_id, timeout=120):
     raise TimeoutError(f"Smoke job {job_id} did not succeed. Last observation: {status}")
 
 
+def check_http_protocols():
+    # urllib uses HTTP/1.1. Inspect the negotiated versions on the internal hops.
+    samples = {}
+    for port in (30021, 30022, 30023):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+            for line in response:
+                if line.startswith((b"slimfaas_application_http_requests_total{", b"slimfaas_slimdata_http_requests_total{")):
+                    name, value = line.split()[:2]
+                    samples[name] = samples.get(name, 0) + float(value)
+    assert samples.get(b'slimfaas_application_http_requests_total{direction="outgoing",protocol="HTTP/2"}', 0) > 0, samples
+    assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="batch",protocol="HTTP/2"}', 0) > 0, samples
+    assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="raft",protocol="HTTP/1.1"}', 0) > 0, samples
+    assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="raft",protocol="HTTP/2"}', 0) == 0, samples
+
+
 def exercise_cluster(first_start):
     assert len(json.loads(request("/status-functions")[1])) == 4
     assert b"<html" in request("/")[1].lower(), "Dashboard missing"
     assert request("/function/fibonacci1/hello/local")[1] == b"Hello local!"
-    # urllib uses HTTP/1.1 at the gateway. Check the actual protocol on the function hop.
-    counter = b'slimfaas_application_http_requests_total{direction="outgoing",protocol="HTTP/2"} '
-    for port in (30021, 30022, 30023):
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
-            if any(line.startswith(counter) and float(line.split()[1]) > 0 for line in response):
-                break
-    else:
-        raise AssertionError("No SlimFaas node received an HTTP/2 response from Fibonacci")
     if first_start:
         # Exercise the replica's own application and SlimData sockets.
         with urllib.request.urlopen("http://127.0.0.1:3262/SlimData/protocol", timeout=5) as response:
@@ -100,6 +107,7 @@ def exercise_cluster(first_start):
         job = json.loads(request("/job/fibonacci", "POST",
                                  {"Args": ["10"], "TtlSecondsAfterFinished": 60})[1])
         wait_for_job(job["Id"])
+        check_http_protocols()
     assert request("/data/sets/dotnet11-restart")[1] == b"persisted"
 
 

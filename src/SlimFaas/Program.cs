@@ -539,11 +539,7 @@ serviceCollectionSlimFaas.AddHostedService<ScheduleJobBackupWorker>();
 serviceCollectionSlimFaas.AddSingleton<IDatabaseService, SlimDataService>();
 serviceCollectionSlimFaas.AddSingleton<IWakeUpFunction, WakeUpFunction>();
 serviceCollectionSlimFaas.AddHttpClient(SlimDataService.HttpClientName)
-    .ConfigureHttpClient(client =>
-    {
-        client.DefaultRequestVersion = HttpVersion.Version11;
-        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
-    })
+    .PreferSlimDataHttp2()
     .ConfigurePrimaryHttpMessageHandler(() =>
         InternalHttpClientHandler.CreateForSlimData(allowUnsecureSSL));
 // Export metrics from all HTTP clients registered in services
@@ -618,11 +614,7 @@ builder.WebHost.ConfigureKestrel((context, serverOptions) =>
 {
     serverOptions.Configure(context.Configuration.GetSection("Kestrel"));
     serverOptions.Limits.MaxRequestBodySize = maxRequestBodySize;
-    serverOptions.ListenAnyIP(uri.Port, lo =>
-    {
-        lo.Protocols = HttpProtocols.Http1;
-        lo.KestrelServerOptions.Limits.MaxRequestBodySize = maxRequestBodySize;
-    });
+    SlimDataListener.Listen(serverOptions, uri.Port);
 
     startupLogger.LogInitializingSlimfaasPorts();
     foreach (int slimFaasPort in slimfaasPorts.Ports.Where(p => p != uri.Port))
@@ -664,7 +656,9 @@ builder.Services.ConfigureHttpJsonOptions(opt =>
 WebApplication app = builder.Build();
 app.Use((context, next) =>
 {
-    if (slimfaasPorts.Ports.Contains(context.Connection.LocalPort))
+    if (context.Connection.LocalPort == uri.Port)
+        ApplicationHttpMetrics.SlimDataRequest(context.Request);
+    else if (slimfaasPorts.Ports.Contains(context.Connection.LocalPort))
         ApplicationHttpMetrics.Request(context.Request.Protocol);
     return next(context);
 });

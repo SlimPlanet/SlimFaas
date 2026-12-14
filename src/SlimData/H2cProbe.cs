@@ -1,9 +1,9 @@
 using System.Buffers.Binary;
 using System.Net.Sockets;
 
-namespace SlimFaas;
+namespace SlimData;
 
-/// <summary>Check a function port on a disposable connection before sending any request headers or body.</summary>
+/// <summary>Check a cleartext HTTP port on a disposable connection before sending any request headers or body.</summary>
 internal static class H2cProbe
 {
     // RFC 9113 §3.4. The client preface is followed by an empty SETTINGS frame on stream zero.

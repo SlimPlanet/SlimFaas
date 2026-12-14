@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Core.Features;
 using Prometheus;
+using SlimData;
 
 namespace SlimFaas;
 
@@ -10,6 +11,20 @@ internal static class ApplicationHttpMetrics
         "Application requests received and upstream responses received, by actual HTTP version.", "direction", "protocol");
     private static readonly Gauge Connections = Metrics.CreateGauge("slimfaas_application_http_connections",
         "Currently open application connections, including idle pooled connections.", "direction", "protocol");
+
+    private static readonly Counter DataRequests = Metrics.CreateCounter("slimfaas_slimdata_http_requests_total",
+        "Requests on the private SlimData listener by operation and negotiated HTTP version.", "operation", "protocol");
+
+    internal static void SlimDataRequest(HttpRequest request)
+    {
+        string? operation = request.Headers.ContainsKey(RaftAppendEntriesCommitIndexGuard.MessageTypeHeader) ? "raft" :
+            request.Path.Equals(Startup.CommandBatchResource, StringComparison.OrdinalIgnoreCase) ? "batch" :
+            request.Path.Equals(Startup.ProtocolResource, StringComparison.OrdinalIgnoreCase) ? "protocol" :
+            request.Path.Equals(Startup.MembershipAnnounceResource, StringComparison.OrdinalIgnoreCase) ? "membership" :
+            request.Path.StartsWithSegments("/cluster/files", StringComparison.OrdinalIgnoreCase) ? "files" : null;
+        if (operation is not null)
+            DataRequests.WithLabels(operation, request.Protocol).Inc();
+    }
 
     internal static void Request(string protocol) => Requests.WithLabels("incoming", protocol).Inc();
     internal static void Response(Version version) => Requests.WithLabels("outgoing", Protocol(version)).Inc();
