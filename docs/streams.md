@@ -288,8 +288,14 @@ They are not automatically copied into async-function dead-letter queues.
 same POST after a lost response. Choose a different key for each new chunk.
 `SlimFaas-Try-Number` counts attempts. Many chunks can share a try number.
 
-For example, an async agent can forward its received `SlimFaas-Producer-Token`
-when writing the seventh chunk of an answer. Keep this token private.
+SlimFaas supplies a private `SlimFaas-Producer-Token` to each managed async
+attempt over HTTP or WebSocket. Existing publishers and consumers can ignore it.
+All three delivery modes work without it. To reject writes from stale attempts,
+copy the token into each new Stream POST from that attempt. Keep the same token
+for all its chunks. A new attempt receives a different token. The browser never
+needs the token.
+
+This example publishes the seventh chunk of an answer from an async agent.
 
 ```bash
 curl -i "$BASE_URL/publish-stream/agent-responses/chunk" \

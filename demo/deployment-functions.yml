@@ -42,10 +42,8 @@ metadata:
   name: fibonacci-listeners
   namespace: slimfaas-demo
 data:
-  Kestrel__Endpoints__Function__Url: "http://+:5002"
-  Kestrel__Endpoints__Function__Protocols: Http2
-  Kestrel__Endpoints__Http__Url: "http://+:5000"
-  Kestrel__Endpoints__Http__Protocols: Http1
+  ASPNETCORE_HTTP_PORTS: "5002;5000"
+  Fibonacci__H2cPort: "5002"
 ---
 # Optional external exporter demo: see demo/external-autoscaling/README.md.
 apiVersion: apps/v1

@@ -111,6 +111,11 @@ publish() {
 }
 publish replica-check
 wait_json "$path" '.Items | all(.[]; .State == "Acknowledged") and (map(.Replica) | unique | length) == 2'
+# Readiness probes use HTTP/1.1. Verify actual function traffic also exercised the h2c port.
+for node in "${nodes[@]}"; do
+  curl -fsS --max-time 5 "$node/metrics"
+done | awk '/^slimfaas_application_http_requests_total\{/ && /direction="outgoing"/ && /protocol="HTTP\/2"/ { total += $2 }
+            END { if (total < 1) { print "Missing HTTP/2 function requests" > "/dev/stderr"; exit 1 } }'
 old=$(kube get pods -l app=fibonacci3 -o jsonpath='{.items[0].metadata.uid}')
 pod=$(kube get pods -l app=fibonacci3 -o json | jq -er --arg uid "$old" '.items[] | select(.metadata.uid == $uid) | .metadata.name')
 kube delete pod "$pod" --wait=true --timeout=60s

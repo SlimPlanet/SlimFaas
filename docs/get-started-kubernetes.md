@@ -25,7 +25,7 @@ Raft port. Ambiguous ownership is rejected rather than binding another container
 ports. Namespace RBAC must allow listing Services as well as Pods so peer service
 names can be discovered; the supplied service account grants both.
 
-The four Fibonacci workloads declare port `5002` first so SlimFaas selects it for function calls. The default `Auto` mode detects cleartext HTTP/2 (h2c) there. The pods keep HTTP/1.1 on port `5000` for Kubernetes probes, metrics and existing Services. The `fibonacci-listeners` ConfigMap supplies both endpoints. With NetworkPolicy enforcement, only SlimFaas pods in the same namespace can reach port `5002`. The private `fibonacci4` workload also limits port `5000` to SlimFaas pods. These demo connections use cleartext inside a trusted namespace. Use encrypted transport when crossing trust boundaries.
+The four Fibonacci workloads declare port `5002` first so SlimFaas selects it for function calls. The default `Auto` mode detects cleartext HTTP/2 (h2c) there. The pods keep HTTP/1.1 on port `5000` for Kubernetes probes, metrics and existing Services. The `fibonacci-listeners` ConfigMap sets `ASPNETCORE_HTTP_PORTS` for both ports. The Fibonacci sample uses `Fibonacci__H2cPort` to select the internal HTTP/2 port. With NetworkPolicy enforcement, only SlimFaas pods in the same namespace can reach port `5002`. The private `fibonacci4` workload also limits port `5000` to SlimFaas pods. These demo connections use cleartext inside a trusted namespace. Use encrypted transport when crossing trust boundaries.
 
 Function routing follows the exact Pod → ReplicaSet → Deployment controller names
 and UIDs, or the direct StatefulSet controller. Names such as `api` and `api-admin`
