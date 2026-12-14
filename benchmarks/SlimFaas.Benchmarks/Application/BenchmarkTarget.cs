@@ -15,7 +15,8 @@ internal static class BenchmarkTarget
     public static async Task<int> RunAsync(CommandArguments arguments)
     {
         int port = ResolvePort(arguments);
-        var protocol = arguments.HttpVersion() == HttpVersion.Version20 ? HttpProtocols.Http2 : HttpProtocols.Http1;
+        var version = arguments.HttpVersion(Environment.GetEnvironmentVariable("SLIMFAAS_BENCHMARK_HTTP_VERSION") ?? "1.1");
+        var protocol = version == HttpVersion.Version20 ? HttpProtocols.Http2 : HttpProtocols.Http1;
         IPAddress address = IPAddress.Parse(arguments.Get("host", "127.0.0.1"));
         var observations = new ConcurrentDictionary<string, ObservationAccumulator>(StringComparer.Ordinal);
         long requestCount = 0;

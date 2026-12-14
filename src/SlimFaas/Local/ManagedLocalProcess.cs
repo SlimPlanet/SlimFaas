@@ -182,10 +182,10 @@ public sealed class ManagedLocalProcess : IAsyncDisposable
         Uri? shutdownUri,
         TimeSpan timeout,
         CancellationToken cancellationToken = default) =>
-        StopAsync(shutdownUri, timeout, null, null, cancellationToken);
+        StopAsync(shutdownUri, timeout, null, cancellationToken);
 
-    internal async Task StopAsync(Uri? shutdownUri, TimeSpan timeout, FunctionHttpTransport? transport,
-        HttpClient? functionClient, CancellationToken cancellationToken)
+    internal async Task StopAsync(Uri? shutdownUri, TimeSpan timeout,
+        (FunctionHttpTransport Transport, string Name, HttpClient Client)? function, CancellationToken cancellationToken)
     {
         if (_process.HasExited)
             return;
@@ -212,12 +212,12 @@ public sealed class ManagedLocalProcess : IAsyncDisposable
         {
             try
             {
-                using var client = functionClient is null ? new HttpClient() : null;
+                using var client = function is null ? new HttpClient() : null;
                 using var hookTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 hookTimeout.CancelAfter(timeout);
                 using var request = new HttpRequestMessage(HttpMethod.Post, shutdownUri);
-                transport?.Apply(request);
-                using HttpResponseMessage _ = await (functionClient ?? client!).SendAsync(request, hookTimeout.Token);
+                if (function is { } target) target.Transport.Apply(request, target.Name);
+                using HttpResponseMessage _ = await (function?.Client ?? client!).SendAsync(request, hookTimeout.Token);
             }
             catch (Exception exception) when (
                 exception is HttpRequestException or TaskCanceledException or OperationCanceledException)

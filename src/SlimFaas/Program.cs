@@ -302,6 +302,7 @@ serviceCollectionSlimFaas.AddSingleton<ExternalMetricsSourceStore>(sp =>
     serviceProviderStarter.GetRequiredService<ExternalMetricsSourceStore>());
 serviceCollectionSlimFaas.AddSingleton<IScalerProvider>(sp =>
     serviceProviderStarter.GetRequiredService<IScalerProvider>());
+serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<FunctionProtocolDiscovery>());
 serviceCollectionSlimFaas.AddHostedService<MetricsScrapingWorker>();
 serviceCollectionSlimFaas.AddHttpClient();
 serviceCollectionSlimFaas.AddSingleton<ISlimFaasQueue, SlimFaasQueue>();
@@ -552,8 +553,8 @@ serviceCollectionSlimFaas.AddSingleton<IMasterService, MasterSlimDataService>();
 
 serviceCollectionSlimFaas.AddHttpClient(SendClient.HttpClientName)
     .ConfigureHttpClient(client => client.Timeout = Timeout.InfiniteTimeSpan)
-    .ConfigurePrimaryHttpMessageHandler(() => new FunctionHttpHandler(allowUnsecureSSL,
-        serviceProviderStarter.GetRequiredService<FunctionProtocolDiscovery>()));
+    .ConfigurePrimaryHttpMessageHandler(sp => new FunctionHttpHandler(allowUnsecureSSL,
+        sp.GetRequiredService<FunctionProtocolDiscovery>()));
 serviceCollectionSlimFaas.AddSingleton<ISendClient>(sp => new SendClient(
     sp.GetRequiredService<IHttpClientFactory>().CreateClient(SendClient.HttpClientName),
     sp.GetRequiredService<ILogger<SendClient>>(),

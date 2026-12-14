@@ -10,6 +10,7 @@ cluster:
   nodes: 3
   entrypointPort: 30020
   nodeHttpPortBase: 30021
+  nodeH2cPortBase: 30031
   raftPortBase: 3262
   nodeLogLevel: Error
 
@@ -76,6 +77,7 @@ functions:
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: "http://127.0.0.1:{port}"
+      Kestrel__EndpointDefaults__Protocols: Http2
       Logging__LogLevel__Default: Debug
       SlimFaas__BaseUrl: "http://127.0.0.1:30020"
     health:
@@ -112,6 +114,7 @@ functions:
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: "http://127.0.0.1:{port}"
+      Kestrel__EndpointDefaults__Protocols: Http2
       SlimFaas__BaseUrl: "http://127.0.0.1:30020"
     health:
       path: /health
@@ -143,6 +146,7 @@ functions:
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: "http://127.0.0.1:{port}"
+      Kestrel__EndpointDefaults__Protocols: Http2
       SlimFaas__BaseUrl: "http://127.0.0.1:30020"
     health:
       path: /health
@@ -173,6 +177,7 @@ functions:
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: "http://127.0.0.1:{port}"
+      Kestrel__EndpointDefaults__Protocols: Http2
       SlimFaas__BaseUrl: "http://127.0.0.1:30020"
     health:
       path: /health

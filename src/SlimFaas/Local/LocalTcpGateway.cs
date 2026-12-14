@@ -60,9 +60,18 @@ public sealed class LocalTcpGateway : IAsyncDisposable
             using var upstream = new TcpClient();
             try
             {
-                await upstream.ConnectAsync(IPAddress.Loopback, ready[index], cancellationToken);
                 NetworkStream clientStream = client.GetStream();
+                int port = ready[index];
+                ReadOnlyMemory<byte> prefix = default;
+                if (_nodes.H2cPortFor(port) is int h2c)
+                {
+                    prefix = await ReadPrefixAsync(clientStream, cancellationToken);
+                    if (prefix.IsEmpty) return;
+                    if (prefix.Span.SequenceEqual(H2cProbe.ClientPreface)) port = h2c;
+                }
+                await upstream.ConnectAsync(IPAddress.Loopback, port, cancellationToken);
                 NetworkStream upstreamStream = upstream.GetStream();
+                if (!prefix.IsEmpty) await upstreamStream.WriteAsync(prefix, cancellationToken);
                 Task toUpstream = clientStream.CopyToAsync(upstreamStream, cancellationToken);
                 Task toClient = upstreamStream.CopyToAsync(clientStream, cancellationToken);
                 await Task.WhenAny(toUpstream, toClient);
@@ -74,6 +83,24 @@ public sealed class LocalTcpGateway : IAsyncDisposable
                 // another ready node.
             }
         }
+    }
+
+    // Cleartext Kestrel listeners accept one protocol each. Preserve every byte, including
+    // partial prefaces, and stop reading as soon as an HTTP/1.x method diverges.
+    internal static async Task<ReadOnlyMemory<byte>> ReadPrefixAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        byte[] buffer = new byte[H2cProbe.ClientPreface.Length];
+        int length = 0;
+        while (length < buffer.Length)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(length), timeout.Token);
+            if (read == 0) break;
+            length += read;
+            if (!H2cProbe.ClientPreface.StartsWith(buffer.AsSpan(0, length))) break;
+        }
+        return buffer.AsMemory(0, length);
     }
 
     public async ValueTask DisposeAsync()

@@ -2,13 +2,13 @@ using System.Net;
 using System.Net.Sockets;
 using SlimFaas.Kubernetes;
 using SlimFaas.Options;
-using Destination = SlimFaas.FunctionProtocolDiscovery.Destination;
+using SlimFaas.Workers;
 
 namespace SlimFaas.Tests;
 
 public sealed class FunctionProtocolDiscoveryTests
 {
-    private static readonly Destination First = new("127.0.0.1", 8080);
+    private static readonly Uri First = new("http://127.0.0.1:8080");
     private sealed class Clock : TimeProvider
     {
         internal long Seconds { get; set; }
@@ -30,26 +30,46 @@ public sealed class FunctionProtocolDiscoveryTests
     }
 
     [Fact]
-    public async Task Each_origin_keeps_its_own_result_until_expiry()
+    public async Task Replicas_share_detection_by_function_name_and_expire_independently()
     {
         var clock = new Clock();
         int calls = 0;
-        var cache = new FunctionProtocolDiscovery(clock, (_, port, _) =>
-        {
-            calls++;
-            return Task.FromResult<bool?>(port == First.Port);
-        });
-        var other = First with { Port = 8081 };
-        Assert.True((await cache.Resolve(First)).Http2);
-        Assert.False((await cache.Resolve(other)).Http2);
-        clock.Seconds = 299;
-        Assert.True((await cache.Resolve(First)).Http2);
-        Assert.False((await cache.Resolve(other)).Http2);
+        var cache = new FunctionProtocolDiscovery(clock, (_, _, _) => Task.FromResult<bool?>(++calls == 1));
+        var replica = new Uri("http://127.0.0.2:9090/run");
+        Assert.True((await cache.Resolve("worker", First)).Http2);
+        Assert.True((await cache.Resolve("worker", replica)).Http2);
+        Assert.Equal(1, calls);
+        clock.Seconds = 10;
+        Assert.False((await cache.Resolve("other", First)).Http2);
+        Assert.False((await cache.Resolve("other", replica)).Http2);
         Assert.Equal(2, calls);
-        clock.Seconds++;
-        Assert.True((await cache.Resolve(First)).Http2);
-        Assert.False((await cache.Resolve(other)).Http2);
-        Assert.Equal(4, calls);
+        clock.Seconds = 300;
+        Assert.False((await cache.Resolve("worker", replica)).Http2);
+        Assert.False((await cache.Resolve("other", First)).Http2);
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
+    public async Task Metrics_share_the_function_protocol_only_on_the_application_port()
+    {
+        int calls = 0;
+        var cache = new FunctionProtocolDiscovery(new Clock(), (_, _, _) => Task.FromResult<bool?>(++calls == 1));
+        var pod = new PodInformation("pod", true, true, First.Host, "worker", [First.Port, 9090]);
+        var function = new DeploymentInformation("worker", "test", [pod], new(), 1);
+        using var health = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:9090/metrics");
+        using var exporter = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.2:8080/metrics");
+        foreach (var request in new[] { health, exporter })
+        {
+            await MetricsScrapingWorker.ApplyFunctionProtocolAsync(request, function, cache, CancellationToken.None);
+            Assert.Equal(HttpVersion.Version11, request.Version);
+        }
+        Assert.Equal(0, calls);
+        await cache.Resolve("worker", new Uri("http://127.0.0.3:8080"));
+        using var application = new HttpRequestMessage(HttpMethod.Get, new Uri(First, "/metrics"));
+        await MetricsScrapingWorker.ApplyFunctionProtocolAsync(application, function, cache, CancellationToken.None);
+        Assert.Equal(HttpVersion.Version20, application.Version);
+        Assert.Equal(HttpVersionPolicy.RequestVersionExact, application.VersionPolicy);
+        Assert.Equal(1, calls);
     }
 
     [Fact]
@@ -63,11 +83,11 @@ public sealed class FunctionProtocolDiscoveryTests
             if (++calls == 1) throw new IOException("reset before SETTINGS");
             return completion.Task.WaitAsync(token);
         });
-        Assert.Null((await cache.Resolve(First)).Http2);
+        Assert.Null((await cache.Resolve("worker", First)).Http2);
         clock.Seconds = 5;
         using var cancellation = new CancellationTokenSource();
-        var first = cache.Resolve(First).WaitAsync(cancellation.Token);
-        var second = cache.Resolve(First);
+        var first = cache.Resolve("worker", First).WaitAsync(cancellation.Token);
+        var second = cache.Resolve("worker", new Uri("http://127.0.0.2:9090"));
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
         completion.SetResult(true);
@@ -76,7 +96,7 @@ public sealed class FunctionProtocolDiscoveryTests
     }
 
     [Fact]
-    public async Task Readiness_warms_only_cleartext_auto_and_pod_identity_changes_invalidate_it()
+    public async Task Readiness_probes_one_replica_and_keeps_the_result_until_function_removal()
     {
         int calls = 0;
         var cache = new FunctionProtocolDiscovery(new Clock(), (_, _, _) => Task.FromResult<bool?>(++calls == 1));
@@ -89,19 +109,21 @@ public sealed class FunctionProtocolDiscoveryTests
             function with { Configuration = new() { HttpTransport = new() { Protocol = FunctionHttpProtocol.Http11 } } },
             function with { Configuration = new() { HttpTransport = new() { UseTls = true } } });
         Assert.Equal(0, calls);
-        Sync(function);
+        Sync(function with { Pods = [pod, pod with { Ip = "127.0.0.2", Uid = "replica" }] });
         Assert.Equal(1, calls);
-        var original = cache.Resolve(First);
+        var original = cache.Resolve("worker", First);
         Assert.True((await original).Http2);
         Sync(function with { Pods = [pod with { ResourceVersion = "updated" }] });
         Assert.Equal(1, calls);
-        Sync(function with { Pods = [pod with { Uid = "replacement" }] });
-        cache.Forget(First, original);
-        Assert.False((await cache.Resolve(First)).Http2);
-        Assert.Equal(2, calls);
+        Sync(function with { Pods = [], Replicas = 0 });
+        Sync(function with { Pods = [pod with { Uid = "replacement", Ip = "127.0.0.3" }] });
+        Assert.Same(original, cache.Resolve("worker", First));
+        Assert.Equal(1, calls);
         Sync();
-        Assert.False((await cache.Resolve(First)).Http2);
-        Assert.Equal(3, calls);
+        Sync(function);
+        cache.Forget("worker", original);
+        Assert.False((await cache.Resolve("worker", First)).Http2);
+        Assert.Equal(2, calls);
     }
 
     [Theory]

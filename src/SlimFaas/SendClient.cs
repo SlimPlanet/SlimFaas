@@ -73,7 +73,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
 
                         using HttpRequestMessage targetRequestMessage =
                             CreateTargetMessage(customRequest, new Uri(targetUrl), bodyOverrideStream);
-                        slimFaasDefaultConfiguration.Transport.Apply(targetRequestMessage);
+                        slimFaasDefaultConfiguration.Transport.Apply(targetRequestMessage, customRequestFunctionName);
                         transportEntries++;
                         logger.LogAsyncTransportStage("enter-transport", customRequestFunctionName, elementId,
                             transportEntries, reservedPodIp, targetUrl, null);
@@ -229,7 +229,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
 
             using var targetRequestMessage = CreateTargetMessage(httpContext, new Uri(targetUrl));
 
-            slimFaasSyncConfiguration.Transport.Apply(targetRequestMessage);
+            slimFaasSyncConfiguration.Transport.Apply(targetRequestMessage, functionName);
             HttpResponseMessage responseMessage = await httpClient.SendAsync(
                 targetRequestMessage,
                 HttpCompletionOption.ResponseHeadersRead,

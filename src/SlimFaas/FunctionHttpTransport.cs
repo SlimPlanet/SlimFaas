@@ -21,7 +21,7 @@ public sealed record FunctionHttpTransport
     public bool EnableMultipleHttp2Connections { get; init; }
     public int MaxConnectionsPerServer { get; init; } = int.MaxValue;
 
-    internal void Apply(HttpRequestMessage request)
+    internal void Apply(HttpRequestMessage request, string functionName)
     {
         var destination = request.RequestUri!;
         if (UseTls && destination.Scheme == Uri.UriSchemeHttp)
@@ -39,6 +39,6 @@ public sealed record FunctionHttpTransport
         request.VersionPolicy = Protocol is FunctionHttpProtocol.Auto or FunctionHttpProtocol.Http11 or FunctionHttpProtocol.Http2OrLower
             ? HttpVersionPolicy.RequestVersionOrLower
             : HttpVersionPolicy.RequestVersionExact;
-        request.Options.Set(FunctionHttpHandler.Transport, this);
+        request.Options.Set(FunctionHttpHandler.Transport, (this, functionName));
     }
 }

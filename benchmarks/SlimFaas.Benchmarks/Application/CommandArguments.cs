@@ -32,7 +32,7 @@ internal sealed class CommandArguments
     public string? GetOptional(string name) =>
         _values.TryGetValue(name, out string? value) ? value : null;
 
-    internal Version HttpVersion() => Get("http-version", "1.1") switch
+    internal Version HttpVersion(string defaultVersion = "1.1") => Get("http-version", defaultVersion) switch
     {
         "1.1" => System.Net.HttpVersion.Version11,
         "2" => System.Net.HttpVersion.Version20,

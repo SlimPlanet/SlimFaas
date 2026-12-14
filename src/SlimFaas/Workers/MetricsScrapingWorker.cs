@@ -21,7 +21,8 @@ public class MetricsScrapingWorker(
     ILogger<MetricsScrapingWorker> logger,
     IOptions<SlimFaasOptions> slimFaasOptions,
     int delay = 0,
-    ExternalMetricsSourceStore? externalSources = null)
+    ExternalMetricsSourceStore? externalSources = null,
+    FunctionProtocolDiscovery? protocols = null)
     : BackgroundService
 {
     private readonly ExternalMetricsSourceStore _externalSources = externalSources ?? new();
@@ -289,6 +290,25 @@ public class MetricsScrapingWorker(
         }
     }
 
+    // A dedicated management port may serve HTTP/1.1 even when invocations use h2c.
+    internal static async Task ApplyFunctionProtocolAsync(HttpRequestMessage request, DeploymentInformation? function,
+        FunctionProtocolDiscovery protocols, CancellationToken token)
+    {
+        var uri = request.RequestUri!;
+        if (function is null || function.PodType == PodType.WebSocket || uri.Scheme != Uri.UriSchemeHttp ||
+            function.Configuration.HttpTransport is not { UseTls: false, Protocol: var protocol } ||
+            protocol is not (FunctionHttpProtocol.Auto or FunctionHttpProtocol.H2c) ||
+            !function.Pods.Any(p => p.Ready == true && p.Ip == uri.Host && p.Ports is { Count: > 0 } && p.Ports[0] == uri.Port))
+            return;
+
+        if (protocol == FunctionHttpProtocol.H2c ||
+            (await protocols.Resolve(function.Deployment, uri).WaitAsync(token)).Http2 == true)
+        {
+            request.Version = System.Net.HttpVersion.Version20;
+            request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        }
+    }
+
     private async Task ScrapeTargetAsync(
         string deployment,
         string url,
@@ -317,6 +337,8 @@ public class MetricsScrapingWorker(
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             using var scrapeTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             scrapeTimeout.CancelAfter(TimeSpan.FromSeconds(_metricsScrapingOptions.RequestTimeoutSeconds));
+            if (source is null && protocols is not null)
+                await ApplyFunctionProtocolAsync(req, replicasService.Deployments.FindFunction(deployment), protocols, scrapeTimeout.Token);
             using var resp = await http.SendAsync(
                 req,
                 HttpCompletionOption.ResponseHeadersRead,

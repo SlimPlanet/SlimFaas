@@ -7,7 +7,8 @@ namespace SlimFaas;
 internal static class H2cProbe
 {
     // RFC 9113 §3.4. The client preface is followed by an empty SETTINGS frame on stream zero.
-    private static readonly byte[] Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0"u8.ToArray();
+    internal static ReadOnlySpan<byte> ClientPreface => "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8;
+    private static readonly byte[] Preface = [.. ClientPreface, 0, 0, 0, 4, 0, 0, 0, 0, 0];
     private static readonly byte[] Acknowledge = "\0\0\0\x04\x01\0\0\0\0"u8.ToArray();
 
     internal static async Task<bool?> DetectAsync(string host, int port, CancellationToken token)

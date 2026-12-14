@@ -39,6 +39,9 @@ public sealed class LocalNodeManager : IAsyncDisposable
         }
     }
 
+    internal int? H2cPortFor(int httpPort) =>
+        _loaded.Manifest.Cluster.NodeH2cPortBase + (httpPort - _loaded.Manifest.Cluster.NodeHttpPortBase);
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         foreach (NodeRuntime node in _nodes)

@@ -7,20 +7,21 @@ namespace SlimFaas;
 /// <summary>One long-lived function pool per transport configuration. SocketsHttpHandler partitions by origin.</summary>
 internal sealed class FunctionHttpHandler(bool allowUnsecureSsl, FunctionProtocolDiscovery? discovery = null) : HttpMessageHandler
 {
-    internal static readonly HttpRequestOptionsKey<FunctionHttpTransport> Transport = new("SlimFaas.HttpTransport");
+    internal static readonly HttpRequestOptionsKey<(FunctionHttpTransport Settings, string FunctionName)> Transport = new("SlimFaas.HttpTransport");
     private readonly FunctionProtocolDiscovery _discovery = discovery ?? new();
     private readonly ConcurrentDictionary<FunctionHttpTransport, Lazy<HttpMessageInvoker>> _pools = new();
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        var settings = request.Options.TryGetValue(Transport, out var value) ? value : FunctionHttpTransport.Default;
+        var (settings, functionName) = request.Options.TryGetValue(Transport, out var value)
+            ? value : (FunctionHttpTransport.Default, string.Empty);
         var pool = _pools.GetOrAdd(settings, static (key, insecure) =>
             new Lazy<HttpMessageInvoker>(() => CreatePool(key, insecure)), allowUnsecureSsl);
-        if (settings.Protocol != FunctionHttpProtocol.Auto || request.RequestUri!.Scheme != Uri.UriSchemeHttp)
+        if (settings.Protocol != FunctionHttpProtocol.Auto || request.RequestUri!.Scheme != Uri.UriSchemeHttp ||
+            string.IsNullOrEmpty(functionName))
             return await SendOnceAsync(pool.Value, request, cancellationToken).ConfigureAwait(false);
 
-        var destination = new FunctionProtocolDiscovery.Destination(request.RequestUri);
-        var probe = _discovery.Resolve(destination);
+        var probe = _discovery.Resolve(functionName, request.RequestUri);
         var observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);
         if (observation.Http2 == true)
         {
@@ -32,13 +33,13 @@ internal sealed class FunctionHttpHandler(bool allowUnsecureSsl, FunctionProtoco
         {
             var response = await SendOnceAsync(pool.Value, request, cancellationToken).ConfigureAwait(false);
             if (observation.Http2 is null && response.IsSuccessStatusCode)
-                _discovery.ConfirmHttp11(destination, probe);
+                _discovery.ConfirmHttp11(functionName, probe);
             return response;
         }
         catch (HttpRequestException)
         {
             // Only a subsequent call may redetect. The current request may already have executed.
-            _discovery.Forget(destination, probe);
+            _discovery.Forget(functionName, probe);
             throw;
         }
     }

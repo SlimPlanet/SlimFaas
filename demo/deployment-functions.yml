@@ -14,6 +14,7 @@ spec:
             matchLabels:
               app: slimfaas
 ---
+# SlimFaas routes to the first port (h2c). HTTP probes, Services and metrics keep port 5000.
 # Optional external exporter demo: see demo/external-autoscaling/README.md.
 apiVersion: apps/v1
 kind: Deployment
@@ -30,9 +31,8 @@ spec:
         app: fibonacci1
       annotations:
         SlimFaas/Function: "true"
-        # Auto is the default. Use Http11 here to skip h2c detection on a legacy server.
         SlimFaas/Configuration: >
-          {"HttpTransport":{"Protocol":"Auto"},"DefaultAsync":{"HttpTimeout":30,"TimeoutRetries":[1],"HttpStatusRetries":[500,502,503,504],"DeadLetterQueue":{"Enabled":true,"MaxAgeSeconds":604800,"MaxLength":10000}}}
+          {"DefaultAsync":{"HttpTimeout":30,"TimeoutRetries":[1],"HttpStatusRetries":[500,502,503,504],"DeadLetterQueue":{"Enabled":true,"MaxAgeSeconds":604800,"MaxLength":10000}}}
         SlimFaas/SubscribeStream: "Public:orders"
         SlimFaas/StreamMaxAge: "24h"
         SlimFaas/StreamMaxLength: "100000"
@@ -99,8 +99,14 @@ spec:
             successThreshold: 1
             failureThreshold: 3
           env:
-            - name: ASPNETCORE_URLS
+            - name: Kestrel__Endpoints__Function__Url
+              value: http://+:5002
+            - name: Kestrel__Endpoints__Function__Protocols
+              value: Http2
+            - name: Kestrel__Endpoints__Http__Url
               value: http://+:5000
+            - name: Kestrel__Endpoints__Http__Protocols
+              value: Http1
             - name: Logging__LogLevel__Default
               value: Debug
           resources:
@@ -112,7 +118,10 @@ spec:
               memory: "96Mi"
               cpu: "10m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -162,8 +171,14 @@ spec:
             successThreshold: 1
             failureThreshold: 3
           env:
-            - name: ASPNETCORE_URLS
+            - name: Kestrel__Endpoints__Function__Url
+              value: http://+:5002
+            - name: Kestrel__Endpoints__Function__Protocols
+              value: Http2
+            - name: Kestrel__Endpoints__Http__Url
               value: http://+:5000
+            - name: Kestrel__Endpoints__Http__Protocols
+              value: Http1
           resources:
             limits:
               memory: "96Mi"
@@ -173,7 +188,10 @@ spec:
               memory: "96Mi"
               cpu: "10m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -221,8 +239,14 @@ spec:
             successThreshold: 1
             failureThreshold: 3
           env:
-            - name: ASPNETCORE_URLS
+            - name: Kestrel__Endpoints__Function__Url
+              value: http://+:5002
+            - name: Kestrel__Endpoints__Function__Protocols
+              value: Http2
+            - name: Kestrel__Endpoints__Http__Url
               value: http://+:5000
+            - name: Kestrel__Endpoints__Http__Protocols
+              value: Http1
           resources:
             limits:
               memory: "512Mi"
@@ -232,7 +256,10 @@ spec:
               memory: "512Mi"
               cpu: "200m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -279,8 +306,14 @@ spec:
             successThreshold: 1
             failureThreshold: 3
           env:
-            - name: ASPNETCORE_URLS
+            - name: Kestrel__Endpoints__Function__Url
+              value: http://+:5002
+            - name: Kestrel__Endpoints__Function__Protocols
+              value: Http2
+            - name: Kestrel__Endpoints__Http__Url
               value: http://+:5000
+            - name: Kestrel__Endpoints__Http__Protocols
+              value: Http1
           resources:
             limits:
               memory: "96Mi"
@@ -290,7 +323,10 @@ spec:
               memory: "96Mi"
               cpu: "10m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: v1
 kind: Service

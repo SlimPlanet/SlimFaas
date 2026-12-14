@@ -9,6 +9,8 @@ Choose where your functions will run. Each guide opens the same live dashboard a
 - [Get Started with **Docker Compose**](get-started-docker-compose.md)
   Run a container-based demonstration with the Docker orchestrator.
 
+All three environments use HTTP/2 for calls from SlimFaas to the four Fibonacci functions by default. The [automatic protocol selection](functions.md#http-versions-and-streaming) also supports HTTP/1.1 functions.
+
 ## Choose your environment
 
 | | Kubernetes | Local | Docker Compose |

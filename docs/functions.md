@@ -252,9 +252,11 @@ annotations:
 
 #### Automatic detection on plain HTTP
 
-Each SlimFaas node checks a newly ready function on a separate TCP connection, or on first use if the check has not started yet. It sends the HTTP/2 connection preface and an empty SETTINGS frame. It selects h2c only after receiving valid server settings. The probe carries no application headers, credentials or body. Concurrent requests share the same probe and can cancel their own wait independently.
+Each SlimFaas node probes one ready replica on a separate TCP connection, or starts the probe on first use. It sends the HTTP/2 connection preface and an empty SETTINGS frame. It selects h2c only after receiving valid server settings. The probe carries no application headers, credentials or body. Concurrent requests for the same function share the probe and can cancel their own wait independently.
 
-The node caches the result locally by host and port for five minutes. Removing or replacing a ready pod invalidates its entry. A timeout (one second), reset or inconclusive reply leads to HTTP/1.1 for up to five seconds. A successful HTTP/1.1 response confirms the choice for five minutes. A transport failure invalidates the choice for a future request. SlimFaas never resends a synchronous request to switch protocols. Durable retries still follow the configured delivery policy.
+Each node caches the result **by function name** for five minutes. Replicas of a function must support the same protocol, including during rolling updates. Changes to replica IPs, ports or counts (even scaling to zero) preserve the choice. Removing the function or leaving cleartext `Auto` clears the entry. Requests still use the selected replica's address and port, with separate connections per destination. HTTPS negotiates the protocol on each new connection using ALPN.
+
+A timeout (one second), reset or inconclusive reply leads to HTTP/1.1 for up to five seconds. A successful HTTP/1.1 response confirms the choice for five minutes. A transport failure invalidates the choice for a future request. SlimFaas never resends a synchronous request to switch protocols. Durable retries still follow the configured delivery policy.
 
 HTTP/1.1 servers may log a rejected `PRI` request for the probe. Set `Protocol` to `Http11` to prevent probes, or to `H2c` for a known HTTP/2-only port. For a load-balanced hostname, use a protocol that all backends support. Probe sockets are short-lived and separate from the application connection pool.
 

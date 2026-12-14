@@ -9,8 +9,9 @@ public sealed class LocalFunctionManager : IAsyncDisposable
     private readonly LocalPortAllocator _ports;
     private readonly LocalStateStore _state;
     private readonly string _token;
-    private readonly FunctionProtocolDiscovery _protocols = new();
-    private readonly HttpClient _healthClient;
+#pragma warning disable CA2000 // The supervisor disposes the client, which owns its handler.
+    private readonly HttpClient _healthClient = new(new FunctionHttpHandler(false));
+#pragma warning restore CA2000
     private readonly Dictionary<string, FunctionRuntime> _functions;
     private readonly CancellationTokenSource _stopping = new();
     private Task? _reconcileTask;
@@ -44,9 +45,6 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 };
             },
             StringComparer.OrdinalIgnoreCase);
-#pragma warning disable CA2000 // The supervisor disposes the client, which owns its handler.
-        _healthClient = new HttpClient(new FunctionHttpHandler(false, _protocols));
-#pragma warning restore CA2000
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
@@ -290,7 +288,6 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                             environment[name], _loaded.Manifest.Cluster.EntrypointPort, replica.Gateway.Port);
                 }
                 string logPath = Path.Combine(_state.LogsDirectory, $"{function.Name}-{replica.Index}.log");
-                _protocols.Invalidate(new("127.0.0.1", port.Value));
                 replica.Process = ManagedLocalProcess.Start(
                     command,
                     Path.GetFullPath(function.Manifest.WorkingDirectory, _loaded.BaseDirectory),
@@ -337,7 +334,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(function.Manifest.Health.TimeoutSeconds));
             using var probe = new HttpRequestMessage(HttpMethod.Get, new Uri(healthUrl));
-            function.Metadata.Configuration.HttpTransport.Apply(probe);
+            function.Metadata.Configuration.HttpTransport.Apply(probe, function.Name);
             using HttpResponseMessage response = await _healthClient.SendAsync(probe, timeout.Token);
             ready = response.IsSuccessStatusCode;
         }
@@ -416,7 +413,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 timeout = TimeSpan.FromSeconds(function.Manifest.Shutdown.TimeoutSeconds);
             }
 
-            await process.StopAsync(shutdownUri, timeout, function.Metadata.Configuration.HttpTransport, _healthClient, cancellationToken);
+            await process.StopAsync(shutdownUri, timeout, (function.Metadata.Configuration.HttpTransport, function.Name, _healthClient), cancellationToken);
             await process.DisposeAsync();
             Interlocked.Increment(ref _resourceVersion);
         }

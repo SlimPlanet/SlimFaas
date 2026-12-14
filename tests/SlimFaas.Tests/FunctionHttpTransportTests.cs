@@ -38,7 +38,7 @@ public sealed class FunctionHttpTransportTests
         var settings = metadata.Configuration.HttpTransport;
         using var request = new HttpRequestMessage(HttpMethod.Post,
             new Uri(protocol == "H2c" ? "http://localhost" : "https://localhost"));
-        settings.Apply(request);
+        settings.Apply(request, "worker");
         Assert.Equal(major, request.Version.Major);
         Assert.Equal(policy, request.VersionPolicy);
         Assert.Equal(3, settings.MaxConnectionsPerServer);
@@ -64,7 +64,7 @@ public sealed class FunctionHttpTransportTests
     public void Strict_protocols_reject_wrong_scheme_before_transport(FunctionHttpProtocol protocol, string url)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(url));
-        Assert.Throws<HttpRequestException>(() => new FunctionHttpTransport { Protocol = protocol }.Apply(request));
+        Assert.Throws<HttpRequestException>(() => new FunctionHttpTransport { Protocol = protocol }.Apply(request, "worker"));
     }
 
     [Fact]
@@ -393,7 +393,40 @@ public sealed class FunctionHttpTransportTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Default_transport_discovers_each_port_once_before_sending_a_post(bool http2)
+    public async Task Sync_and_queued_calls_share_detection_across_replicas_but_route_to_the_selected_server(bool http2)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var first = Server(http2: http2);
+        await using var second = Server(http2: http2);
+        first.MapGet("/run", () => Results.Text("first"));
+        second.MapPost("/run", () => Results.Text("second"));
+        await first.StartAsync(deadline.Token);
+        await second.StartAsync(deadline.Token);
+        int probes = 0;
+        var discovery = new FunctionProtocolDiscovery(TimeProvider.System, (host, port, token) =>
+        {
+            Interlocked.Increment(ref probes);
+            return H2cProbe.DetectAsync(host, port, token);
+        });
+        using var http = new HttpClient(new FunctionHttpHandler(false, discovery));
+        var sender = Sender(http, first.Urls.Single());
+        using var sync = await sender.SendHttpRequestSync(Get(deadline.Token), "worker", "run", "", new());
+        var request = new CustomRequest([], [], "worker", "run", "POST", "");
+        using var queued = await sender.SendHttpRequestAsync(request, new(), second.Urls.Single(), deadline);
+        Assert.Equal("first", await sync.Content.ReadAsStringAsync(deadline.Token));
+        Assert.Equal("second", await queued.Content.ReadAsStringAsync(deadline.Token));
+        Assert.Equal(http2 ? HttpVersion.Version20 : HttpVersion.Version11, sync.Version);
+        Assert.Equal(sync.Version, queued.Version);
+        Assert.Equal(1, probes);
+        using var other = await sender.SendHttpRequestSync(Get(deadline.Token), "other", "run", "", new());
+        Assert.Equal(HttpStatusCode.OK, other.StatusCode);
+        Assert.Equal(2, probes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Default_transport_discovers_each_function_once_before_sending_a_post(bool http2)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var target = Server(http2: http2);

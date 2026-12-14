@@ -25,6 +25,8 @@ Raft port. Ambiguous ownership is rejected rather than binding another container
 ports. Namespace RBAC must allow listing Services as well as Pods so peer service
 names can be discovered; the supplied service account grants both.
 
+The four Fibonacci workloads declare port `5002` first so SlimFaas selects it for function calls. The default `Auto` mode detects cleartext HTTP/2 (h2c) there. The pods keep HTTP/1.1 on port `5000` for Kubernetes probes, metrics and existing Services. The SlimFaas public and private listeners keep their existing ports and access rules.
+
 Function routing follows the exact Pod → ReplicaSet → Deployment controller names
 and UIDs, or the direct StatefulSet controller. Names such as `api` and `api-admin`
 stay isolated during rolling updates. Grant `get` and `list` on `apps/replicasets`

@@ -76,6 +76,14 @@ def exercise_cluster(first_start):
     assert len(json.loads(request("/status-functions")[1])) == 4
     assert b"<html" in request("/")[1].lower(), "Dashboard missing"
     assert request("/function/fibonacci1/hello/local")[1] == b"Hello local!"
+    # urllib uses HTTP/1.1 at the gateway. Check the actual protocol on the function hop.
+    counter = b'slimfaas_application_http_requests_total{direction="outgoing",protocol="HTTP/2"} '
+    for port in (30021, 30022, 30023):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+            if any(line.startswith(counter) and float(line.split()[1]) > 0 for line in response):
+                break
+    else:
+        raise AssertionError("No SlimFaas node received an HTTP/2 response from Fibonacci")
     if first_start:
         # Exercise the replica's own application and SlimData sockets.
         with urllib.request.urlopen("http://127.0.0.1:3262/SlimData/protocol", timeout=5) as response:
