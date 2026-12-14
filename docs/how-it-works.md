@@ -16,14 +16,19 @@ owners after a same-name recreation. Prefix matching is not used for routing.
 [Durable Streams](streams.md) persist definitions, subscriptions, message bodies,
 attempt leases, ACKs and retention gaps through the unified SlimData Raft batch
 path. HTTP dispatch is leader-owned; WebSocket-owning nodes reserve through the
-same shared state. SLDC/6 adds atomic file-admission commands to the WebSocket directory contract; stored
-producer receipts from earlier formats remain readable. SlimData payloads use
+same shared state. SLDC/7 adds per-subscription delivery modes, target state
+and optional publication receipts. One committed broadcast stores one body.
+Each target gets a separate execution lease. The first successful BroadcastAny
+ACK closes the logical delivery while concurrent leases remain active.
+BroadcastAll removes disappeared replicas from its initial set, retaining
+at least one required success. Older subscriptions default to Single.
+Stored producer receipts from earlier formats remain readable. SlimData payloads use
 generated MemoryPack readers and writers directly, without changing the wire
 format. Readers rent their own temporary state and avoid a partially published
 root formatter during concurrent startup/WAL replay. Unexpected runtime decoding
 or validation exceptions propagate; only known structural/serialization errors
 are classified as incompatible batch payloads. API payloads use
-source-generated JSON. Upgrade all Raft nodes together: mixed SLDC/5 and SLDC/6
+source-generated JSON. Upgrade all Raft nodes together: mixed SLDC/6 and SLDC/7
 clusters are deliberately not ready.
 
 The file-admission state machine stores a pending pin before file publication.
@@ -213,6 +218,15 @@ Each SlimFaas node serves requests and observes the cluster. `ReplicasSynchroniz
 `SlimWorker` dispatches queued HTTP work. WebSocket workers deliver requests to registered clients. Job workers create executions through the orchestrator, while schedule workers enqueue due jobs. `HistorySynchronizationWorker` shares recent activity history used by scaling.
 
 SlimData holds replicated queue state, configuration and small values. `ClusterMembershipAnnounceWorker` announces a member to a leader; `SlimDataMembershipReconciliationWorker` reconciles membership with the orchestrator topology. Node readiness includes Raft recovery and protocol compatibility.
+
+### SlimData and Raft HTTP transport
+
+SlimData and Raft share the private peer port (normally `3262`). The listener checks the connection preface without consuming it and dispatches the connection to the HTTP/1.1 or cleartext HTTP/2 (h2c) pipeline. No additional port or Service is required.
+
+- SlimData prefers HTTP/2 for command batches, command compatibility checks and file transfers, including HEAD requests and range reads. For plain HTTP, it checks h2c on a separate connection before sending the request. Each node caches the result for five minutes per peer host and port, independently of function discovery. Older peers can keep using HTTP/1.1 during a rolling upgrade. HTTPS clients negotiate using ALPN.
+- DotNext Raft RPCs, including elections, heartbeats, replication and snapshot installation, use a separate HTTP/1.1 transport. Membership announcements also require HTTP/1.1. Only HTTP/1.1 reaches the consensus handler. The listener rejects HTTP/2 requests bearing a Raft message header or targeting the membership announcement route with HTTP 505.
+
+The negotiated version does not change the command encoding, producer ordering, Raft log or snapshot format. See [SlimData HTTP metrics](opentelemetry.md#slimdata-http-metrics) to check each operation.
 
 Raft HTTP sockets release unsent data when a connection closes. This prevents
 cancelled large uploads to a silent peer from retaining TCP buffers across

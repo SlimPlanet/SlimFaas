@@ -21,6 +21,7 @@ from slimfaas_client._models import (
     BinaryFrame,
     StreamMessage,
     SubscribeStreamConfig,
+    StreamDeliveryMode,
     FunctionVisibility,
     FunctionTrust,
     MessageType,
@@ -150,6 +151,18 @@ class TestAsyncRequest:
         await asyncio.wait_for(task, timeout=5)
         assert client._dispatch_tasks == set()
         assert json.loads(ws.sent[0])["payload"] == {"elementId": "pending", "statusCode": 500 if failure else 200}
+
+    @pytest.mark.asyncio
+    async def test_broadcast_registration(self):
+        config = make_config(subscribe_streams=[SubscribeStreamConfig(
+            "orders", delivery_mode=StreamDeliveryMode.BROADCAST_ANY)])
+        assert config.to_register_payload()["configuration"]["subscribeStreams"] == [
+            {"name": "orders", "deliveryMode": "BroadcastAny"}]
+        client = SlimFaasClient("ws://fake", config)
+        ws = MockWebSocket([make_envelope(MessageType.REGISTER_RESPONSE, {
+            "success": True, "capabilities": ["streams-v1"]})])
+        with pytest.raises(SlimFaasRegistrationError, match="broadcast"):
+            await client._register(ws)
 
     def test_stream_registration_contract(self):
         config = make_config(subscribe_streams=[SubscribeStreamConfig("orders", FunctionVisibility.PUBLIC)])

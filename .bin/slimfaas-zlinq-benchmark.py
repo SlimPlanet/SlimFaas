@@ -397,7 +397,7 @@ def benchmark(args, variant, round_number):
     manifest_args = ["-f", REPO / "benchmarks/slimfaas.local.benchmark.yaml"]
     if args.dispatch_parallelism != 256:
         manifest_args += ["-f", args.output / "dispatch-overlay.yaml"]
-    for port in [31020, 31021, 31022, 31023, 31080, 3162, 3163, 3164]:
+    for port in [31020, 31021, 31022, 31023, 31031, 31032, 31033, 31080, 3162, 3163, 3164]:
         deadline = time.perf_counter() + 20
         while True:
             try:

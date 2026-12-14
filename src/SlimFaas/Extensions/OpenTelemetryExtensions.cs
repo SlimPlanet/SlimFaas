@@ -4,6 +4,7 @@ using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using SlimFaas.Configuration;
 using SlimFaas.Endpoints;
+using SlimFaas.Streams;
 
 namespace SlimFaas.Extensions;
 
@@ -44,6 +45,7 @@ public static class OpenTelemetryExtensions
         ResourceBuilder resourceBuilder)
     {
         tracerProviderBuilder
+            .AddSource(StreamTelemetry.Name)
             .AddAspNetCoreInstrumentation(options =>
             {
                 if (config.ExcludedUrls is { Length: > 0 })
@@ -89,6 +91,7 @@ public static class OpenTelemetryExtensions
         ResourceBuilder resourceBuilder)
     {
         meterProviderBuilder
+            .AddMeter(StreamTelemetry.Name)
             .AddAspNetCoreInstrumentation()
             .AddHttpClientInstrumentation()
             .SetResourceBuilder(resourceBuilder);

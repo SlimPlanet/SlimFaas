@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -70,6 +71,128 @@ public sealed class StreamEndpointTests
         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
     }
 
+    [Fact]
+    public async Task Partial_output_replays_are_idempotent_and_obsolete_producers_are_fenced()
+    {
+        var fixture = new Fixture(true);
+        long now = DateTime.UtcNow.Ticks;
+        var queue = new QueueElement(new byte[] { 1 }, "exec", now, 60, [1], [new(now, "tx-a")], [503]);
+        fixture.State.Queues = fixture.State.Queues.SetItem("Queue:agent", [queue]);
+        using var host = await fixture.Start();
+        using var client = host.GetTestClient();
+        const string url = "http://localhost:5000/publish-stream/results/chunk";
+        async Task<HttpResponseMessage> Publish(string text, int number = 0, string key = "chunk-1")
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(text) };
+            request.Headers.Add(StreamPublisher.Token, StreamPublication.Token("agent", "exec", number, number == 0 ? "tx-a" : "tx-b"));
+            request.Headers.Add(StreamPublisher.Idempotency, key);
+            return await client.SendAsync(request);
+        }
+        using var premature = await Publish("too soon", 1);
+        Assert.Equal(HttpStatusCode.Conflict, premature.StatusCode);
+        Assert.Null(DurableStreamStore.Definition(fixture.Payload, "results"));
+        using var first = await Publish("Hello");
+        Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
+        string id = first.Headers.Location!.OriginalString.Split('/')[^1];
+        var stored = MemoryPack.MemoryPackSerializer.Deserialize<CustomRequest>(DurableStreamStore.Body(fixture.Payload, "results", id).Span);
+        Assert.DoesNotContain(stored.Headers, item => item.Key == StreamPublisher.Token);
+        queue.RetryQueueElements[0].EndTimeStamp = now;
+        queue.RetryQueueElements = queue.RetryQueueElements.Add(new(now, "tx-b"));
+        using var replay = await Publish("Hello");
+        Assert.Equal(first.Headers.Location, replay.Headers.Location);
+        Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+        using var conflict = await Publish("changed");
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+        using var stale = await Publish("world", key: "chunk-2");
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        using var next = await Publish("Bonjour", 1);
+        Assert.Equal(HttpStatusCode.Accepted, next.StatusCode);
+        Assert.NotEqual(first.Headers.Location, next.Headers.Location);
+        var publication = DurableStreamStore.Publication(fixture.Payload, "results", next.Headers.Location!.OriginalString.Split('/')[^1]);
+        StreamPublisher.Forward(stored, publication);
+        Assert.Contains(stored.Headers, h => h.Key == "SlimFaas-Producer-Attempt-Id" && h.Values.Single() == "exec.1");
+        Assert.Equal(2, DurableStreamStore.Definition(fixture.Payload, "results")!.Tail);
+    }
+
+    [Fact]
+    public async Task Free_publications_are_deduplicated_until_eviction_and_deliveries_are_paged()
+    {
+        var fixture = new Fixture(true);
+        await fixture.Configure("results", length: 1);
+        await fixture.Service.MutateAsync(new()
+        {
+            Action = DurableStreamAction.Subscribe, Function = "worker", Stream = "results",
+            DeliveryMode = StreamDeliveryMode.BroadcastAll
+        }, default);
+        using var host = await fixture.Start();
+        using var client = host.GetTestClient();
+        const string url = "http://localhost:5000/data/streams/results";
+        client.DefaultRequestHeaders.Add(StreamPublisher.Idempotency, "chunk-1");
+        using var first = await client.PostAsync(url, new StringContent("a"));
+        using var replay = await client.PostAsync(url, new StringContent("a"));
+        Assert.Equal(first.Headers.Location, replay.Headers.Location);
+        await fixture.Service.MutateAsync(new()
+        {
+            Action = DurableStreamAction.Reserve, Stream = "results", Function = "worker", Owner = "leader",
+            Replica = "a", TargetId = "a", TargetIds = ["a", "b"]
+        }, default);
+        string details = "http://localhost:5000" + first.Headers.Location + "/deliveries?limit=1";
+        using var page = JsonDocument.Parse(await client.GetStringAsync(details));
+        Assert.Equal("BroadcastAll", page.RootElement.GetProperty("Items")[0].GetProperty("DeliveryMode").GetString());
+        string cursor = page.RootElement.GetProperty("NextCursor").GetString()!;
+        using var last = JsonDocument.Parse(await client.GetStringAsync(details + "&after=" + Uri.EscapeDataString(cursor)));
+        Assert.Equal("b", last.RootElement.GetProperty("Items")[0].GetProperty("Replica").GetString());
+        client.DefaultRequestHeaders.Clear();
+        using var other = await client.PostAsync(url, new StringContent("b"));
+        client.DefaultRequestHeaders.Add(StreamPublisher.Idempotency, "chunk-1");
+        using var fresh = await client.PostAsync(url, new StringContent("a"));
+        Assert.Equal(HttpStatusCode.Accepted, fresh.StatusCode);
+        Assert.NotEqual(first.Headers.Location, fresh.Headers.Location);
+        using var expired = await client.GetAsync(details);
+        Assert.Equal(HttpStatusCode.Gone, expired.StatusCode);
+    }
+
+    [Fact]
+    public async Task Broadcast_traces_distinguish_deferred_targets_and_final_ack()
+    {
+        string stream = Guid.NewGuid().ToString("N");
+        var spans = new System.Collections.Concurrent.ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == StreamTelemetry.Name,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.GetTagItem("messaging.destination.name") as string == stream) spans.Enqueue(activity);
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+        var fixture = new Fixture(true);
+        await fixture.Configure(stream);
+        async Task<DurableStreamMutationResult> Apply(DurableStreamMutation mutation)
+        {
+            mutation.Stream = stream;
+            mutation.Function = "worker";
+            return await fixture.Service.MutateAsync(mutation, default);
+        }
+        await Apply(new() { Action = DurableStreamAction.Subscribe, DeliveryMode = StreamDeliveryMode.BroadcastAll });
+        await Apply(new() { Action = DurableStreamAction.Append, Value = [42] });
+        var reserved = await Apply(new()
+        {
+            Action = DurableStreamAction.Reserve, Owner = "leader", Replica = "a", TargetId = "a", TargetIds = ["a", "b"]
+        });
+        foreach (int status in new[] { 202, 200 })
+            await Apply(new() { Action = DurableStreamAction.Complete, ElementId = reserved.Delivery!.ElementId, StatusCode = status });
+        await Apply(new() { Action = DurableStreamAction.Retire, MessageId = reserved.MessageId!, TargetIds = ["b"] });
+        Assert.Equal(["stream_append", "stream_delivery", "stream_waiting", "stream_target_ack", "stream_ack"],
+            spans.Select(span => span.GetTagItem("slimfaas.stream.event") as string));
+        var last = spans.Last();
+        Assert.Equal("BroadcastAll", last.GetTagItem("slimfaas.stream.mode"));
+        Assert.Equal("Acknowledged", last.GetTagItem("slimfaas.stream.outcome"));
+        Assert.Equal(1, last.GetTagItem("slimfaas.stream.removed"));
+        Assert.Equal(2, last.GetTagItem("slimfaas.stream.targets"));
+    }
+
     private sealed class Fixture
     {
         internal SlimDataState State { get; } = new(
@@ -117,6 +240,7 @@ public sealed class StreamEndpointTests
     [InlineData("GET", "/orders/metadata")]
     [InlineData("GET", "/orders/messages")]
     [InlineData("GET", "/orders/messages/message/body")]
+    [InlineData("GET", "/orders/messages/message/deliveries")]
     [InlineData("GET", "/orders/functions")]
     [InlineData("POST", "/orders/functions/worker")]
     [InlineData("POST", "/orders/functions/worker/read")]

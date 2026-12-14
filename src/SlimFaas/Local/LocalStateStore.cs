@@ -214,8 +214,7 @@ public sealed class LocalPortAllocator
         _reserved = [loaded.Manifest.Cluster.EntrypointPort];
         for (var index = 0; index < loaded.Manifest.Cluster.Nodes; index++)
         {
-            _reserved.Add(loaded.Manifest.Cluster.NodeHttpPortBase + index);
-            _reserved.Add(loaded.Manifest.Cluster.RaftPortBase + index);
+            _reserved.UnionWith(loaded.Manifest.Cluster.NodePorts(index));
         }
 
         foreach (LocalFunctionManifest function in loaded.Manifest.Functions.Values)

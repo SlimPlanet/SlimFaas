@@ -6,6 +6,7 @@
   overflow-wrap: anywhere;
   &__breadcrumbs, &__pagination, &__actions { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
   &__table { overflow-x: auto; }
+  &__replica { min-width: 12rem; max-width: 24rem; font-family: monospace; overflow-wrap: anywhere; }
   &__table table { width: 100%; border-collapse: collapse; }
   &__table th, &__table td { padding: .75rem; text-align: left; border-bottom: 1px solid var(--line); }
   &__table caption { text-align: left; font-weight: 600; padding-block: .75rem; }

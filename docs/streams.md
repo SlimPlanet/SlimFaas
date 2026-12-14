@@ -3,7 +3,7 @@
 Streams are bounded, ordered event logs replicated by SlimData/Raft. Unlike
 [Events](events.md), they retain publications for sleeping functions. Unlike an
 async queue, each subscribed **function** consumes independently. Replicas of one
-function share its consumption state; one replica receives each attempt.
+function share its consumption state. Each subscription chooses how many replicas receive a message and which responses count as success.
 
 Try the [Guided Tour's two-consumer demonstration](guided-tour.md#9-follow-durable-stream-fan-out)
 in native local mode, a precompiled bundle, Compose or Kubernetes. It waits for
@@ -24,8 +24,8 @@ flowchart LR
     API -->|202 with Stream and MessageId| P
     Log --> HTTP[Leader HTTP dispatcher]
     Log --> WS[WebSocket owner dispatcher]
-    HTTP --> A[Function A, one ready replica per attempt]
-    WS --> B[Function B, connected WebSocket client]
+    HTTP --> A[Function A, selected ready replicas]
+    WS --> B[Function B, connected WebSocket clients]
     A -->|Final status or callback| PA[(Function A progress)]
     B -->|Final status or callback| PB[(Function B progress)]
     PA --> Log
@@ -148,7 +148,7 @@ as a missing HTTP event; isolated Stream actors show both moving legs.
 metadata:
   name: billing
   annotations:
-    SlimFaas/SubscribeStream: "Private:orders,Public:notifications"
+    SlimFaas/SubscribeStream: "Private:orders,Private:agent-responses:BroadcastAny,Public:notifications:BroadcastAll"
     SlimFaas/StreamMaxAge: "24h"
     SlimFaas/StreamMaxLength: "100000"
     SlimFaas/NumberParallelRequest: "10"
@@ -172,6 +172,61 @@ registration configuration, including dependencies, retry policy and visibility.
 Conflicting retained registrations fail even when the previous client is offline;
 disconnect all clients and explicitly unsubscribe from every Stream before
 replacing that configuration.
+
+## Cluster upgrades
+
+Stream broadcast and publication receipts extend the SlimData command contract
+to `SLDC/7`. [Upgrade all Raft members together](data-sets.md#raft-command-protocol)
+from `SLDC/6`. Existing subscriptions and in-flight deliveries use `Single` by default.
+
+## Delivery modes
+
+Use the same `SlimFaas/SubscribeStream` value in a Kubernetes pod annotation,
+a native manifest annotation or a Docker Compose label. Each comma-separated
+entry accepts `name`, `Visibility:name` or `Visibility:name:mode`.
+
+| Mode | Recipients | When the function acknowledges |
+| --- | --- | --- |
+| `Single` (default) | One ready replica per attempt | One success |
+| `BroadcastAny` | Ready replicas, subject to available capacity | First success committed in Raft |
+| `BroadcastAll` | All replicas ready when dispatch starts | Every remaining target has succeeded, with at least one actual success |
+
+Each subscription uses one shared copy of the message body. Changing an active
+HTTP subscription's mode takes effect for appends committed after the change.
+Backlog, callbacks and retries keep their original mode. Broadcast requires
+push delivery. The advanced manual reservation endpoint supports `Single`.
+
+Both broadcast modes respect function and per-replica concurrency limits.
+A sleeping function can wake for pending work. A ready replica with no free
+slot waits for capacity. Every dispatch has its own `SlimFaas-Element-Id`.
+A final `2xx` other than `202` succeeds. Returning `202` holds the slot for
+a callback until completion or lease expiry.
+
+**BroadcastAny** works well when only one replica owns a client connection.
+Return `404` on the others. Return success only after handling the message,
+or use `202` and complete later. A successful commit stops further dispatch
+for this message. Already running requests and callbacks keep their slots
+until completion or timeout. Late results cannot reverse the committed ACK.
+
+If nobody succeeds, wait for outstanding attempts, including valid callbacks.
+Retry if every response was `404`, any status permits retry, or an attempt
+timed out. For example, `404` plus a non-retryable `400` ends in failure.
+Each retry selects the currently ready replicas, so a new owner can take over.
+
+**BroadcastAll** freezes the initial list of ready replica identities.
+Retries target only unsuccessful deliveries. A confirmed disappearance removes
+that replica from the requirement. A temporarily unready or busy replica
+keeps its place. A replacement has a new identity and does not join that
+round. If all targets disappear before any success, retry with a fresh set
+of ready replicas. An empty set can never acknowledge a message. The configured
+retry budget, timeouts and Stream retention bound the work.
+
+Use the Stream message ID to deduplicate business effects across deliveries,
+with a scope appropriate to the handler. For per-replica work, include the
+replica identity. A backend ACK confirms processing according to that handler.
+It cannot prove browser reception, exactly-once processing or ordered completion.
+For resumable HTTP responses, use a shared durable response log and independent
+passive readers. A broadcast targets workers and does not track browser offsets.
 
 ## Publish and deliver
 
@@ -209,7 +264,7 @@ The request body limit is 14 MiB. Prefer small messages referencing
 extends their TTL or changes their access policy.
 
 HTTP deliveries carry `SlimFaas-Stream-Name`, `SlimFaas-Stream-Message-Id`,
-`SlimFaas-Element-Id`, `SlimFaas-Try-Number` and `Slimfaas-Last-Try`.
+`SlimFaas-Stream-Delivery-Mode`, `SlimFaas-Element-Id`, `SlimFaas-Try-Number` and `Slimfaas-Last-Try`.
 Final `2xx` excluding `202` acknowledges that function's attempt. `202` keeps
 capacity reserved while waiting for the existing callback:
 
@@ -226,18 +281,67 @@ append order. Exhausted/non-retryable failures remain unacknowledged, stop
 retrying, and do not block later messages or create endless scaling demand.
 They are not automatically copied into async-function dead-letter queues.
 
+## Producer retries and partial results
+
+`SlimFaas-Idempotency-Key` is an optional application-defined identifier for
+**one publication** (1–256 characters). Keep it unchanged when retrying the
+same POST after a lost response. Choose a different key for each new chunk.
+`SlimFaas-Try-Number` counts attempts. Many chunks can share a try number.
+
+SlimFaas supplies a private `SlimFaas-Producer-Token` to each managed async
+attempt over HTTP or WebSocket. Existing publishers and consumers can ignore it.
+All three delivery modes work without it. To reject writes from stale attempts,
+copy the token into each new Stream POST from that attempt. Keep the same token
+for all its chunks. A new attempt receives a different token. The browser never
+needs the token.
+
+This example publishes the seventh chunk of an answer from an async agent.
+
+```bash
+curl -i "$BASE_URL/publish-stream/agent-responses/chunk" \
+  -H "SlimFaas-Producer-Token: $PRODUCER_TOKEN" \
+  -H 'SlimFaas-Idempotency-Key: chunk-7' \
+  -H 'Content-Type: application/json' \
+  --data '{"answer":"a42","index":7,"text":"penguins"}'
+```
+
+* Without a token, keys are scoped to a Stream generation. Include a unique
+  business identifier such as `a42:chunk-7` to avoid collisions between writers.
+  Without either header, every POST appends a new message as before.
+* With the token from a SlimFaas-managed async request, Raft verifies that
+  execution attempt at commit. A retry of the producer gets its own key scope.
+  Reusing `chunk-7` on a new attempt produces a distinct message.
+* An identical replay returns `202` with the original `MessageId` and `Location`
+  while the message is retained, even after the attempt ends. Changing the
+  path, query, payload or application headers under that key returns `409`.
+  New writes with an expired or superseded token also return `409`. A receipt
+  expires with the retained message. Malformed publication headers return `400`.
+
+Linked messages carry `SlimFaas-Producer-Execution-Id`,
+`SlimFaas-Producer-Attempt-Id` and the zero-based `SlimFaas-Producer-Try-Number`.
+The producer token itself is withheld. In a reactive application, group chunks
+by execution ID and producer attempt. On a higher producer try, invalidate the
+earlier partial answer, discard late chunks from older tries and assemble the
+new answer by chunk index. A consumer retry keeps the original `MessageId` and
+producer metadata, with a new delivery element ID and consumer try number.
+Never use the producer try number as a delivery callback ID.
+
 ## WebSocket functions
 
 Both [official clients](clients.md) expose a dedicated Stream handler. Numeric
 frame types and sync streaming are unchanged. Registration adds `subscribeStreams`,
 `streamMaxAgeSeconds` and `streamMaxLength`. Servers advertise `streams-v1`;
 clients requesting Streams reject servers that do not advertise this capability.
-Delivery reuses `AsyncRequest` with additive `streamName` and `messageId`.
+A broadcast subscription adds `deliveryMode` to its `subscribeStreams` entry
+and requires `streams-broadcast-v1`. Omission selects `Single`.
+Delivery reuses `AsyncRequest` with `streamName`, `messageId` and `deliveryMode`.
+All connections of a function share its registration and ACK state.
 
 ```csharp
 var config = new SlimFaasClient.SlimFaasClientConfig {
     FunctionName = "billing-ws",
-    SubscribeStreams = [new() { Name = "orders", Visibility = SlimFaasClient.FunctionVisibility.Public }]
+    SubscribeStreams = [new() { Name = "notifications", Visibility = SlimFaasClient.FunctionVisibility.Public,
+        DeliveryMode = SlimFaasClient.StreamDeliveryMode.BroadcastAll }]
 };
 await using var client = new SlimFaasClient.SlimFaasClient(new Uri("ws://localhost:5000/ws"), config);
 client.OnStreamMessage = message => Task.FromResult(200);
@@ -246,12 +350,13 @@ await client.RunForeverAsync(CancellationToken.None);
 
 ```python
 import asyncio
-from slimfaas_client import SlimFaasClient, SlimFaasClientConfig, SubscribeStreamConfig, FunctionVisibility
+from slimfaas_client import SlimFaasClient, SlimFaasClientConfig, SubscribeStreamConfig, FunctionVisibility, StreamDeliveryMode
 
 async def main():
     config = SlimFaasClientConfig(
         function_name="billing-ws",
-        subscribe_streams=[SubscribeStreamConfig("orders", FunctionVisibility.PUBLIC)])
+        subscribe_streams=[SubscribeStreamConfig("notifications", FunctionVisibility.PUBLIC,
+                                                  delivery_mode=StreamDeliveryMode.BROADCAST_ALL)])
     async with SlimFaasClient("ws://localhost:5000/ws", config) as client:
         async def handle(message):
             print(message.stream_name, message.message_id, message.element_id)
@@ -286,6 +391,7 @@ single-function reads project only the requested resource from the read snapshot
 | `/data/streams/orders?after=<messageId>&limit=100` | Retained message metadata |
 | `/data/streams/orders/messages` | Same history |
 | `/data/streams/orders/messages/<id>` | One message's metadata |
+| `/data/streams/orders/messages/<id>/deliveries` | Visible targets, delivery mode, logical outcome, individual state, attempt, last status and retry time |
 | `/data/streams/orders/messages/<id>/body` | Explicit inert attachment; supports byte ranges |
 | `/data/streams/orders/functions?after=<cursor>` | Independent function summaries |
 | `/data/streams/orders/functions/billing` | One subscription |
@@ -312,7 +418,7 @@ retained, unacknowledged messages within the subscription's range. `PendingCount
 is the already-delivered subset of lag; callback waits, scheduled retries and
 terminal failures overlap pending. **Do not add overlapping counters together.**
 `RunnableCount` is lag excluding terminal failures, including active/callback
-work only once. It feeds native scaling without an exporter, respects dependency
+work only once. Scaling also accounts for remaining active reservations after a broadcast ACK. It respects dependency
 readiness, existing scaling policies and replica bounds, and permits idle
 scale-to-zero. `AcknowledgedThrough` is contiguous successful progress;
 `LastAcknowledged` alone does not prove earlier success. `RetentionGapCount`

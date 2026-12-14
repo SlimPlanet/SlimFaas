@@ -7,6 +7,7 @@ namespace SlimFaasBenchmark;
 
 internal static class BenchmarkTarget
 {
+    internal const string ProtocolHeader = "X-SlimFaas-Benchmark-Protocol";
     internal const string RunIdHeader = "X-SlimFaas-Benchmark-Run-Id";
     internal const string SentTicksHeader = "X-SlimFaas-Benchmark-Sent-Utc-Ticks";
     internal const string RequestIdHeader = "X-SlimFaas-Benchmark-Request-Id";
@@ -14,6 +15,8 @@ internal static class BenchmarkTarget
     public static async Task<int> RunAsync(CommandArguments arguments)
     {
         int port = ResolvePort(arguments);
+        var version = arguments.HttpVersion(Environment.GetEnvironmentVariable("SLIMFAAS_BENCHMARK_HTTP_VERSION") ?? "1.1");
+        var protocol = version == HttpVersion.Version20 ? HttpProtocols.Http2 : HttpProtocols.Http1;
         IPAddress address = IPAddress.Parse(arguments.Get("host", "127.0.0.1"));
         var observations = new ConcurrentDictionary<string, ObservationAccumulator>(StringComparer.Ordinal);
         long requestCount = 0;
@@ -22,7 +25,7 @@ internal static class BenchmarkTarget
         WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options =>
-            options.Listen(address, port, listen => listen.Protocols = HttpProtocols.Http1));
+            options.Listen(address, port, listen => listen.Protocols = protocol));
 
         WebApplication app = builder.Build();
         app.MapGet("/health", () => Results.Text("OK"));
@@ -90,6 +93,8 @@ internal static class BenchmarkTarget
                             TimeSpan.FromTicks(Math.Max(0, completedTicks - sentTicks)).TotalMilliseconds);
                 }
 
+                if (context.Request.Headers.ContainsKey(ProtocolHeader))
+                    context.Response.Headers[ProtocolHeader] = context.Request.Protocol;
                 context.Response.StatusCode = StatusCodes.Status204NoContent;
             });
 

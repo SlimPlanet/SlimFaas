@@ -38,7 +38,7 @@ public interface IStreamService
 public sealed class StreamService(IDatabaseService database, ISupplier<SlimDataPayload> state,
     IReplicasService replicas, IWebSocketFunctionRepository virtualFunctions, IFunctionAccessPolicy access,
     NetworkActivityTracker activity, ILogger<StreamService> logger,
-    IOptions<SlimFaasOptions> options) : IStreamService
+    IOptions<SlimFaasOptions> options, StreamDemandStore? demand = null) : IStreamService
 {
     public bool FrontEnabled => options.Value.EnableFront && options.Value.Streams.EnableFront;
     public bool CanManage(HttpContext context)
@@ -89,6 +89,7 @@ public sealed class StreamService(IDatabaseService database, ISupplier<SlimDataP
 
     public async Task<DurableStreamMutationResult> MutateAsync(DurableStreamMutation mutation, CancellationToken cancellationToken)
     {
+        using var span = StreamTelemetry.Source.StartActivity("stream." + mutation.Action);
         mutation.NowTicks = DateTime.UtcNow.Ticks;
         if (string.IsNullOrEmpty(mutation.NewId))
             mutation.NewId = (mutation.Action == DurableStreamAction.Reserve ? "stream_" : "") + Guid.NewGuid().ToString("N");
@@ -100,6 +101,8 @@ public sealed class StreamService(IDatabaseService database, ISupplier<SlimDataP
             logger.LogStreamPersistenceFailure(exception, mutation.Stream, mutation.Action);
             throw;
         }
+        if (result.Status < 300 && !result.Unchanged && mutation.Action is DurableStreamAction.Append or DurableStreamAction.Complete)
+            demand?.Changed.Pulse();
         var after = DurableStreamStore.Definition(state.Invoke(), mutation.Stream);
         if (result.Status < 300 && before is not null && after is not null && after.Earliest > before.Earliest)
             activity.Record("stream_retention", NetworkActivityTracker.Actors.SlimFaas, "stream:" + mutation.Stream,
@@ -108,7 +111,7 @@ public sealed class StreamService(IDatabaseService database, ISupplier<SlimDataP
             logger.LogStreamMutationRejected(mutation.Stream, mutation.Action, result.Status, result.Error);
         if (result.Status < 300 && !result.Unchanged && (mutation.Action != DurableStreamAction.Reserve || result.Delivery is not null) &&
             mutation.Action is DurableStreamAction.Append or DurableStreamAction.Reserve or
-            DurableStreamAction.AwaitCallback or DurableStreamAction.Complete or DurableStreamAction.Delete)
+            DurableStreamAction.AwaitCallback or DurableStreamAction.Complete or DurableStreamAction.Delete or DurableStreamAction.Retire)
         {
             var attempt = result.Delivery ?? DurableStreamStore.Attempt(state.Invoke(), mutation.ElementId);
             string type = mutation.Action switch
@@ -116,6 +119,12 @@ public sealed class StreamService(IDatabaseService database, ISupplier<SlimDataP
                 DurableStreamAction.Append => "stream_append",
                 DurableStreamAction.Reserve => "stream_delivery",
                 DurableStreamAction.Delete => "stream_deleted",
+                _ when result.Outcome == "Acknowledged" => "stream_ack",
+                _ when result.Outcome == "Failed" => "stream_failed",
+                _ when result.Outcome == "RetryScheduled" => "stream_retry",
+                DurableStreamAction.Retire => "stream_removed",
+                _ when result.Outcome == "Distributing" && mutation.StatusCode != 202 =>
+                    mutation.StatusCode is >= 200 and < 300 ? "stream_target_ack" : "stream_target_failed",
                 // An accepted completion is authoritative even before this follower's snapshot catches up.
                 _ when mutation.Action == DurableStreamAction.AwaitCallback || mutation.StatusCode == 202 => "stream_waiting",
                 _ when mutation.StatusCode is >= 200 and < 300 => "stream_ack",
@@ -125,13 +134,14 @@ public sealed class StreamService(IDatabaseService database, ISupplier<SlimDataP
                     "RetryScheduled" => "stream_retry", _ => "stream_failed"
                 }
             };
+            StreamTelemetry.Record(span, mutation, result, attempt, type);
             string actor = "stream:" + mutation.Stream;
             activity.Record(type, mutation.Action == DurableStreamAction.Reserve ? actor :
-                attempt?.Function ?? NetworkActivityTracker.Actors.SlimFaas,
+                attempt?.Function ?? (mutation.Action == DurableStreamAction.Retire ? mutation.Function : NetworkActivityTracker.Actors.SlimFaas),
                 mutation.Action == DurableStreamAction.Reserve ? mutation.Function : actor,
                 targetPod: result.Delivery?.Replica, sourcePod: result.Delivery is null ? attempt?.Replica : null,
                 correlationId: attempt?.ElementId,
-                elementId: attempt?.ElementId, streamName: mutation.Stream, streamFunction: attempt?.Function,
+                elementId: attempt?.ElementId, streamName: mutation.Stream, streamFunction: attempt?.Function ?? (mutation.Action == DurableStreamAction.Retire ? mutation.Function : null),
                 streamMessageId: result.MessageId ?? attempt?.MessageId, streamVisibility: (after ?? before)?.Visibility);
         }
         return result;
@@ -195,7 +205,7 @@ public sealed class StreamService(IDatabaseService database, ISupplier<SlimDataP
             subscription.Generation, subscription.StartSequence, subscription.AcknowledgedThrough, subscription.LastAcknowledged,
             subscription.RetentionGapCount, counters.Lag, counters.PendingCount, counters.WaitingForCallbackCount,
             counters.RetryScheduledCount, counters.FailedCount, counters.RunnableCount, subscription.LastStatus,
-            DateTimeOffset.UtcNow, definition.Revision);
+            DateTimeOffset.UtcNow, definition.Revision, subscription.DeliveryMode.ToString());
     }
 
     internal static DateTimeOffset Time(long ticks) => new(ticks, TimeSpan.Zero);

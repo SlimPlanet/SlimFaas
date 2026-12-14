@@ -20,7 +20,11 @@ On Windows in PowerShell:
 ```
 
 Open http://127.0.0.1:30020/ once `/ready` returns `200 READY`.
-Keep ports 30020–30023, 3262–3264 and 5000–5999 available.
+Keep ports 30020–30023, 30031–30033, 3262–3264 and 5000–5999 available.
+SlimFaas calls all four Fibonacci functions over HTTP/2 by default. Port 30020
+accepts HTTP/1.1 and cleartext HTTP/2. With an HTTP/2-enabled curl, run
+`curl -i --http2-prior-knowledge http://127.0.0.1:30020/function/fibonacci1/hello/local`.
+
 Press Ctrl+C in the launcher terminal to stop all managed processes. Logs and
 state are in `.slimfaas/slimfaas-demo`. Restarting preserves state.
 Use `./start.sh --clean` (PowerShell: `.\start.ps1 -Clean`) only to reset this demo.

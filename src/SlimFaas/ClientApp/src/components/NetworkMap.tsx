@@ -147,7 +147,7 @@ export default function NetworkMap(props: Props) {
         <select className="field__input" value={eventType} onChange={e => { setEventType(e.target.value); setJournalPage(0); }}>
           <option value="all">All events</option>
           {['data_request', 'data_access', 'request_in', 'enqueue', 'dequeue', 'request_out', 'response', 'event_publish', 'request_waiting', 'request_started', 'request_end', 'dead_lettered', 'dead_letter_requeued', 'dead_letter_deleted', 'dead_letter_expired', 'dead_letter_evicted',
-            ...(props.streamsAvailable !== false ? ['stream_append', 'stream_delivery', 'stream_ack', 'stream_waiting', 'stream_retry', 'stream_failed', 'stream_deleted', 'stream_retention'] : [])].map(type => <option key={type} value={type}>{type.replace(/_/g, ' ')}</option>)}
+            ...(props.streamsAvailable !== false ? ['stream_append', 'stream_delivery', 'stream_ack', 'stream_target_ack', 'stream_target_failed', 'stream_removed', 'stream_waiting', 'stream_retry', 'stream_failed', 'stream_deleted', 'stream_retention'] : [])].map(type => <option key={type} value={type}>{type.replace(/_/g, ' ')}</option>)}
         </select>
       </label>
       <label className="field">Function

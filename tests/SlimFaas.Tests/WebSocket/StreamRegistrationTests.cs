@@ -6,6 +6,20 @@ namespace SlimFaas.Tests.WebSocket;
 public sealed class StreamRegistrationTests
 {
     [Fact]
+    public void Omitted_and_explicit_single_match_but_broadcast_changes_the_registration()
+    {
+        var config = new WebSocketFunctionConfiguration { SubscribeStreams = [new() { Name = "orders" }] };
+        string original = StreamConfiguration.Fingerprint(config);
+        config.SubscribeStreams[0].DeliveryMode = "Single";
+        WebSocketConnectionRegistry.ParseConfiguration("billing", config);
+        Assert.Equal(original, StreamConfiguration.Fingerprint(config));
+        config.SubscribeStreams[0].DeliveryMode = "BroadcastAny";
+        WebSocketConnectionRegistry.ParseConfiguration("billing", config);
+        Assert.NotEqual(original, StreamConfiguration.Fingerprint(config));
+        Assert.Equal(SlimData.StreamDeliveryMode.BroadcastAny, config.ParsedStreams.Single().DeliveryMode);
+    }
+
+    [Fact]
     public void Global_fingerprints_preserve_local_order_independence_and_detect_retry_or_dependency_conflicts()
     {
         var first = new WebSocketFunctionConfiguration

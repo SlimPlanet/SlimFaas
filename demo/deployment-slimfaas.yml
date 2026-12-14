@@ -184,6 +184,9 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 8
           env:
+            # For an HTTP/2 prior-knowledge ingress, enable h2c on the public port only.
+            # - name: SlimFaas__H2cPorts__0
+            #   value: "5001"
             - name: SlimFaas__PublicPort
               value: "5001"
             - name: SlimFaas__PrivatePort

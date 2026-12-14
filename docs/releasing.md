@@ -78,6 +78,11 @@ SHA; an arbitrary tag, branch or SHA cannot be passed as a publication source.
 6. Finalization verifies the staged GitHub assets, registry contents and image
    signatures, promotes the npm and Docker channels, and publishes the GitHub release. Stable releases become
    `latest`; previews update only their `alpha` or `beta` channel.
+7. After a stable release is finalized, the main workflow builds the
+   documentation from the same commit and deploys it to
+   [slimfaas.dev](https://slimfaas.dev/) through GitHub Pages. Pull requests
+   and previews still validate the static export. The deploy job checks that
+   the release is still `latest` before updating the site.
 
 The distribution matrix is in [release-products.json](../.github/release-products.json).
 Each file has `<filename>.sbom.spdx.json` and `<filename>.sbom.cdx.json`; image
@@ -150,6 +155,10 @@ does not establish registry trust.
    pointer is unchanged. Only then merge the first stable release PR. Remove old
    `GIT_TOKEN`, `NPM_TOKEN`, `NUGET_API_KEY`, and `PYPI_API_TOKEN` secrets after
    confirming no other workflow uses them.
+8. Before the next stable release, select **GitHub Actions** in **Settings →
+   Pages → Build and deployment → Source**. Keep the existing custom domain
+   `slimfaas.dev` and allow `main` to deploy to the `github-pages` environment.
+   The workflow uploads the static export directly to Pages.
 
 ```bash
 # Read-only inspection; --apply is allowed only after the migration is on main.
@@ -214,15 +223,40 @@ uses the production builders and exercises the registry jobs' download and
 verification steps in a read-only job. The signed candidate is retained in Actions.
 Only an explicit alpha can prove the real registry permissions work.
 
+### Troubleshooting finalization
+
+For alpha, beta and stable releases, `finalize` checks npm, NuGet and PyPI
+immediately. It polls only registries with missing files every 10 seconds for
+up to 15 minutes. A monotonic deadline shortens the last wait so the workflow
+can check once more at the deadline. It proceeds as soon as every file is
+verified. These retries only read registry data. They never publish packages.
+
+The log shows elapsed time, the next delay and each pending registry, package,
+version and filename. On timeout, check the listed files against the original
+publication logs and the registry's indexing status. PyPI needs both the wheel
+and source archive under the PEP 440 version. If indexing finishes later, use
+the recovery procedure below. Authentication errors, unexpected responses and
+integrity mismatches stop verification immediately. Investigate any collision
+against the signed candidate before retrying.
+
 Release jobs retry image signature verification up to six times at 10-second
 intervals when Cosign reports that no signature is visible in Docker Hub.
 Cosign must verify the signature before the release can proceed.
+
+If npm promotion succeeds but verification fails, inspect the public tags with
+`npm view @axa-fr/slimfaas-planet-saver dist-tags --json`. The pinned npm 12.2.3
+wraps the tags object in a single-element array. The verifier also accepts the
+older object format. The requested `alpha`, `beta` or `latest` tag must match the
+signed version exactly before Docker promotion and GitHub release publication.
+Check the tag even if the workflow failed, since npm may already have moved it.
 
 If npm returns `E404` for the publish request, check that the package's trusted
 publisher matches the workflow and environment above and allows direct
 publication. If NuGet returns HTTP 401 with no matching trust policy, verify the
 policy against the workflow and environment and check the policy creator's
 username in `NUGET_USER`.
+
+### Recovering a partial release
 
 For a transient publication failure or after fixing the registry trust settings,
 use **Re-run failed jobs** on the original Actions run. Once the draft contains
@@ -239,9 +273,18 @@ new build for an already-published candidate. Successful publications are compar
 before being skipped. Different bytes or digests fail closed. If staging stopped
 before uploading the signed candidate, use the original run for a retry.
 
-A rerun always uses the original commit. If a preview failed before the first
-registry write and requires a workflow fix, check the staging and publication
-logs for each registry. The draft can already contain the complete signed candidate.
+A rerun, including `resume`, always uses the original workflow commit. Merging
+a fix cannot change the parser used by an earlier run. If a workflow defect
+blocks finalization after publication, record the producer run ID and current
+channel targets. Keep the draft, tag, signed assets and provenance intact.
+Verify them against the original source SHA using the consumer checks above.
+Do not rebuild, overwrite or republish that version, move its tag, or bypass
+verification by publishing the draft manually. If the original run cannot
+finish, retain it for audit and roll forward with a new approved version.
+
+If a preview failed before the first registry write and requires a workflow
+fix, check the staging and publication logs for each registry. The draft can
+already contain the complete signed candidate.
 Keep the failed tag and draft for audit. After merging the fix and checking CI
 on `main`, dispatch a new preview to get a new version.
 
@@ -249,6 +292,10 @@ Unsigned artifacts expire after 7 days. Registry job retries need the original
 `signed-candidate` Actions artifact, which is retained for 30 days. Staged
 draft assets persist. Recover within GitHub's workflow rerun window. If that window expires, retain
 the failed draft for audit and prepare a new version instead of rebuilding it.
+
+If GitHub Pages fails after a stable release has finalized, use **Re-run failed
+jobs** on that main run while its Pages artifact is available. The artifact is
+retained for 30 days. A retry skips deployment if a newer release is now `latest`.
 
 These controls follow OpenSSF/Sigstore supply-chain practices used by CNCF
 projects; they do not constitute a CNCF certification or a claimed SLSA level.

@@ -14,6 +14,37 @@ spec:
             matchLabels:
               app: slimfaas
 ---
+# Only SlimFaas calls the internal h2c listener. Keep existing Service and probe access on 5000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: slimfaas-function-h2c
+  namespace: slimfaas-demo
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [fibonacci1, fibonacci2, fibonacci3]}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 5000}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: slimfaas
+      ports:
+        - {protocol: TCP, port: 5002}
+---
+# The demo exercises h2c detection on the first container port and HTTP/1.1 probes on the second.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fibonacci-listeners
+  namespace: slimfaas-demo
+data:
+  ASPNETCORE_HTTP_PORTS: "5002;5000"
+  Fibonacci__H2cPort: "5002"
+---
 # Optional external exporter demo: see demo/external-autoscaling/README.md.
 apiVersion: apps/v1
 kind: Deployment
@@ -97,9 +128,10 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           env:
-            - name: ASPNETCORE_URLS
-              value: http://+:5000
             - name: Logging__LogLevel__Default
               value: Debug
           resources:
@@ -111,7 +143,10 @@ spec:
               memory: "96Mi"
               cpu: "10m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -160,9 +195,9 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
-          env:
-            - name: ASPNETCORE_URLS
-              value: http://+:5000
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           resources:
             limits:
               memory: "96Mi"
@@ -172,7 +207,10 @@ spec:
               memory: "96Mi"
               cpu: "10m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -193,6 +231,7 @@ spec:
         SlimFaas/NumberParallelRequest: "40"
         SlimFaas/NumberParallelRequestPerPod: "10"
         SlimFaas/SubscribeEvents: "fibo-public"
+        SlimFaas/SubscribeStream: "Public:replica-check:BroadcastAll,Public:agent-responses:BroadcastAny"
         SlimFaas/MinActiveReplicas: "2"
         prometheus.io/path: /metrics
         prometheus.io/port: '5000'
@@ -219,9 +258,9 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
-          env:
-            - name: ASPNETCORE_URLS
-              value: http://+:5000
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           resources:
             limits:
               memory: "512Mi"
@@ -231,7 +270,10 @@ spec:
               memory: "512Mi"
               cpu: "200m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -277,9 +319,9 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
-          env:
-            - name: ASPNETCORE_URLS
-              value: http://+:5000
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           resources:
             limits:
               memory: "96Mi"
@@ -289,7 +331,10 @@ spec:
               memory: "96Mi"
               cpu: "10m"
           ports:
+            - containerPort: 5002
+              name: h2c
             - containerPort: 5000
+              name: http
 ---
 apiVersion: v1
 kind: Service

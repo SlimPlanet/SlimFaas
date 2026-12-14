@@ -6,6 +6,19 @@ namespace SlimFaas.Tests.Local;
 
 public sealed class LocalManifestLoaderTests
 {
+    [Fact]
+    public void H2c_ports_are_additive_and_reserved_for_every_node()
+    {
+        using var directory = new TemporaryDirectory();
+        string yaml = ValidYaml().Replace("nodeHttpPortBase: 41001",
+            "nodeHttpPortBase: 41001\n  nodeH2cPortBase: 42001", StringComparison.Ordinal);
+        LocalClusterManifest cluster = LocalManifestLoader.Load(directory.Write("valid.yaml", yaml)).Manifest.Cluster;
+        Assert.Equal(42001, cluster.NodeH2cPortBase);
+        Assert.Equal(42002, cluster.NodePorts(1)[2]);
+        string overlapping = directory.Write("overlap.yaml", yaml.Replace("42001", "41001", StringComparison.Ordinal));
+        Assert.Throws<LocalManifestException>(() => LocalManifestLoader.Load(overlapping));
+    }
+
     [Theory]
     [InlineData(true, "ReplicaMax")]
     [InlineData(false, "processPorts contains 3 ports")]

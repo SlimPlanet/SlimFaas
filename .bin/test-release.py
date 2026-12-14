@@ -243,6 +243,174 @@ class ReleaseCi(unittest.TestCase):
             release.check_ci(SOURCE)
 
 
+class RegistryIndexing(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.directory = self.root / "artifacts/release"
+        self.directory.mkdir(parents=True)
+        self.npm = f"https://registry.npmjs.org/%40axa-fr%2Fslimfaas-planet-saver/{VERSION}"
+        self.tarball = "https://registry.npmjs.org/package.tgz"
+        self.nuget = f"https://api.nuget.org/v3-flatcontainer/slimfaasclient/{VERSION}/slimfaasclient.{VERSION}.nupkg"
+        self.pypi = "https://pypi.org/pypi/slimfaas-client/0.85.0a42/json"
+        self.wheel = "slimfaas_client-0.85.0a42-py3-none-any.whl"
+        self.sdist = "slimfaas_client-0.85.0a42.tar.gz"
+        package = zip_bytes({"lib/client.dll": b"client"})
+        (self.directory / f"SlimFaasClient.{VERSION}.nupkg").write_bytes(package)
+        (self.directory / f"slimfaas-planet-saver-{VERSION}.tgz").write_bytes(b"npm")
+        for name in (self.wheel, self.sdist):
+            (self.directory / name).write_bytes(name.encode())
+        self.responses = {
+            self.npm: json.dumps({"dist": {"tarball": self.tarball}}),
+            self.tarball: b"npm",
+            self.nuget: package,
+            self.pypi: self.python_metadata(self.wheel, self.sdist),
+        }
+        self.download = self.enterContext(patch.object(release, "download", side_effect=self.responses.__getitem__))
+        self.elapsed = 0
+        self.clock = self.enterContext(patch.object(release, "time"))
+        self.clock.monotonic.side_effect = lambda: 1000 + self.elapsed
+        self.clock.sleep.side_effect = self.advance
+        self.output = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.command = self.enterContext(patch.object(release, "run"))
+
+    def python_metadata(self, *files):
+        return json.dumps({"urls": [{"filename": name, "digests": {"sha256": lib.sha256(self.directory / name)}}
+                                    for name in files]})
+
+    def advance(self, seconds):
+        self.assertGreater(seconds, 0)
+        self.elapsed += seconds
+        self.assertLessEqual(self.elapsed, 900)
+
+    def test_all_registries_available_immediately(self):
+        release.wait_for_registry_indexing(self.directory, VERSION)
+        self.clock.sleep.assert_not_called()
+        self.assertEqual(self.download.call_count, 4)
+        self.command.assert_not_called()
+
+    def test_registry_status_only_stages_missing_python_files_without_waiting(self):
+        self.responses[self.nuget] = None
+        self.responses[self.pypi] = self.python_metadata(self.wheel)
+        with patch.object(release, "ROOT", self.root), patch("sys.argv", ["release.py", "registry-status"]), \
+                patch.object(release, "verify", return_value={"version": VERSION}), patch.object(release, "emit") as emit:
+            release.main()
+        emit.assert_called_once_with(npm_exists=True, nuget_exists=False, pypi_pending=True)
+        pending = self.root / "artifacts/pypi-pending"
+        self.assertEqual(list(pending.iterdir()), [pending / self.sdist])
+        self.assertEqual((pending / self.sdist).read_bytes(), self.sdist.encode())
+        self.clock.sleep.assert_not_called()
+
+    def check_nuget_delay(self, visible_at, expected_wait):
+        def download(url):
+            if url == self.nuget and self.elapsed < visible_at:
+                return None
+            return self.responses[url]
+
+        self.download.side_effect = download
+        release.wait_for_registry_indexing(self.directory, VERSION)
+        retries = expected_wait // 10
+        self.assertEqual(self.clock.sleep.call_args_list, [call(10)] * retries)
+        self.assertEqual(self.download.call_args_list, [
+            call(self.npm), call(self.tarball), call(self.nuget), call(self.pypi),
+        ] + [call(self.nuget)] * retries)
+        self.assertIn(f"Pending: NuGet SlimFaasClient@{VERSION}", self.output.getvalue())
+        self.assertIn("320s / 900s", self.output.getvalue())
+        self.command.assert_not_called()
+
+    def test_only_missing_registry_is_polled_for_nine_minutes(self):
+        self.check_nuget_delay(540, 540)
+
+    def test_package_indexed_just_before_deadline_is_accepted_on_final_check(self):
+        self.check_nuget_delay(899, 900)
+
+    def test_timeout_lists_all_missing_files_and_prevents_promotion(self):
+        self.responses[self.tarball] = None
+        self.responses[self.nuget] = None
+        self.responses[self.pypi] = self.python_metadata(self.wheel)
+        with self.assertRaisesRegex(ValueError, "timed out after 900s") as error:
+            release.finalize(self.directory, {"version": VERSION, "images": []})
+        for expected in (f"npm {lib.NPM_PACKAGE}@{VERSION}", f"NuGet SlimFaasClient@{VERSION}",
+                         "PyPI slimfaas-client@0.85.0a42", self.sdist):
+            self.assertIn(expected, str(error.exception))
+        self.assertNotIn(self.wheel, str(error.exception))
+        self.assertEqual(self.download.call_args_list.count(call(self.nuget)), 91)
+        self.assertEqual(self.elapsed, 900)
+        self.command.assert_not_called()
+
+    def test_slow_read_shortens_last_sleep(self):
+        with patch.object(release, "registry_files", side_effect=[{"npm": ["package.tgz"]}, {}]) as check:
+            self.clock.monotonic.side_effect = [1000, 1897.5]
+            release.wait_for_registry_indexing(self.directory, VERSION)
+        self.clock.sleep.assert_called_once_with(2.5)
+        self.assertEqual(check.call_count, 2)
+
+    def test_integrity_failure_stops_even_when_another_package_is_missing(self):
+        self.responses[self.npm] = None
+        self.responses[self.nuget] = zip_bytes({"lib/client.dll": b"changed"})
+        with self.assertRaisesRegex(ValueError, "collision"):
+            release.finalize(self.directory, {"version": VERSION, "images": []})
+        self.clock.sleep.assert_not_called()
+        self.command.assert_not_called()
+
+    def test_unexpected_registry_errors_are_fatal(self):
+        self.download.side_effect = lib.download
+        for code in (401, 403, 429, 500, 503):
+            with self.subTest(code=code), urllib.error.HTTPError(self.npm, code, "failure", {}, None) as error, \
+                    patch("urllib.request.urlopen", side_effect=error):
+                with self.assertRaises(urllib.error.HTTPError):
+                    release.finalize(self.directory, {"version": VERSION, "images": []})
+        self.clock.sleep.assert_not_called()
+        self.command.assert_not_called()
+
+    def test_empty_metadata_is_not_a_missing_package(self):
+        for url in (self.npm, self.pypi):
+            with self.subTest(url=url), patch.dict(self.responses, {url: b""}):
+                with self.assertRaises(json.JSONDecodeError):
+                    release.wait_for_registry_indexing(self.directory, VERSION)
+        self.clock.sleep.assert_not_called()
+
+
+class ChannelPromotion(unittest.TestCase):
+    def setUp(self):
+        self.image = {"name": "axaguildev/slimfaas", "digest": "sha256:" + "a" * 64}
+        self.manifest = {"version": VERSION, "source_sha": SOURCE, "channel": "alpha", "images": [self.image]}
+        self.enterContext(patch.object(release, "registry_files", return_value={}))
+        self.enterContext(patch.object(release, "image_digest", return_value=self.image["digest"]))
+        self.enterContext(patch.object(release, "verify_image_signature"))
+        self.enterContext(patch.object(release, "check_remote_tag"))
+        self.enterContext(patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}))
+        self.command = self.enterContext(patch.object(release, "run"))
+        self.npm_calls = [
+            call("npm", "dist-tag", "add", f"{lib.NPM_PACKAGE}@{VERSION}", "alpha"),
+            call("npm", "view", lib.NPM_PACKAGE, "dist-tags", "--json", capture=True),
+        ]
+
+    def test_verified_legacy_and_npm_12_tags_allow_docker_then_github_promotion(self):
+        tags = {"latest": "0.84.16", "alpha": VERSION}
+        for response in (tags, [tags]):
+            with self.subTest(response=response):
+                self.command.reset_mock()
+                self.command.side_effect = [None, json.dumps(response), None, None]
+                release.finalize(Path("unused"), self.manifest)
+                self.assertEqual(self.command.call_args_list, self.npm_calls + [
+                    call("regctl", "image", "copy", f"{self.image['name']}@{self.image['digest']}",
+                         f"{self.image['name']}:alpha"),
+                    call("gh", "release", "edit", VERSION, "--repo", lib.REPOSITORY,
+                         "--draft=false", "--prerelease=true", "--latest=false"),
+                ])
+
+    def test_invalid_or_mismatched_tags_block_docker_and_github(self):
+        tags = {"alpha": VERSION}
+        for output in ("invalid json", "[]", json.dumps([tags, tags]), "null", "[42]", "[[]]",
+                       json.dumps({**tags, "latest": 42}), "{}", '[{"alpha":"0.85.0-alpha.41"}]'):
+            with self.subTest(output=output):
+                self.command.reset_mock()
+                self.command.side_effect = [None, output]
+                with self.assertRaisesRegex(ValueError, "npm"):
+                    release.finalize(Path("unused"), self.manifest)
+                self.assertEqual(self.command.call_args_list, self.npm_calls)
+
+
 class CollisionAndResume(unittest.TestCase):
     def test_release_lookup_includes_pending_tags_and_propagates_api_failures(self):
         for result in (None, {"databaseId": 123, "isDraft": True}, {"databaseId": 123, "isDraft": False}):
@@ -390,12 +558,9 @@ class CollisionAndResume(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "collision"):
                 lib.check_published_file(path, b"different")
 
-    def test_only_404_means_absent(self):
-        for code in (401, 403, 429, 500, 503):
-            with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("url", code, "failure", {}, None)):
-                with self.assertRaises(urllib.error.HTTPError):
-                    lib.download("https://example.test/package")
-        with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("url", 404, "missing", {}, None)):
+    def test_404_means_absent(self):
+        with urllib.error.HTTPError("url", 404, "missing", {}, None) as error, \
+                patch("urllib.request.urlopen", side_effect=error):
             self.assertIsNone(lib.download("https://example.test/package"))
 
     def test_zip_path_traversal(self):
@@ -444,21 +609,6 @@ class CollisionAndResume(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "main workflow"):
                     release.prepare("alpha", "")
 
-    def test_failed_registry_verification_never_promotes_channels(self):
-        with patch.object(release, "registry_files", side_effect=ValueError("collision")), patch.object(release, "run") as command:
-            with self.assertRaisesRegex(ValueError, "collision"):
-                release.finalize(Path("unused"), {})
-            command.assert_not_called()
-
-    def test_finalize_publishes_the_staged_alpha_after_promoting_its_channel(self):
-        manifest = {"version": VERSION, "source_sha": SOURCE, "channel": "alpha", "images": []}
-        with patch.object(release, "registry_files"), patch.object(release, "check_remote_tag"), \
-                patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}), \
-                patch.object(release, "run", side_effect=[None, json.dumps({"alpha": VERSION}), None]) as command:
-            release.finalize(Path("unused"), manifest)
-        self.assertEqual(command.call_args.args, ("gh", "release", "edit", VERSION, "--repo", lib.REPOSITORY,
-                                                  "--draft=false", "--prerelease=true", "--latest=false"))
-
     def test_publish_images_waits_for_the_signature_without_republishing(self):
         image = {"name": "axaguildev/slimfaas", "digest": "sha256:" + "a" * 64, "file": "slimfaas.oci.tar"}
         directory = Path("unused")
@@ -485,7 +635,7 @@ class CollisionAndResume(unittest.TestCase):
         manifest = {"version": VERSION, "images": [image]}
         # Cosign uses 10 for an absent signature and 12 when none match the policy.
         for exit_code, attempts in [(10, 7), (12, 1)]:
-            with self.subTest(exit_code=exit_code), patch.object(release, "registry_files"), \
+            with self.subTest(exit_code=exit_code), patch.object(release, "registry_files", return_value={}), \
                     patch.object(release, "image_digest", return_value=image["digest"]), \
                     patch.object(release, "run", side_effect=subprocess.CalledProcessError(exit_code, "cosign")) as command, \
                     patch.object(release.time, "sleep") as sleep:

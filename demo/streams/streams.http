@@ -14,3 +14,29 @@ GET {{baseUrl}}/data/streams/orders/messages?limit=100
 
 ### Independent progress
 GET {{baseUrl}}/data/streams/orders/functions
+
+### Wake the two replicas
+GET {{baseUrl}}/function/fibonacci3/hello/broadcast
+
+### Wait for NumberReady = 2
+GET {{baseUrl}}/status-function/fibonacci3
+
+### BroadcastAll
+# @name broadcast
+POST {{baseUrl}}/publish-stream/replica-check/compute
+Content-Type: application/json
+
+{"iterations":1}
+
+### Expect two acknowledged targets
+GET {{baseUrl}}/data/streams/replica-check/messages/{{broadcast.response.body.$.MessageId}}/deliveries
+
+### BroadcastAny
+# @name any
+POST {{baseUrl}}/publish-stream/agent-responses/compute
+Content-Type: application/json
+
+{"iterations":1}
+
+### One successful target is enough
+GET {{baseUrl}}/data/streams/agent-responses/messages/{{any.response.body.$.MessageId}}/deliveries

@@ -15,10 +15,20 @@ on:
         required: false
         type: string
         default: "src/SlimFaasSite"
+      upload_pages_artifact:
+        type: boolean
+        default: false
+    outputs:
+      pages_artifact:
+        value: ${{ jobs.build.outputs.pages_artifact }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      PAGES_ARTIFACT: github-pages-${{ github.run_attempt }}
+    outputs:
+      pages_artifact: ${{ steps.upload.outputs.artifact_id && env.PAGES_ARTIFACT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,3 +51,11 @@ jobs:
       - name: pnpm build
         working-directory: ${{ inputs.working_directory }}
         run: pnpm build
+      - name: Upload static site for GitHub Pages
+        if: inputs.upload_pages_artifact
+        id: upload
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: ${{ env.PAGES_ARTIFACT }}
+          path: ${{ inputs.working_directory }}/out
+          retention-days: 30

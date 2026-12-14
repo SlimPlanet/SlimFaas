@@ -32,7 +32,7 @@ public static class Starter
                 webHost.UseKestrel(options =>
                     {
                         ServiceProvider = options.ApplicationServices;
-                        options.Listen(IPAddress.Loopback, uri.Port);
+                        SlimDataListener.Listen(options, uri.Port, IPAddress.Loopback);
                     })
                     .UseStartup<Startup>();
             })

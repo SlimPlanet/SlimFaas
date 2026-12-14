@@ -10,7 +10,11 @@ public partial record QueueData(
     bool IsLastTry,
     long LastRetryTimeTicks,
     long HttpTimeoutTicks,
-    string ReservedIp = "");
+    string ReservedIp = "")
+{
+    [MemoryPackIgnore]
+    internal string? ProducerToken { get; set; }
+}
 
 [MemoryPackable]
 public partial record ListItems 

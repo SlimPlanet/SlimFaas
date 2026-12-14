@@ -199,6 +199,8 @@ internal static class HttpRedirect
         Uri current = req.RequestUri!;
         for (int i = 0; i < 5; i++)
         {
+            req.Version = HttpVersion.Version20;
+            req.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
             HttpResponseMessage resp;
             try
             {

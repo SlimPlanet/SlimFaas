@@ -36,7 +36,7 @@ def install(stage):
                             {"name": "SlimFaas__StatusStream__MaxLiveEventsPerSecond", "value": "500"}])
                 container["resources"] = {"requests": {"cpu": "100m", "memory": "192Mi"}}
             resources.append(resource)
-    names = {"fibonacci1"} if stage == "start" else {"fibonacci3", "fibonacci4"}
+    names = {"fibonacci1", "fibonacci-listeners", "slimfaas-function-h2c"} if stage == "start" else {"fibonacci3", "fibonacci4"}
     for resource in manifests("deployment-functions.yml"):
         name = resource["metadata"]["name"]
         if name not in names:
@@ -50,7 +50,7 @@ def install(stage):
             container.update(image="localhost/fibonacci-film:record", imagePullPolicy="Never")
             container["resources"] = {"requests": {"cpu": "150m", "memory": "64Mi"}}
             # Suppress debug detail during the CPU-bound burst.
-            container["env"] = [entry for entry in container["env"] if entry["name"] == "ASPNETCORE_URLS"]
+            container["env"] = [entry for entry in container.get("env", []) if entry["name"] == "ASPNETCORE_URLS"]
             if stage == "start":
                 del annotations["SlimFaas/SubscribeStream"]
                 annotations["SlimFaas/NumberParallelRequest"] = "4"

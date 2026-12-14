@@ -26,7 +26,7 @@ internal static class StatusStreamPrivacy
         TargetPod = ProtectAddress(activity.TargetPod)
     };
 
-    private static string? ProtectAddress(string? value, bool source = false)
+    internal static string? ProtectAddress(string? value, bool source = false)
     {
         // Pod names, local routing keys and job execution names are already identities.
         if (!IPAddress.TryParse(value, out var address)) return value;
