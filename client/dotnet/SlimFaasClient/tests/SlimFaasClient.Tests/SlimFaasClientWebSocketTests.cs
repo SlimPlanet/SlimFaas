@@ -366,6 +366,28 @@ public sealed class SlimFaasClientWebSocketTests
         Assert.Equal(2, received.TryNumber); Assert.Equal("data"u8.ToArray(), received.Body);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Broadcast_registration_requires_server_support(bool supported)
+    {
+        await using var server = await FakeSlimFaasServer.StartAsync();
+        if (supported) server.Capabilities = ["streams-v1", "streams-broadcast-v1"];
+        var config = TestHelpers.MakeConfig();
+        config.SubscribeStreams = [new() { Name = "orders", DeliveryMode = StreamDeliveryMode.BroadcastAll }];
+        if (!supported)
+        {
+            await using var client = new SlimFaasClient(server.Uri, config, FastOptions());
+            await Assert.ThrowsAsync<SlimFaasRegistrationException>(() => client.RunForeverAsync(CancellationToken.None).WaitAsync(s_timeout));
+            return;
+        }
+        await using var running = new RunningClient(server.Uri, config, FastOptions());
+        running.Start();
+        var connection = await server.NextConnectionAsync();
+        var registration = connection.Register.Payload!.Value.GetProperty("configuration");
+        Assert.Equal("BroadcastAll", registration.GetProperty("subscribeStreams")[0].GetProperty("deliveryMode").GetString());
+    }
+
     [Fact]
     public async Task Stream_registration_rejects_an_older_server()
     {

@@ -100,6 +100,19 @@ public class SubscribeEventConfig
     public string? Visibility { get; set; }
 }
 
+public sealed class SubscribeStreamConfig
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("visibility")]
+    public string? Visibility { get; set; }
+
+    [JsonPropertyName("deliveryMode")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeliveryMode { get; set; }
+}
+
 /// <summary>
 /// Décrit une règle de visibilité par préfixe de chemin.
 /// </summary>
@@ -134,7 +147,7 @@ public class WebSocketFunctionConfiguration
     public List<SubscribeEventConfig> SubscribeEvents { get; set; } = [];
 
     [JsonPropertyName("subscribeStreams")]
-    public List<SubscribeEventConfig> SubscribeStreams { get; set; } = [];
+    public List<SubscribeStreamConfig> SubscribeStreams { get; set; } = [];
 
     [JsonPropertyName("streamMaxAgeSeconds")]
     public int StreamMaxAgeSeconds { get; set; } = 86400;
@@ -185,7 +198,7 @@ public class RegisterResponsePayload
     public string ConnectionId { get; set; } = string.Empty;
 
     [JsonPropertyName("capabilities")]
-    public string[] Capabilities { get; set; } = ["streams-v1"];
+    public string[] Capabilities { get; set; } = ["streams-v1", "streams-broadcast-v1"];
 }
 
 /// <summary>
@@ -193,6 +206,10 @@ public class RegisterResponsePayload
 /// </summary>
 public class AsyncRequestPayload
 {
+    [JsonPropertyName("deliveryMode")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeliveryMode { get; set; }
+
     [JsonPropertyName("streamName")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? StreamName { get; set; }

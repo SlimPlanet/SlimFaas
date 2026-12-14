@@ -87,6 +87,31 @@ def check_http_protocols():
     assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="raft",protocol="HTTP/2"}', 0) == 0, samples
 
 
+def exercise_broadcast():
+    def wait(route, ready):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            value = json.loads(request(route, timeout=10)[1])
+            if ready(value):
+                return value
+            time.sleep(.25)
+        raise TimeoutError(f"{route} did not reach expected state. Last response {value}")
+
+    assert request("/function/fibonacci3/hello/broadcast")[1] == b"Hello broadcast!"
+    wait("/status-function/fibonacci3", lambda item: item["NumberReady"] == 2)
+    for stream, mode in (("replica-check", "BroadcastAll"), ("agent-responses", "BroadcastAny")):
+        wait(f"/data/streams/{stream}/functions/fibonacci3",
+             lambda item: item["Active"] and item["DeliveryMode"] == mode)
+        code, body = request(f"/publish-stream/{stream}/compute", "POST", {"iterations": 1})
+        assert code == 202
+        message = json.loads(body)["MessageId"]
+        rows = wait(f"/data/streams/{stream}/messages/{message}/deliveries",
+                    lambda page: len(page["Items"]) == 2 and
+                    all(item["Outcome"] == "Acknowledged" for item in page["Items"]))["Items"]
+        assert len({item["Replica"] for item in rows}) == 2, rows
+        assert sum(item["State"] == "Acknowledged" for item in rows) >= (2 if mode == "BroadcastAll" else 1), rows
+
+
 def exercise_cluster(first_start):
     assert len(json.loads(request("/status-functions")[1])) == 4
     assert b"<html" in request("/")[1].lower(), "Dashboard missing"
@@ -108,6 +133,7 @@ def exercise_cluster(first_start):
                                  {"Args": ["10"], "TtlSecondsAfterFinished": 60})[1])
         wait_for_job(job["Id"])
         check_http_protocols()
+        exercise_broadcast()
     assert request("/data/sets/dotnet11-restart")[1] == b"persisted"
 
 
@@ -162,7 +188,7 @@ def main():
         for attempt in range(2):
             with running_cluster(command + ["up"] + manifests, root, output / f"startup-{attempt}.log"):
                 exercise_cluster(first_start=attempt == 0)
-    print("Native local passed: three nodes, dashboard, sync, job, persistent restart.")
+    print("Native local passed: three nodes, dashboard, sync, job, both Stream broadcast modes, persistent restart.")
 
 
 if __name__ == "__main__":

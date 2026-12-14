@@ -1,0 +1,46 @@
+meta {
+  name: Broadcast to both ready replicas of one function
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{baseUrl}}/publish-stream/replica-check/compute
+  body: json
+  auth: none
+}
+
+body:json {
+  {"iterations":1}
+}
+
+script:pre-request {
+  const base = bru.getEnvVar("baseUrl");
+  const read = path => bru.sendRequest({ method: "GET", url: base + path });
+  await read("/function/fibonacci3/hello/broadcast");
+  const deadline = Date.now() + 120000;
+  while ((await read("/status-function/fibonacci3")).data.NumberReady !== 2) {
+    if (Date.now() > deadline) throw new Error("Expected two ready fibonacci3 replicas");
+    await bru.sleep(500);
+  }
+  const sub = (await read("/data/streams/replica-check/functions/fibonacci3")).data;
+  if (!sub.Active || sub.DeliveryMode !== "BroadcastAll") throw new Error("Expected BroadcastAll on replica-check");
+}
+
+tests {
+  test("Both initial targets acknowledge one retained message", async function () {
+    expect(res.getStatus()).to.equal(202);
+    const url = bru.getEnvVar("baseUrl") + "/data/streams/replica-check/messages/" + res.getBody().MessageId + "/deliveries";
+    const deadline = Date.now() + 120000;
+    while (Date.now() < deadline) {
+      const rows = (await bru.sendRequest({ method: "GET", url })).data.Items;
+      if (rows.length === 2 && rows.every(item => item.Function === "fibonacci3" &&
+        item.Outcome === "Acknowledged" && item.State === "Acknowledged")) {
+        expect(rows[0].Replica).to.not.equal(rows[1].Replica);
+        return;
+      }
+      await bru.sleep(500);
+    }
+    throw new Error("Both BroadcastAll targets must acknowledge the message");
+  });
+}

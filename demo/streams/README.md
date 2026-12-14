@@ -1,7 +1,9 @@
 # Stream demo
 
 The standard native, Compose and Kubernetes demos already subscribe `fibonacci1`
-and `fibonacci2` to `orders`. No feature overlays or activation flags are needed.
+and `fibonacci2` to `orders`. The [broadcast exercise](../../docs/guided-tour.md#broadcast-to-two-ready-replicas)
+uses two `fibonacci3` replicas with `replica-check` (all) and `agent-responses` (any).
+No feature overlays or activation flags are needed.
 
 ```bash
 # Native: run from the repository root.

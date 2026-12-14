@@ -212,6 +212,7 @@ spec:
         SlimFaas/NumberParallelRequest: "40"
         SlimFaas/NumberParallelRequestPerPod: "10"
         SlimFaas/SubscribeEvents: "fibo-public"
+        SlimFaas/SubscribeStream: "Public:replica-check:BroadcastAll,Public:agent-responses:BroadcastAny"
         SlimFaas/MinActiveReplicas: "2"
         prometheus.io/path: /metrics
         prometheus.io/port: '5000'

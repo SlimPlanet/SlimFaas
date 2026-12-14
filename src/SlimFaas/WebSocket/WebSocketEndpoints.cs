@@ -398,7 +398,8 @@ public static class WebSocketEndpoints
             var state = await streams.ReadAsync(context.RequestAborted);
             var attempt = DurableStreamStore.Attempt(state, payload.ElementId);
             var definition = attempt is null ? null : DurableStreamStore.Definition(state, attempt.Stream);
-            if (attempt is null || definition is null || attempt.Function != connection.FunctionName || !streams.CanAccess(context, definition))
+            if (attempt is null || definition is null || attempt.Function != connection.FunctionName ||
+                attempt.Replica != connection.ConnectionId || !streams.CanAccess(context, definition))
             {
                 logger.LogAsyncCallbackForUnknownElementId(payload.ElementId);
                 return;

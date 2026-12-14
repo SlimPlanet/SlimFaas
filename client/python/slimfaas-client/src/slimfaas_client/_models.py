@@ -37,6 +37,12 @@ class MessageType(IntEnum):
 # Typed enums (replace magic strings)
 # ---------------------------------------------------------------------------
 
+class StreamDeliveryMode(str, Enum):
+    SINGLE = "Single"
+    BROADCAST_ANY = "BroadcastAny"
+    BROADCAST_ALL = "BroadcastAll"
+
+
 class FunctionVisibility(str, Enum):
     """Visibility of a function, event, or path."""
 
@@ -87,6 +93,7 @@ class SubscribeStreamConfig:
 
     name: str
     visibility: Optional[FunctionVisibility] = None
+    delivery_mode: StreamDeliveryMode = StreamDeliveryMode.SINGLE
 
 
 @dataclass
@@ -171,7 +178,8 @@ class SlimFaasClientConfig:
             "configuration": {
                 "dependsOn": self.depends_on,
                 "subscribeStreams": [
-                    {"name": s.name, **({"visibility": s.visibility.value} if s.visibility is not None else {})}
+                    {"name": s.name, **({"visibility": s.visibility.value} if s.visibility is not None else {}),
+                     **({"deliveryMode": s.delivery_mode.value} if s.delivery_mode != StreamDeliveryMode.SINGLE else {})}
                     for s in self.subscribe_streams
                 ],
                 "streamMaxAgeSeconds": self.stream_max_age_seconds,
@@ -249,6 +257,7 @@ class StreamMessage(AsyncRequest):
 
     stream_name: str
     message_id: str
+    delivery_mode: StreamDeliveryMode = StreamDeliveryMode.SINGLE
 
     @classmethod
     def from_payload(cls, payload: dict) -> "StreamMessage":
@@ -257,6 +266,7 @@ class StreamMessage(AsyncRequest):
             element_id=request.element_id, method=request.method, path=request.path,
             query=request.query, headers=request.headers, body=request.body,
             is_last_try=request.is_last_try, try_number=request.try_number,
+            delivery_mode=StreamDeliveryMode(payload.get("deliveryMode", "Single")),
             stream_name=payload["streamName"], message_id=payload["messageId"],
         )
 

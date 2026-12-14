@@ -448,6 +448,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
             ServiceName: function.Name)
         {
             Annotations = annotations,
+            Uid = podName + "-" + replica.StartedAt.UtcTicks.ToString(CultureInfo.InvariantCulture),
             RoutingKey = podName,
             EndpointUrl = function.DebugUri?.AbsoluteUri.TrimEnd('/'),
             StartFailureReason = replica.StartFailureReason,

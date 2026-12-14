@@ -5,7 +5,13 @@ catalog, passive history/body/subscription routes, explicit reservation/ACK,
 deletion guards and `/publish-stream/{stream}/{path}` append alias.
 All publication forms return `202 {"Stream":"...","MessageId":"..."}` with
 `Location` after durable commit, without waiting for recipients or ACKs.
-This replaces the previous `201` publication status, with unchanged receipt fields.
+Optional `SlimFaas-Idempotency-Key` replays a retained receipt. Forward
+`SlimFaas-Producer-Token` to bind a publication to a live async attempt.
+Conflicting replays and new writes from stale attempts return `409`.
+See [producer retries](streams.md#producer-retries-and-partial-results).
+`GET /data/streams/{stream}/messages/{messageId}/deliveries` lists visible
+replicas, individual states, retry details and the subscription outcome.
+It accepts `after` and `limit` and requires Stream management access.
 
 This inventory describes the routes registered by the SlimFaas runtime in this checkout. Use the [Guided Tour](guided-tour.md) for executable cURL examples and the [Bruno collection](https://slimfaas.dev/downloads/slimfaas-demo.zip) for ordered requests with assertions.
 

@@ -115,6 +115,7 @@ HTTP deliveries include:
 |---|---|
 | `SlimFaas-Element-Id` | Execution ID required for a callback |
 | `SlimFaas-Try-Number` | Zero-based attempt number |
+| `SlimFaas-Producer-Token` | Forward this private token when [publishing linked Stream messages](streams.md#producer-retries-and-partial-results) to reject stale attempts. Use a distinct `SlimFaas-Idempotency-Key` per output chunk. |
 | `Slimfaas-Last-Try` | Lowercase `true` or `false` |
 
 With `TimeoutRetries: [1, 2]`, the three possible deliveries have attempt

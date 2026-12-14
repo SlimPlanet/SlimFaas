@@ -76,6 +76,15 @@ SlimFaas coalesces repeated wake-up calls while a wake-up is already in progress
 
 ---
 
+### Stream deliveries
+
+Open **Streams** and select a Stream to see each subscription's delivery mode.
+Select a message to compare its function outcome with the state, attempt,
+last status and next retry of each replica. `BroadcastAny` can show an
+acknowledged message alongside running requests or pending callbacks.
+`Removed` indicates a disappeared replica. `Skipped` indicates a target that
+no longer needed dispatch after another replica succeeded.
+
 ## 4. Live Status Stream
 
 The UI connects to:

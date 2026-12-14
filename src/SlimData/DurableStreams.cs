@@ -7,7 +7,7 @@ using SlimData.Commands;
 
 namespace SlimData;
 
-public enum DurableStreamAction { Configure, Subscribe, Unsubscribe, Append, Reserve, AwaitCallback, Complete, Sweep, Delete }
+public enum DurableStreamAction { Configure, Subscribe, Unsubscribe, Append, Reserve, AwaitCallback, Complete, Sweep, Delete, Retire }
 
 [MemoryPackable]
 public sealed partial class DurableStreamDefinition
@@ -46,6 +46,8 @@ public sealed partial class DurableStreamSubscription
     public int? LastStatus { get; set; }
     public string FunctionVisibility { get; set; } = "Private";
     public string ConfigurationFingerprint { get; set; } = "";
+    public StreamDeliveryMode DeliveryMode { get; set; }
+    public StreamModeRange[]? PreviousModes { get; set; }
 }
 
 [MemoryPackable]
@@ -66,6 +68,10 @@ public sealed partial class DurableStreamDelivery
     public int TimeoutSeconds { get; set; } = 120;
     public int[] Retries { get; set; } = [];
     public int[] RetryStatuses { get; set; } = [];
+    public StreamDeliveryMode DeliveryMode { get; set; }
+    public string? TargetId { get; set; }
+    public StreamTarget[]? Targets { get; set; }
+    public long StartedTicks { get; set; }
 }
 
 [MemoryPackable]
@@ -94,6 +100,13 @@ public sealed partial class DurableStreamMutation
     public int TimeoutSeconds { get; set; } = 120;
     public int[] Retries { get; set; } = [];
     public int[] RetryStatuses { get; set; } = [];
+    public StreamDeliveryMode DeliveryMode { get; set; }
+    public string? TargetId { get; set; }
+    public string[]? TargetIds { get; set; }
+    public StreamPublication? Publication { get; set; }
+    public string? ExpectedGeneration { get; set; }
+    public bool WebSocket { get; set; }
+    public bool CreateOnAppend { get; set; }
 }
 
 [MemoryPackable]
@@ -104,12 +117,16 @@ public sealed partial class DurableStreamMutationResult
     public string? MessageId { get; set; }
     public DurableStreamDelivery? Delivery { get; set; }
     public bool Unchanged { get; set; }
+    public string? Outcome { get; set; }
+    public StreamDeliveryMode DeliveryMode { get; set; }
+    public int TargetCount { get; set; }
+    public int RemovedCount { get; set; }
 }
 
 public sealed record DurableStreamCounters(long Lag, long PendingCount, long WaitingForCallbackCount,
     long RetryScheduledCount, long FailedCount, long RunnableCount);
 
-public static class DurableStreamStore
+public static partial class DurableStreamStore
 {
     public const string DefinitionPrefix = "\0stream:definition:";
     private const string AttemptKey = "\0stream:attempts";
@@ -186,8 +203,8 @@ public static class DurableStreamStore
                 continue;
             pending++;
             if (delivery.State == "Failed") failed++;
-            if (delivery.State == "WaitingForCallback") waiting++;
-            if (delivery.State == "RetryScheduled") retry++;
+            if (delivery.State == "WaitingForCallback" || delivery.Targets?.Any(t => t.State == "WaitingForCallback") == true) waiting++;
+            if (delivery.State == "RetryScheduled" || delivery.Targets?.Any(t => t.State == "RetryScheduled") == true) retry++;
         }
         long lag = Math.Max(0, retained - acknowledged);
         return new(lag, pending, waiting, retry, failed, Math.Max(0, lag - failed));
@@ -293,18 +310,21 @@ public static class DurableStreamStore
 
     public static void Validate(DurableStreamMutation mutation)
     {
-        if (!Enum.IsDefined(mutation.Action) || !IsSafeName(mutation.Stream) ||
+        if (!Enum.IsDefined(mutation.DeliveryMode) || !Enum.IsDefined(mutation.Action) || !IsSafeName(mutation.Stream) ||
             mutation.NowTicks <= 0 || mutation.NowTicks > DateTime.MaxValue.Ticks ||
             mutation.MaxAgeSeconds <= 0 || mutation.MaxLength <= 0 ||
             mutation.Visibility is not ("Private" or "Public") || mutation.Value is null ||
             mutation.Value.Length > 15 * 1024 * 1024)
             throw new InvalidDataException("Invalid Stream mutation.");
-        if (mutation.Action is DurableStreamAction.Subscribe or DurableStreamAction.Unsubscribe or DurableStreamAction.Reserve &&
+        if (mutation.Action is DurableStreamAction.Subscribe or DurableStreamAction.Unsubscribe or DurableStreamAction.Reserve or DurableStreamAction.Retire &&
             !IsSafeName(mutation.Function))
             throw new InvalidDataException("Invalid Stream function.");
-        if (mutation.Action is DurableStreamAction.Configure or DurableStreamAction.Subscribe or DurableStreamAction.Reserve &&
+        if ((mutation.CreateOnAppend || mutation.Action is DurableStreamAction.Configure or DurableStreamAction.Subscribe or DurableStreamAction.Reserve) &&
             !IsSafeName(mutation.NewId))
             throw new InvalidDataException("Missing Stream generation or attempt identity.");
+        if (mutation.TargetIds is { } targets && (targets.Any(string.IsNullOrWhiteSpace) ||
+                targets.Distinct(StringComparer.Ordinal).Count() != targets.Length))
+            throw new InvalidDataException("Invalid Stream targets.");
         if (mutation.Action == DurableStreamAction.Reserve &&
             (mutation.MaximumParallel <= 0 || mutation.MaximumPerReplica <= 0 || mutation.TimeoutSeconds <= 0 ||
              string.IsNullOrEmpty(mutation.Owner) || string.IsNullOrEmpty(mutation.Replica) ||
@@ -315,6 +335,18 @@ public static class DurableStreamStore
     public static DurableStreamMutationResult Apply(DurableStreamMutation mutation, SlimDataState state)
     {
         Validate(mutation);
+        // All indexes, lease changes and the shared ACK become visible in one snapshot.
+        var snapshot = state.Capture();
+        var staged = new SlimDataState(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        var result = ApplyCore(mutation, staged);
+        var updated = staged.Capture();
+        if (updated.Hashsets != snapshot.Hashsets || updated.KeyValues != snapshot.KeyValues)
+            state.Replace(updated);
+        return result;
+    }
+
+    private static DurableStreamMutationResult ApplyCore(DurableStreamMutation mutation, SlimDataState state)
+    {
         var payload = state.CapturePayload();
         var definition = Definition(payload, mutation.Stream);
         if (mutation.Action == DurableStreamAction.Configure)
@@ -330,26 +362,32 @@ public static class DurableStreamStore
             Save(state, definition);
             return new() { Status = 201 };
         }
+        if (mutation.Action == DurableStreamAction.Append && mutation.CreateOnAppend)
+        {
+            // Check the producer and append in the same commit, including the first publication.
+            if (definition is not null && definition.Visibility != mutation.Visibility)
+                return Error(409, "Stream visibility changed.");
+            definition ??= new() { Name = mutation.Stream, Visibility = mutation.Visibility, Generation = mutation.NewId };
+        }
         if (definition is null)
             return Error(404, "Stream not found.");
+        if (mutation.ExpectedGeneration is not null && mutation.ExpectedGeneration != definition.Generation)
+            return Error(409, "Stream generation changed.");
         if (mutation.Action == DurableStreamAction.Delete)
         {
-            if (Subscriptions(payload, mutation.Stream).Any(subscription =>
-                Deliveries(payload, mutation.Stream, subscription.Function).Any(item => item.State is "Running" or "WaitingForCallback")))
+            if (ActiveAttempts(payload, mutation.Stream).Any())
                 return Error(409, "Stream has active deliveries.");
             foreach (var subscription in Subscriptions(payload, mutation.Stream))
             {
                 foreach (var delivery in AllDeliveries(payload, mutation.Stream, subscription.Function))
-                {
-                    Remove(state, AttemptKey, delivery.ElementId);
-                    Remove(state, ActiveAttemptKey, delivery.ElementId);
-                }
+                    ForgetAttempts(state, delivery);
                 state.Hashsets = state.Hashsets.Remove(DeliveriesKey(mutation.Stream, subscription.Function))
                     .Remove(PendingKey(mutation.Stream, subscription.Function))
                     .Remove(AcksKey(mutation.Stream, subscription.Generation));
             }
             state.Hashsets = state.Hashsets.Remove(MessagesKey(mutation.Stream)).Remove(BodiesKey(mutation.Stream))
-                .Remove(SubscriptionsKey(mutation.Stream));
+                .Remove(SubscriptionsKey(mutation.Stream)).Remove(PublicationsKey(mutation.Stream))
+                .Remove(ReceiptsKey(mutation.Stream));
             state.KeyValues = state.KeyValues.Remove(DefinitionKey(mutation.Stream));
             return new() { Status = 204 };
         }
@@ -369,7 +407,7 @@ public static class DurableStreamStore
                         active.ConfigurationFingerprint != mutation.ConfigurationFingerprint))
                     return Error(409, "Conflicting durable function registration.");
                 if (subscription is { Active: false } &&
-                    Deliveries(payload, mutation.Stream, mutation.Function).Any(item => item.State is "Running" or "WaitingForCallback"))
+                    ActiveAttempts(payload, mutation.Stream).Any(item => item.Function == mutation.Function))
                     return Error(409, "Previous subscription still has active deliveries.");
                 var capacity = new byte[8];
                 BinaryPrimitives.WriteInt32LittleEndian(capacity, mutation.MaximumParallel);
@@ -377,8 +415,9 @@ public static class DurableStreamStore
                 state.KeyValues = state.KeyValues.SetItem(CapacityKey(mutation.Function), capacity);
                 if (subscription?.Active == true)
                 {
-                    if (subscription.FunctionVisibility != mutation.FunctionVisibility)
+                    if (subscription.FunctionVisibility != mutation.FunctionVisibility || subscription.DeliveryMode != mutation.DeliveryMode)
                     {
+                        ChangeMode(subscription, mutation.DeliveryMode, definition);
                         subscription.FunctionVisibility = mutation.FunctionVisibility;
                         Put(state, SubscriptionsKey(mutation.Stream), subscription.Function, MemoryPackPayload.Serialize(subscription));
                         Save(state, definition);
@@ -388,7 +427,7 @@ public static class DurableStreamStore
                 if (subscription is not null)
                 {
                     foreach (var old in AllDeliveries(payload, mutation.Stream, mutation.Function))
-                        Remove(state, AttemptKey, old.ElementId);
+                        ForgetAttempts(state, old);
                     state.Hashsets = state.Hashsets.Remove(AcksKey(mutation.Stream, subscription.Generation))
                         .Remove(PendingKey(mutation.Stream, mutation.Function))
                         .Remove(DeliveriesKey(mutation.Stream, mutation.Function));
@@ -397,7 +436,8 @@ public static class DurableStreamStore
                 {
                     Function = mutation.Function, Generation = mutation.NewId, StartSequence = definition.Tail,
                     AcknowledgedThrough = definition.Tail, NextSequence = definition.Tail + 1,
-                    FunctionVisibility = mutation.FunctionVisibility, ConfigurationFingerprint = mutation.ConfigurationFingerprint
+                    FunctionVisibility = mutation.FunctionVisibility, ConfigurationFingerprint = mutation.ConfigurationFingerprint,
+                    DeliveryMode = mutation.DeliveryMode
                 };
             }
             Put(state, SubscriptionsKey(mutation.Stream), mutation.Function, MemoryPackPayload.Serialize(subscription));
@@ -406,6 +446,13 @@ public static class DurableStreamStore
         }
         if (mutation.Action == DurableStreamAction.Append)
         {
+            if (mutation.Publication is { } publication)
+            {
+                if (publication.Key is not null && AgeExpired(payload, definition, mutation.NowTicks) &&
+                    Sweep(state, definition, mutation.NowTicks)) Save(state, definition);
+                var existing = CheckPublication(state.CapturePayload(), mutation.Stream, publication, mutation.NowTicks);
+                if (existing is not null) return existing;
+            }
             long sequence = checked(definition.Tail + 1);
             var message = new DurableStreamMessage
             {
@@ -414,6 +461,8 @@ public static class DurableStreamStore
             };
             Put(state, MessagesKey(mutation.Stream), message.Id, MemoryPackPayload.Serialize(message));
             Put(state, BodiesKey(mutation.Stream), message.Id, mutation.Value);
+            if (mutation.Publication is { } accepted)
+                SavePublication(state, mutation.Stream, message.Id, accepted);
             definition.Tail = sequence;
             Sweep(state, definition, mutation.NowTicks);
             Save(state, definition);
@@ -433,38 +482,12 @@ public static class DurableStreamStore
             var subscription = Subscription(payload, mutation.Stream, mutation.Function);
             if (subscription?.Active != true)
                 return Error(404, "Subscription not found.");
-            var running = ReservationRunning(payload, mutation.Function, mutation.Replica, mutation.NowTicks);
-            if (running.Total >= mutation.MaximumParallel || running.Replica >= mutation.MaximumPerReplica)
-                return new() { Status = 204 };
-            var due = Deliveries(payload, mutation.Stream, mutation.Function)
-                .Where(item => item.State == "RetryScheduled" && item.RetryAtTicks <= mutation.NowTicks)
-                .OrderBy(item => item.MessageId, StringComparer.Ordinal).FirstOrDefault();
-            long next = Math.Max(definition.Earliest, subscription.NextSequence);
-            if (due is not null || next <= definition.Tail)
-            {
-                string id = due?.MessageId ?? Id(definition, next);
-                var previous = due;
-                var delivery = new DurableStreamDelivery
-                {
-                    Stream = mutation.Stream, Function = mutation.Function, MessageId = id,
-                    SubscriptionGeneration = subscription.Generation, ElementId = mutation.NewId,
-                    Owner = mutation.Owner, Replica = mutation.Replica, Attempt = (previous?.Attempt ?? 0) + 1,
-                    DeadlineTicks = Deadline(mutation.NowTicks, mutation.TimeoutSeconds),
-                    TimeoutSeconds = mutation.TimeoutSeconds, Retries = mutation.Retries, RetryStatuses = mutation.RetryStatuses
-                };
-                if (previous is not null)
-                    Remove(state, AttemptKey, previous.ElementId);
-                else
-                {
-                    subscription.NextSequence = next + 1;
-                    Put(state, SubscriptionsKey(mutation.Stream), subscription.Function, MemoryPackPayload.Serialize(subscription));
-                }
-                SaveDelivery(state, delivery);
-                Save(state, definition);
-                return new() { Delivery = delivery, MessageId = id };
-            }
-            return new() { Status = 204 };
+            return Reserve(state, definition, subscription, mutation);
         }
+        if (AgeExpired(payload, definition, mutation.NowTicks) && Sweep(state, definition, mutation.NowTicks))
+            Save(state, definition);
+        if (mutation.Action == DurableStreamAction.Retire)
+            return Retire(state, definition, mutation);
         var attempt = Attempt(state.CapturePayload(), mutation.ElementId);
         if (attempt is null || attempt.Stream != mutation.Stream ||
             (!string.IsNullOrEmpty(mutation.Function) && attempt.Function != mutation.Function))
@@ -472,6 +495,9 @@ public static class DurableStreamStore
         var current = Subscription(state.CapturePayload(), mutation.Stream, attempt.Function);
         if (current?.Generation != attempt.SubscriptionGeneration)
             return Error(409, "Stale subscription.");
+        if (attempt.DeliveryMode != StreamDeliveryMode.Single)
+            return CompleteTarget(state, definition, current, attempt,
+                mutation.Action == DurableStreamAction.AwaitCallback ? 202 : mutation.StatusCode, mutation.NowTicks);
         if (attempt.State == "Acknowledged")
             return new() { Unchanged = true };
         if (Message(state.CapturePayload(), mutation.Stream, attempt.MessageId) is null)
@@ -501,21 +527,14 @@ public static class DurableStreamStore
             attempt.State = "Acknowledged";
             attempt.LastStatus = mutation.StatusCode;
             SaveDelivery(state, attempt);
-            Put(state, AcksKey(mutation.Stream, current.Generation), attempt.MessageId, [1]);
-            var message = Message(state.CapturePayload(), mutation.Stream, attempt.MessageId);
-            if (message is not null)
-                current.LastAcknowledged = Math.Max(current.LastAcknowledged, message.Sequence);
-            var acks = Hash(state.CapturePayload(), AcksKey(mutation.Stream, current.Generation));
-            while (current.AcknowledgedThrough < definition.Tail && acks.ContainsKey(Id(definition, current.AcknowledgedThrough + 1)))
-                current.AcknowledgedThrough++;
-            Put(state, SubscriptionsKey(mutation.Stream), current.Function, MemoryPackPayload.Serialize(current));
+            Acknowledge(state, definition, current, attempt.MessageId);
         }
         else
             Fail(state, attempt, mutation.StatusCode, mutation.NowTicks);
         current.LastStatus = mutation.StatusCode;
         Put(state, SubscriptionsKey(mutation.Stream), current.Function, MemoryPackPayload.Serialize(current));
         Save(state, definition);
-        return new();
+        return new() { Outcome = attempt.State };
     }
 
     private static long Deadline(long now, int seconds) =>
@@ -525,15 +544,21 @@ public static class DurableStreamStore
     {
         byte[] value = MemoryPackPayload.Serialize(delivery);
         Put(state, DeliveriesKey(delivery.Stream, delivery.Function), delivery.MessageId, value);
+        if (delivery.Targets is null)
+            SaveAttempt(state, delivery, value);
+        if (delivery.State == "Acknowledged")
+            Remove(state, PendingKey(delivery.Stream, delivery.Function), delivery.MessageId);
+        else
+            Put(state, PendingKey(delivery.Stream, delivery.Function), delivery.MessageId, value);
+    }
+
+    private static void SaveAttempt(SlimDataState state, DurableStreamDelivery delivery, byte[] value)
+    {
         Put(state, AttemptKey, delivery.ElementId, value);
         if (delivery.State is "Running" or "WaitingForCallback")
             Put(state, ActiveAttemptKey, delivery.ElementId, value);
         else
             Remove(state, ActiveAttemptKey, delivery.ElementId);
-        if (delivery.State == "Acknowledged")
-            Remove(state, PendingKey(delivery.Stream, delivery.Function), delivery.MessageId);
-        else
-            Put(state, PendingKey(delivery.Stream, delivery.Function), delivery.MessageId, value);
     }
     private static void Fail(SlimDataState state, DurableStreamDelivery delivery, int status, long now)
     {
@@ -543,13 +568,26 @@ public static class DurableStreamStore
         delivery.RetryAtTicks = retry ? Deadline(now, delivery.Retries[delivery.Attempt - 1]) : 0;
         SaveDelivery(state, delivery);
     }
+    internal static bool AgeExpired(SlimDataPayload payload, DurableStreamDefinition definition, long now) =>
+        definition.Earliest <= definition.Tail &&
+        Message(payload, definition.Name, Id(definition, definition.Earliest))?.AppendedAtTicks <=
+        now - definition.MaxAgeSeconds * TimeSpan.TicksPerSecond;
+
     private static bool Sweep(SlimDataState state, DurableStreamDefinition definition, long now)
     {
         bool changed = false;
+        foreach (var attempt in ActiveAttempts(state.CapturePayload(), definition.Name)
+                     .Where(item => item.DeliveryMode != StreamDeliveryMode.Single && item.DeadlineTicks <= now))
+        {
+            var subscription = Subscription(state.CapturePayload(), definition.Name, attempt.Function)!;
+            CompleteTarget(state, definition, subscription, attempt, 504, now);
+            changed = true;
+        }
         foreach (var subscription in Subscriptions(state.CapturePayload(), definition.Name).ToArray())
         {
             foreach (var delivery in Deliveries(state.CapturePayload(), definition.Name, subscription.Function).ToArray())
             {
+                if (delivery.Targets is not null) continue;
                 if (delivery.State is "Running" or "WaitingForCallback" && delivery.DeadlineTicks <= now)
                 {
                     Fail(state, delivery, 504, now);
@@ -582,13 +620,14 @@ public static class DurableStreamStore
                 }
                 Remove(state, AcksKey(definition.Name, subscription.Generation), id);
                 var delivery = Decode<DurableStreamDelivery>(Hash(state.CapturePayload(), DeliveriesKey(definition.Name, subscription.Function)).GetValueOrDefault(id));
-                if (delivery is not null && delivery.State is not ("Running" or "WaitingForCallback"))
+                if (delivery is not null && (delivery.Targets is not null || delivery.State is not ("Running" or "WaitingForCallback")))
                 {
-                    Remove(state, AttemptKey, delivery.ElementId);
+                    ForgetAttempts(state, delivery);
                     Remove(state, PendingKey(definition.Name, subscription.Function), id);
                     Remove(state, DeliveriesKey(definition.Name, subscription.Function), id);
                 }
             }
+            ForgetPublication(state, definition.Name, id);
             Remove(state, MessagesKey(definition.Name), id);
             Remove(state, BodiesKey(definition.Name), id);
             definition.Earliest++;

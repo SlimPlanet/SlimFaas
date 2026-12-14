@@ -410,6 +410,9 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
     DeploymentsInformations previousDeployments)
 {
     await EnsureStartupCleanupOnceAsync();
+    long observedAt = DateTime.UtcNow.Ticks;
+    var present = new HashSet<string>(StringComparer.Ordinal);
+    bool complete = true;
     // 1) On récupère TOUTES les fonctions (incluant les templates !) pour ne pas perdre les déploiements à 0
     List<ContainerSummary> containers = await ListContainersByLabelsAsync(
         new Dictionary<string, string?> { [Function] = null, [NamespaceLabel] = kubeNamespace }, true);
@@ -460,7 +463,11 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
         foreach (ContainerSummary c in runningNonTemplate)
         {
             InspectContainerResponse? insp = await TryInspectContainerAsync(c.ID);
-            if (insp is null) continue;
+            if (insp is null)
+            {
+                complete = false;
+                continue;
+            }
 
             string? name = TrimSlash(insp.Name) ??
                            (c.Names?.FirstOrDefault() is string n ? TrimSlash(n) : c.ID[..12]);
@@ -487,8 +494,10 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
                 insp.Created?.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture) ?? DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture)
             )
             {
+                Uid = c.ID + "-" + insp.State?.StartedAt?.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
                 Annotations = insp.Config?.Labels ?? c.Labels
             });
+            present.Add(pods[^1].Uid!);
         }
 
         allPods.AddRange(pods);
@@ -576,7 +585,11 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
     SlimFaasDeploymentInformation slimfaasInfo = new(slimFaasPods.Count, slimFaasPods);
     allPods.AddRange(slimFaasPods);
 
-    return new DeploymentsInformations(deployments, slimfaasInfo, allPods);
+    return new DeploymentsInformations(deployments, slimfaasInfo, allPods)
+    {
+        ObservedAtTicks = complete ? observedAt : 0,
+        PresentReplicaIds = present
+    };
 }
 
 public Task<SlimFaasJobConfiguration?> ListJobsConfigurationAsync(string kubeNamespace)

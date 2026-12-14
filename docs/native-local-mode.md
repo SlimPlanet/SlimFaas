@@ -30,7 +30,9 @@ The repository contains a complete [`slimfaas.local.yaml`](../slimfaas.local.yam
 demo.
 
 The base demo includes DLQ capture for `fibonacci1` and two `orders` Stream
-subscriptions. Follow the [DLQ exercise](async-functions.md#native-local-exercise)
+subscriptions. `fibonacci3` uses `Public:replica-check:BroadcastAll` and
+`Public:agent-responses:BroadcastAny` to demonstrate both modes on two local processes.
+Try [broadcast delivery](guided-tour.md#broadcast-to-two-ready-replicas), the [DLQ exercise](async-functions.md#native-local-exercise)
 or the complete [Guided Tour](guided-tour.md).
 
 Native local mode enables the DLQ dashboard and Public DLQ management by default,

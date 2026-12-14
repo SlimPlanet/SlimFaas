@@ -212,6 +212,7 @@ services:
       <<: *demo-labels
       app: fibonacci3
       SlimFaas/SubscribeEvents: fibo-public
+      SlimFaas/SubscribeStream: "Public:replica-check:BroadcastAll,Public:agent-responses:BroadcastAny"
       SlimFaas/MinActiveReplicas: "2"
 
   fibonacci4:

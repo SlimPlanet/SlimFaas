@@ -16,14 +16,19 @@ owners after a same-name recreation. Prefix matching is not used for routing.
 [Durable Streams](streams.md) persist definitions, subscriptions, message bodies,
 attempt leases, ACKs and retention gaps through the unified SlimData Raft batch
 path. HTTP dispatch is leader-owned; WebSocket-owning nodes reserve through the
-same shared state. SLDC/6 adds atomic file-admission commands to the WebSocket directory contract; stored
-producer receipts from earlier formats remain readable. SlimData payloads use
+same shared state. SLDC/7 adds per-subscription delivery modes, target state
+and optional publication receipts. One committed broadcast stores one body.
+Each target gets a separate execution lease. The first successful BroadcastAny
+ACK closes the logical delivery while concurrent leases remain active.
+BroadcastAll removes disappeared replicas from its initial set, retaining
+at least one required success. Older subscriptions default to Single.
+Stored producer receipts from earlier formats remain readable. SlimData payloads use
 generated MemoryPack readers and writers directly, without changing the wire
 format. Readers rent their own temporary state and avoid a partially published
 root formatter during concurrent startup/WAL replay. Unexpected runtime decoding
 or validation exceptions propagate; only known structural/serialization errors
 are classified as incompatible batch payloads. API payloads use
-source-generated JSON. Upgrade all Raft nodes together: mixed SLDC/5 and SLDC/6
+source-generated JSON. Upgrade all Raft nodes together: mixed SLDC/6 and SLDC/7
 clusters are deliberately not ready.
 
 The file-admission state machine stores a pending pin before file publication.

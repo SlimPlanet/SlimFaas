@@ -75,8 +75,7 @@ static async Task RunWebSocketModeAsync(string[] remainingArgs)
     {
         foreach (var token in envStreams.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            var (name, visibility) = ParseSubscription(token);
-            subscribeStreams.Add(new SubscribeStreamConfig { Name = name, Visibility = visibility });
+            subscribeStreams.Add(ParseStream(token));
         }
     }
 
@@ -102,8 +101,7 @@ static async Task RunWebSocketModeAsync(string[] remainingArgs)
                 }
             case "--subscribe-stream" when idx + 1 < remainingArgs.Length:
                 {
-                    var (name, visibility) = ParseSubscription(remainingArgs[++idx]);
-                    subscribeStreams.Add(new SubscribeStreamConfig { Name = name, Visibility = visibility });
+                    subscribeStreams.Add(ParseStream(remainingArgs[++idx]));
                     break;
                 }
         }
@@ -382,6 +380,14 @@ static async Task RunWebSocketModeAsync(string[] remainingArgs)
 // ─────────────────────────────────────────────────────────────────────────────
 // Algorithme Fibonacci
 // ─────────────────────────────────────────────────────────────────────────────
+
+static SubscribeStreamConfig ParseStream(string token)
+{
+    var (name, visibility) = ParseSubscription(token);
+    var parts = name.Split(':', 2, StringSplitOptions.TrimEntries);
+    return new() { Name = parts[0], Visibility = visibility,
+        DeliveryMode = parts.Length == 1 ? StreamDeliveryMode.Single : Enum.Parse<StreamDeliveryMode>(parts[1], true) };
+}
 
 static (string Name, FunctionVisibility? Visibility) ParseSubscription(string token)
 {

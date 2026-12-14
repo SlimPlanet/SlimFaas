@@ -280,6 +280,7 @@ public class SlimQueuesWorker(
                 string.Equals(header.Key, SlimfaasElementId, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(header.Key, SlimfaasTryNumber, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(header.Key, SlimfaasLastTry, StringComparison.OrdinalIgnoreCase));
+            Streams.StreamPublisher.AttachToken(customRequest, message);
             customRequest.Headers.Add(new CustomHeader(SlimfaasElementId, [message.Id]));
             customRequest.Headers.Add(new CustomHeader(
                 SlimfaasLastTry,

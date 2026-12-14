@@ -230,7 +230,7 @@ export function eventPath(topology: Topology, event: NetworkActivityEvent): stri
     const destination = (event.TargetPod && topology.pods.get(`${event.Target}/${event.TargetPod}`)) || topology.actors.get(event.Target);
     path = event.Type === 'stream_append' ? [source, slim, stream] :
       event.Type === 'stream_delivery' ? destination ? [stream, destination] : [] :
-      event.Type === 'stream_ack' ? [source, stream] : [];
+      isStreamAck(event) ? [source, stream] : [];
   }
   else if (event.Type === 'dead_lettered' || event.Type === 'dead_letter_requeued') path = [queue];
   else if (['dead_letter_deleted', 'dead_letter_expired', 'dead_letter_evicted'].includes(event.Type)) path = [];
@@ -246,12 +246,16 @@ export function eventPath(topology: Topology, event: NetworkActivityEvent): stri
   return path.filter((id, i) => topology.byId.has(id) && (i === 0 || id !== path[i - 1]));
 }
 
+export function isStreamAck(event: NetworkActivityEvent): boolean {
+  return event.Type === 'stream_ack' || event.Type === 'stream_target_ack';
+}
+
 export function selectedEvent(topology: Topology, event: NetworkActivityEvent, selected: string | null): boolean {
   if (!selected) return true;
   if (event.Type.startsWith('dead_letter') &&
     (selected === nodeId('queue', event.QueueName ?? '') || selected === nodeId('function', event.QueueName ?? ''))) return true;
   if (event.StreamName) {
-    const fn = event.StreamFunction ?? (event.Type === 'stream_delivery' ? event.Target : event.Type === 'stream_ack' ? event.Source : null);
+    const fn = event.StreamFunction ?? (event.Type === 'stream_delivery' ? event.Target : isStreamAck(event) ? event.Source : null);
     if (selected === nodeId('stream', event.StreamName) || fn && selected === nodeId('function', fn) ||
       event.Type === 'stream_delivery' && !!event.TargetPod && selected === topology.pods.get(`${event.Target}/${event.TargetPod}`)) return true;
   }

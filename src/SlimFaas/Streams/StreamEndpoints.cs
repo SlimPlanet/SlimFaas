@@ -27,6 +27,7 @@ public static class StreamEndpoints
         group.MapGet("/{stream}/messages", Messages);
         group.MapGet("/{stream}/messages/{messageId}", Message);
         group.MapGet("/{stream}/messages/{messageId}/body", Body);
+        group.MapGet("/{stream}/messages/{messageId}/deliveries", Deliveries);
         group.MapGet("/{stream}/functions", Functions);
         group.MapGet("/{stream}/functions/{function}", Function);
         group.MapPost("/{stream}/functions/{function}", Subscribe);
@@ -49,7 +50,7 @@ public static class StreamEndpoints
     }
     private static string EncodeCursor(string scope, string key) =>
         Convert.ToBase64String(Encoding.UTF8.GetBytes(scope + "\n" + key));
-    private static bool Cursor(HttpContext context, string scope, out string? key)
+    private static bool Cursor(HttpContext context, string scope, out string? key, bool delivery = false)
     {
         key = null;
         string raw = context.Request.Query["after"].ToString();
@@ -60,7 +61,8 @@ public static class StreamEndpoints
             string value = new UTF8Encoding(false, true).GetString(Convert.FromBase64String(raw));
             if (!value.StartsWith(scope + "\n", StringComparison.Ordinal)) return false;
             key = value[(scope.Length + 1)..];
-            return DurableStreamStore.IsSafeName(key);
+            return delivery ? key.Length is > 0 and <= 540 && key.All(c => char.IsAsciiHexDigit(c) || c == '-')
+                : DurableStreamStore.IsSafeName(key);
         }
         catch (Exception exception) when (exception is FormatException or DecoderFallbackException) { return false; }
     }
@@ -80,19 +82,12 @@ public static class StreamEndpoints
     {
         if (!DurableStreamStore.IsSafeName(stream))
             return Error(400, "Invalid Stream name.");
+        if (!StreamPublisher.TryParse(context.Request.Headers, out var publication))
+            return Error(400, "Invalid Stream publication headers.");
         var payload = await service.ReadAsync(cancellationToken);
         var definition = DurableStreamStore.Definition(payload, stream);
-        if (definition is null)
-        {
-            var candidate = new DurableStreamDefinition { Name = stream, Visibility = options.Value.DefaultVisibility.ToString() };
-            if (!service.CanAccess(context, candidate)) return TypedResults.NotFound();
-            var created = await service.MutateAsync(new()
-            {
-                Action = DurableStreamAction.Configure, Stream = stream, Visibility = candidate.Visibility
-            }, cancellationToken);
-            if (created.Status >= 400) return Error(created.Status, created.Error!);
-        }
-        else if (!service.CanAccess(context, definition)) return TypedResults.NotFound();
+        var policy = definition ?? new DurableStreamDefinition { Name = stream, Visibility = options.Value.DefaultVisibility.ToString() };
+        if (!service.CanAccess(context, policy)) return TypedResults.NotFound();
         if (context.Request.ContentLength > MaximumBodyBytes)
             return Error(413, "Stream bodies are limited to 14 MiB. Reference a Data File for larger payloads.");
         using var buffer = new MemoryStream();
@@ -111,8 +106,11 @@ public static class StreamEndpoints
         List<CustomHeader> headers = ProxyHeaders.Capture(context.Request.Headers);
         var request = new CustomRequest(headers, buffer.ToArray(), "", "/" + (functionPath ?? "").TrimStart('/'),
             "POST", context.Request.QueryString.ToUriComponent());
+        if (publication is not null) StreamPublisher.Prepare(request, publication);
         var result = await service.MutateAsync(new()
         {
+            Publication = publication, ExpectedGeneration = definition?.Generation,
+            CreateOnAppend = definition is null, Visibility = policy.Visibility,
             Action = DurableStreamAction.Append, Stream = stream, Value = MemoryPackSerializer.Serialize(request),
             ContentType = context.Request.ContentType ?? "application/octet-stream", BodyLength = buffer.Length
         }, cancellationToken);
@@ -177,6 +175,51 @@ public static class StreamEndpoints
         return message is null ? Error(410, "Message is unavailable or has left retention.") :
             TypedResults.Json(ToMetadata(message, definition.Revision), StreamJsonContext.Default.StreamMessageMetadata);
     }
+    private static async Task<IResult> Deliveries(string stream, string messageId, HttpContext context,
+        IStreamService service, CancellationToken cancellationToken)
+    {
+        var (payload, definition) = await Read(stream, context, service, cancellationToken);
+        if (definition is null) return TypedResults.NotFound();
+        var message = DurableStreamStore.Message(payload, stream, messageId);
+        if (message is null) return Error(410, "Message is unavailable or has left retention.");
+        string scope = stream + ":" + messageId;
+        if (!Paging(context, out int limit) || !Cursor(context, scope, out string? after, delivery: true))
+            return Error(400, "Invalid pagination.");
+        var rows = DurableStreamStore.Subscriptions(payload, stream)
+            .Where(s => s.StartSequence < message.Sequence && service.CanObserveFunction(context, s.Function))
+            .OrderBy(s => s.Function, StringComparer.Ordinal)
+            .SelectMany(s => Project(s, DurableStreamStore.Delivery(payload, stream, s.Function, messageId), message.Sequence))
+            .Where(row => after is null || string.CompareOrdinal(row.Cursor, after) > 0)
+            .Take(limit + 1).ToArray();
+        return TypedResults.Json(new StreamPage<StreamDeliverySummary>(rows.Take(limit).ToArray(),
+            rows.Length > limit ? EncodeCursor(scope, rows[limit - 1].Cursor) : null, DateTimeOffset.UtcNow, definition.Revision),
+            StreamJsonContext.Default.StreamPageStreamDeliverySummary);
+    }
+
+    private static IEnumerable<StreamDeliverySummary> Project(DurableStreamSubscription subscription,
+        DurableStreamDelivery? delivery, long sequence)
+    {
+        var mode = delivery?.DeliveryMode ?? subscription.PreviousModes?.FirstOrDefault(r => r.Through >= sequence)?.Mode ??
+            subscription.DeliveryMode;
+        string key = Convert.ToHexString(Encoding.UTF8.GetBytes(subscription.Function)) + "-";
+        string outcome = delivery?.State ?? "Pending";
+        if (delivery?.Targets is not { } targets)
+        {
+            yield return new(subscription.Function, mode.ToString(), outcome, StatusStreamPrivacy.ProtectAddress(delivery?.Replica), outcome,
+                delivery?.Attempt ?? 0, delivery?.LastStatus ?? 0, RetryTime(delivery?.RetryAtTicks ?? 0), key);
+            yield break;
+        }
+        for (int i = 0; i < targets.Length; i++)
+        {
+            var target = targets[i];
+            yield return new(subscription.Function, mode.ToString(), outcome, StatusStreamPrivacy.ProtectAddress(target.Id), target.State, target.Attempt,
+                target.LastStatus, RetryTime(Math.Max(delivery.RetryAtTicks, target.RetryAtTicks)),
+                key + i.ToString("D10", CultureInfo.InvariantCulture));
+        }
+    }
+
+    private static DateTimeOffset? RetryTime(long ticks) => ticks == 0 ? null : StreamService.Time(ticks);
+
     private static async Task<IResult> Body(string stream, string messageId, HttpContext context,
         IStreamService service, CancellationToken cancellationToken)
     {

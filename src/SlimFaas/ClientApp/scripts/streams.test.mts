@@ -1,9 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { streamPath, streamLink, isStreamSummary, isStreamFunction, newerStreamObservation, reconcileStreamCatalog } from '../src/lib/streams.ts';
+import { isStreamDelivery, streamPath, streamLink, isStreamSummary, isStreamFunction, newerStreamObservation, reconcileStreamCatalog } from '../src/lib/streams.ts';
 import { buildTopology, eventPath, observedFunctions } from '../src/lib/topology.ts';
 import { TrafficPlayback } from '../src/lib/traffic.ts';
 
+test('Delivery details distinguish the logical outcome from live replica state', () => {
+  const row = { Function: 'worker', DeliveryMode: 'BroadcastAny', Outcome: 'Acknowledged', State: 'WaitingForCallback',
+    Replica: 'a', Attempt: 1, LastStatus: 202, RetryAt: null };
+  assert.ok(isStreamDelivery(row));
+  assert.equal(isStreamDelivery({ ...row, DeliveryMode: 'unknown' }), false);
+  assert.equal(isStreamDelivery({ ...row, Attempt: '1' }), false);
+});
 test('Stream routes encode resource segments and guards reject incomplete counters', () => {
   assert.equal(streamPath('a/b'), '/data/streams/a%2Fb');
   assert.equal(streamLink('a/b', 'messages', 'x?y'), '#/streams/a%2Fb/messages/x%3Fy');
@@ -42,6 +49,9 @@ test('Stream actors are not queues or fallback functions; ACK never deletes reta
   assert.deepEqual(eventPath(topology, event), ['slimfaas:slimfaas', 'stream:orders']);
   const playback = new TrafficPlayback();
   assert.equal(playback.visualKind(event), 'reply');
+  const partial = { ...event, Type: 'stream_target_ack' };
+  assert.equal(playback.visualKind(partial), 'reply');
+  assert.deepEqual(eventPath(topology, partial), eventPath(topology, event));
   for (const type of ['stream_waiting', 'stream_retry', 'stream_failed', 'stream_retention', 'stream_deleted'])
     assert.equal(playback.visualKind({ ...event, Type: type }), null);
 });

@@ -556,6 +556,44 @@ returns the receipt without waiting for either function. Continue with
 [the WebSocket job](#10-run-an-independent-websocket-job) to use the same
 Stream contract over an outbound consumer connection.
 
+### Broadcast to two ready replicas
+
+The fifth request in **Tour / 09 Streams** sends a single publication to both
+ready replicas of `fibonacci3`. For a shell run, set `BASE_URL` to your demo
+URL and use Bash, curl and jq. Waking the function first makes both replicas
+eligible for the initial target set.
+
+```bash
+(
+  set -euo pipefail
+  wait_for() {
+    for _ in {1..90}; do
+      if curl -fsS --max-time 5 "$BASE_URL$1" | jq -e "$2"; then return 0; fi
+      sleep 1
+    done
+    return 1
+  }
+  curl -fsS "$BASE_URL/function/fibonacci3/hello/broadcast"
+  wait_for /status-function/fibonacci3 '.NumberReady == 2'
+  for stream in replica-check agent-responses; do
+    wait_for "/data/streams/$stream/functions/fibonacci3" '.Active'
+    id=$(curl -fsS "$BASE_URL/publish-stream/$stream/compute" \
+      -H 'Content-Type: application/json' --data '{"iterations":1}' | jq -er .MessageId)
+    required=1
+    if [[ $stream == replica-check ]]; then required=2; fi
+    wait_for "/data/streams/$stream/messages/$id/deliveries" \
+      ".Items | select(length == 2 and all(.[]; .Outcome == \"Acknowledged\")
+        and ([.[] | select(.State == \"Acknowledged\")] | length >= $required))"
+  done
+)
+```
+
+In **Streams**, open each returned message. `replica-check` uses `BroadcastAll`
+so both replicas should acknowledge it. `agent-responses` uses `BroadcastAny`
+so the first success completes the function's work. The other target may still
+be running, may finish independently or may be skipped. See [delivery modes](streams.md#delivery-modes)
+for retries, callbacks and replica replacement.
+
 ## 10. Run an independent WebSocket job
 
 The base native, bundled, Compose and Kubernetes demos include **fibonacci-ws**,
