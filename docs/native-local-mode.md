@@ -44,7 +44,7 @@ local defaults. Production runtime visibility defaults remain unchanged.
 
 ### Run the demo from a Git clone
 
-With the .NET 11 SDK (`11.0.100` or later), Node.js 26 or later, and npm installed, clone the repository and
+With the .NET 11 SDK (`11.0.101` or later), Node.js 26 or later, and npm installed, clone the repository and
 start the demo directly from its root:
 
 ```bash

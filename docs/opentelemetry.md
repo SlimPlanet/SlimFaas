@@ -19,6 +19,15 @@ replication, and node-local persistence-failure counter semantics.
 * **Minimal configuration** via `appsettings.json` or environment variables
 * **Production-ready** with configurable endpoints and service names
 
+### Try Jaeger with Docker Compose
+
+Run `docker compose up -d jaeger` from the repository root. The demo uses
+Jaeger 2 with OTLP enabled on ports 4317 (gRPC) and 4318 (HTTP).
+Use `http://localhost:4317` for a host process or `http://jaeger:4317`
+for SlimFaas on the Compose network. Open the [Jaeger UI](http://localhost:16686)
+to inspect traces. Scripts that list services should use `/api/v3/services`
+when upgrading from Jaeger 1.
+
 ---
 
 ## 📖 Configuration Parameters

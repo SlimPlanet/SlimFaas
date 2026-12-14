@@ -43,8 +43,8 @@ jobs:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          version: v0.38.0
-          driver-opts: image=moby/buildkit:v0.34.0
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2
       - run: mkdir -p artifacts/release
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

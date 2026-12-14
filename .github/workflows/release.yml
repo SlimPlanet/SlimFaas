@@ -179,9 +179,9 @@ jobs:
         with:
           version: ${{ env.RELEASE_VERSION }}
           source_sha: ${{ env.RELEASE_SHA }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.13.1'
+          node-version: '26.15.0'
           registry-url: https://registry.npmjs.org
       - run: npm install --global --ignore-scripts npm@12.2.3
       - id: existing
@@ -214,7 +214,7 @@ jobs:
           global-json-file: global.json
       - id: existing
         run: python3 .bin/release.py registry-status
-      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+      - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         id: login
         with:
           user: ${{ vars.NUGET_USER }}
@@ -298,9 +298,9 @@ jobs:
           from-release: 'true'
           version: ${{ env.RELEASE_VERSION }}
           source_sha: ${{ env.RELEASE_SHA }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.13.1'
+          node-version: '26.15.0'
           registry-url: https://registry.npmjs.org
       - run: npm install --global --ignore-scripts npm@12.2.3
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0

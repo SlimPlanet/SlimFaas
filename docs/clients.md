@@ -99,7 +99,7 @@ runtime must upgrade before taking this client version. Registration payloads,
 HTTP routes, WebSocket messages and sync streaming contracts remain compatible.
 
 The Python client supports **Python 3.10 or later**. It uses `websockets>=16.1.1,<17`
-because websockets 17 requires Python 3.11. Development dependencies retain
+on Python 3.10 and `websockets>=17.4,<18` on Python 3.11 and later. Development dependencies retain
 `pygments==2.19.2` until a newer distribution passes the repository's FOSSA policy.
 
 ## A worker connects to SlimFaas

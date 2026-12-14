@@ -47,6 +47,10 @@ and deletion; do not expose this demo to untrusted users.
 
 ## Deploy the demo
 
+The MySQL demo uses MySQL 8.4 LTS. If you reuse a volume from the MySQL 8.0
+demo, back it up and review the [MySQL upgrade prerequisites](https://dev.mysql.com/doc/refman/8.4/en/upgrade-prerequisites.html)
+before applying the StatefulSet.
+
 ```bash
 kubectl apply -f demo/service-account-slimfaas.yml
 kubectl apply -f demo/deployment-slimfaas.yml

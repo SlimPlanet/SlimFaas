@@ -5,7 +5,7 @@ set -euo pipefail
 context=${1:?Usage: kubernetes-access-tour.sh CONTEXT NAMESPACE}
 namespace=${2:?Usage: kubernetes-access-tour.sh CONTEXT NAMESPACE}
 k=(kubectl --context "$context")
-probe_image=${CURL_IMAGE:-curlimages/curl:8.17.0}
+probe_image=${CURL_IMAGE:-curlimages/curl:8.24.0}
 
 outsider=$("${k[@]}" create -f - -o jsonpath='{.metadata.name}' <<'YAML'
 apiVersion: v1

@@ -105,7 +105,7 @@ uses the same dedicated access policy rather than the public metric registry.
 
 ## Container build dependencies
 
-Dockerfiles pin the .NET 11 SDK to `11.0.100` and .NET runtime images to `11.0.0`. Alpine-based builds and runtimes share Alpine 3.24 (`3.24.4` for standalone Alpine images). Frontend build stages use Node.js `26.13.1` LTS on Alpine 3.24, and the FibonacciReact demo serves its generated assets with stable nginx `1.30.6` on Alpine 3.24.
+Dockerfiles pin the .NET 11 SDK to `11.0.101` and .NET runtime images to `11.0.1`. The Native AOT builds use Alpine 3.25 and run on Alpine `3.25.0`. Frontend build stages use Node.js `26.15.0` LTS on Alpine 3.25. The FibonacciReact demo serves its generated assets with stable nginx `1.30.9` on Alpine 3.24.
 
 The SDK and runtime pins must be upgraded together. NuGet audit checks all direct and transitive dependencies, including the Native AOT compiler; vulnerability warnings fail the build.
 
@@ -121,7 +121,7 @@ See the [dependency update guidelines](../CONTRIBUTING.md#dependency-updates) fo
 
 ### Dependency compatibility holds
 
-Frontend tooling uses Node 26 LTS and pnpm 12.21.0. pnpm configuration, including
+Frontend tooling uses Node 26 LTS and pnpm 12.29.0. pnpm configuration, including
 transitive overrides and explicitly allowed build scripts, lives in each
 package's `pnpm-workspace.yaml`.
 
@@ -131,29 +131,18 @@ is outside the CNCF license allowlist.
 ESLint and `@eslint/js` remain at 9.39.5 because the current React plugins do not
 support ESLint 10. The documentation site keeps TypeScript 6.0.3 because
 `typescript-eslint` cannot use the TypeScript 7 API; the Vite dashboards use
-TypeScript 7. Storybook's docgen plugin uses patched glob 14.0.4 or later through
-a scoped override. These constraints can be revisited when upstream supports
-the newer tooling.
+TypeScript 7. The documentation site pins `css-what` to 8.1.0 until Cheerio's
+selector dependencies require a patched version.
 
-The Python client retains Python 3.10 support with websockets 16.x. Pygments
-2.19.2 is held until a newer distribution passes FOSSA. The existing
-OpenTelemetry Prometheus exporter remains at 1.20.1-beta.1 because there is no
-stable release of that package.
-
-### ASP.NET Core 11.0.0 trimming workaround
-
-SDK 11.0.100's `Microsoft.AspNetCore.Components.Endpoints` assembly embeds an
-`ILLink.Substitutions.xml` resource naming `Microsoft.AspNetCore.Components.Forms`
-instead of its own assembly. Managed trimmed SlimFaas publishes therefore fail
-with IL2101. A linker attribute file scopes an exception to IL2101 on that exact
-framework assembly for this SDK. Its Blazor Hot Reload substitution is unused by
-the React host. Application trimming/AOT analysis and warnings-as-errors remain
-enabled. Remove the workaround when the framework resource is corrected.
+The Python client uses websockets 16.x on Python 3.10 and 17.x on Python 3.11
+and later. Pygments 2.19.2 is held until a newer distribution passes FOSSA.
+The OpenTelemetry Prometheus exporter uses 1.22.0-beta.1 because the package
+has no stable release.
 
 ## Native build toolchain
 
-Source builds require .NET SDK `11.0.100` or a newer .NET 11 SDK, as selected
-by `global.json`. This selects the Native AOT compiler and runtime `11.0.0`,
+Source builds require .NET SDK `11.0.101` or a newer .NET 11 SDK, as selected
+by `global.json`. This selects the Native AOT compiler and runtime `11.0.1`,
 including the [Brotli security fix](https://github.com/advisories/GHSA-p3jp-9v83-76w9).
 It also retains the compiler fix shipped in .NET `10.0.12` for Apple's linker
 assertion, `too many large addends`, which can
