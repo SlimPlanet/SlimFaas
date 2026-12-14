@@ -97,7 +97,11 @@ internal static class SlimDataProtocolClient
         CancellationToken token)
     {
         using var client = httpClientFactory.CreateClient(HttpClientName);
-        using var request = new HttpRequestMessage(HttpMethod.Get, BuildUri(endpoint));
+        using var request = new HttpRequestMessage(HttpMethod.Get, BuildUri(endpoint))
+        {
+            Version = System.Net.HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact
+        };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
             .ConfigureAwait(false);
 

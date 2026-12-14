@@ -18,6 +18,8 @@ See [Functions](functions.md) for shared visibility, dependencies, wake-up,
 replica bounds and configuration, and the [async Guided Tour](guided-tour.md#4-queue-work-retry-and-complete-callbacks)
 for executable examples, including failure repair and replay.
 
+[HTTP/2](functions.md#http-versions-and-streaming) applies to queue deliveries independently of the client's submission protocol. Deferred completion callbacks use the configured application listener. A disconnect after acceptance does not cancel the queued job. Delivery retains its element ID and retry policy. The existing 202 API records execution status and does not retain response bodies for SSE replay.
+
 ## Architecture and lifecycle
 
 ```mermaid

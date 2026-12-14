@@ -330,6 +330,43 @@ passes all four enclosing-reference comparisons for the bounded two-copy
 200 × 1 MiB/C16 case. This diagnostic result does not replace the full timed
 HTTP/MemoryLab matrices or earlier policy-cost failures.
 
+## Compare HTTP/1.1 and HTTP/2 connections
+
+Run the following commands from the repository root with .NET 11. Use a separate terminal for each long-running process. Build once before timing.
+
+```bash
+dotnet publish src/SlimFaas -c Release -o artifacts/transport/native
+dotnet build benchmarks/SlimFaas.Benchmarks -c Release -p:SkipClientAppBuild=true
+```
+
+Start the target in the first terminal and the three-node cluster in the second.
+
+```bash
+dotnet benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dll target --port 31980 --http-version 2
+```
+
+```bash
+artifacts/transport/native/SlimFaas local up -f demo/http2/slimfaas.local.yaml
+```
+
+Run the measurement from the third terminal. Both the entrypoint and target must use the requested protocol. Each response is checked against the version reported by the target.
+
+```bash
+version=2
+base=3193
+run=B1
+dotnet benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dll run \
+  --profile transport --http-version "$version" --delay-ms 10 \
+  --slimfaas-url "http://127.0.0.1:${base}1" --direct-url http://127.0.0.1:31980 \
+  --node-urls "http://127.0.0.1:${base}1,http://127.0.0.1:${base}2,http://127.0.0.1:${base}3" \
+  --payload-bytes 4096 --concurrency 16 --warmup 2 --duration 5 --repetitions 1 \
+  --output "artifacts/transport/$run"
+```
+
+For HTTP/1.1, stop both processes. Restart the target with `--http-version 1.1` and append `-f demo/http2/http11.yaml` to the local command. Set `version=1.1`, `base=3192` and a fresh run name. For a comparison run HTTP/1.1, HTTP/2, HTTP/2 and HTTP/1.1 in order with fresh processes and output directories. Keep other traffic off the cluster.
+
+`summary.md` reports successful requests per second, p50 and p99 latency, runtime CPU milliseconds per success, sampled peak aggregate working set, peak open upstream sockets for the selected protocol and failures. `transport.json` retains per-node samples and process start times. Measurements include idle pooled sockets and background cluster work. The monitor samples the runtime at the boundaries and every 500 ms during load. Warmup is excluded. The target delay creates overlap between requests. This short test does not characterize sustained SSE memory use or production capacity.
+
 ## Run the benchmark
 
 One managed driver, `benchmarks/SlimFaas.Benchmarks`, provides `micro`, `target`,
@@ -785,7 +822,7 @@ all correctness failures determine that profile's verdict. Use the default
 
 ### Warm synchronous overhead
 
-The benchmark target is one minimal HTTP/1.1 server. The driver calls that exact
+The standard benchmark target is one minimal HTTP/1.1 server. The driver calls that exact
 process in two ways:
 
 1. directly at `http://127.0.0.1:31080/echo`;

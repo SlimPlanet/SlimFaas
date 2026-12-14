@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Text;
 using Microsoft.Extensions.Options;
@@ -72,6 +73,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
 
                         using HttpRequestMessage targetRequestMessage =
                             CreateTargetMessage(customRequest, new Uri(targetUrl), bodyOverrideStream);
+                        slimFaasDefaultConfiguration.Transport.Apply(targetRequestMessage);
                         transportEntries++;
                         logger.LogAsyncTransportStage("enter-transport", customRequestFunctionName, elementId,
                             transportEntries, reservedPodIp, targetUrl, null);
@@ -227,6 +229,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
 
             using var targetRequestMessage = CreateTargetMessage(httpContext, new Uri(targetUrl));
 
+            slimFaasSyncConfiguration.Transport.Apply(targetRequestMessage);
             HttpResponseMessage responseMessage = await httpClient.SendAsync(
                 targetRequestMessage,
                 HttpCompletionOption.ResponseHeadersRead,
@@ -274,16 +277,17 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
                 requestMessage.Content = new StreamContent(new MemoryStream(context.Body));
         }
 
-        foreach (var header in context.Headers.Where(header => header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
-                                                               header.Key.Equals("DPoP", StringComparison.OrdinalIgnoreCase)))
-        {
-            requestMessage.Headers.Remove(header.Key);
-            requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Values);
-        }
+        // Older queue entries may still contain connection-specific headers.
+        HashSet<string>? connection = null;
+        foreach (var header in context.Headers)
+            if (header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase))
+                connection = ProxyHeaders.ConnectionTokens(header.Values, connection);
 
         foreach (CustomHeader header in context.Headers)
         {
-            requestMessage.Content?.Headers.TryAddWithoutValidation(header.Key, header.Values);
+            if (!ProxyHeaders.Forward(header.Key, connection)) continue;
+            if (!requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Values))
+                requestMessage.Content?.Headers.TryAddWithoutValidation(header.Key, header.Values);
         }
     }
 
@@ -293,7 +297,6 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
         CopyFromOriginalRequestContentAndHeaders(context, requestMessage, bodyOverrideStream);
 
         requestMessage.RequestUri = targetUri;
-        requestMessage.Headers.Host = targetUri.Host;
         requestMessage.Method = GetMethod(context.Method);
 
         return requestMessage;
@@ -532,9 +535,10 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
         CopyFromOriginalRequestContentAndHeaders(context, requestMessage);
 
         requestMessage.RequestUri = targetUri;
+        var connection = ProxyHeaders.ConnectionTokens(context.Request.Headers.Connection);
         foreach (KeyValuePair<string, StringValues> header in context.Request.Headers)
         {
-            if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase))
+            if (!ProxyHeaders.Forward(header.Key, connection))
             {
                 continue;
             }
@@ -574,24 +578,55 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
             }
         }
 
-        requestMessage.Headers.Host = targetUri.Host;
         requestMessage.Method = GetMethod(context.Request.Method);
 
         return requestMessage;
+    }
+
+    // A producer can pause until the function acknowledges a fragment. Flush before
+    // waiting for more input, even for fragments smaller than an HTTP/2 DATA frame.
+    private sealed class StreamingRequestContent(Stream source) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+            try
+            {
+                while (true)
+                {
+                    int count = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                    if (count == 0) return;
+                    await stream.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                    await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     private static void CopyFromOriginalRequestContentAndHeaders(HttpContext context, HttpRequestMessage requestMessage)
     {
         string requestMethod = context.Request.Method;
 
-        if (!HttpMethods.IsGet(requestMethod) &&
-            !HttpMethods.IsHead(requestMethod) &&
-            !HttpMethods.IsDelete(requestMethod) &&
-            !HttpMethods.IsTrace(requestMethod))
-        {
-            StreamContent streamContent = new(new NonDisposingReadStream(context.Request.Body));
-            requestMessage.Content = streamContent;
-        }
+        bool hasBody = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>()?.CanHaveBody
+            ?? (context.Request.ContentLength > 0 || (!HttpMethods.IsGet(requestMethod) && !HttpMethods.IsHead(requestMethod) &&
+                !HttpMethods.IsDelete(requestMethod) && !HttpMethods.IsTrace(requestMethod)));
+        if (hasBody)
+            requestMessage.Content = new StreamingRequestContent(context.Request.Body);
+        else if (context.Request.ContentLength == 0 || context.Request.ContentType is not null)
+            requestMessage.Content = new ByteArrayContent([]);
     }
 
 }

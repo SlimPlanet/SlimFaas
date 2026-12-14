@@ -331,9 +331,9 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 : SendClient.CombinePaths(function.DebugUri.AbsoluteUri, healthPath);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(function.Manifest.Health.TimeoutSeconds));
-            using HttpResponseMessage response = await _healthClient.GetAsync(
-                new Uri(healthUrl),
-                timeout.Token);
+            using var probe = new HttpRequestMessage(HttpMethod.Get, new Uri(healthUrl));
+            function.Metadata.Configuration.HttpTransport.Apply(probe);
+            using HttpResponseMessage response = await _healthClient.SendAsync(probe, timeout.Token);
             ready = response.IsSuccessStatusCode;
         }
         catch (Exception exception) when (
@@ -411,7 +411,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 timeout = TimeSpan.FromSeconds(function.Manifest.Shutdown.TimeoutSeconds);
             }
 
-            await process.StopAsync(shutdownUri, timeout, cancellationToken);
+            await process.StopAsync(shutdownUri, timeout, function.Metadata.Configuration.HttpTransport, cancellationToken);
             await process.DisposeAsync();
             Interlocked.Increment(ref _resourceVersion);
         }

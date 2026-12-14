@@ -108,7 +108,7 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
             !DurableStreamStore.Deliveries(payload, definition.Name, function.Deployment)
                 .Any(delivery => delivery.State == "RetryScheduled" && delivery.RetryAtTicks <= DateTime.UtcNow.Ticks))
             return;
-        var retry = function.Configuration.DefaultAsync;
+        var retry = function.Configuration.DefaultAsync with { Transport = function.Configuration.HttpTransport };
         var localConnections = function.PodType == PodType.WebSocket
             ? registry.GetConnections(function.Deployment).AsValueEnumerable()
                 .Select(static connection => connection.ConnectionId).ToHashSet(StringComparer.Ordinal)

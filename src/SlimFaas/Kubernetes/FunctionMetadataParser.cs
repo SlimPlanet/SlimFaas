@@ -178,6 +178,13 @@ public static class FunctionMetadataParser
             SlimFaasConfigurationSerializerContext.Default.SlimFaasConfiguration,
             new SlimFaasConfiguration());
 
+        if (configuration.HttpTransport is not { MaxConnectionsPerServer: > 0 } transport ||
+            !Enum.IsDefined(transport.Protocol))
+            throw new FormatException("HttpTransport requires a supported Protocol and positive MaxConnectionsPerServer.");
+
+        if (transport is { Protocol: FunctionHttpProtocol.H2c, UseTls: true })
+            throw new FormatException("HttpTransport.H2c cannot be used with TLS.");
+
         return configuration with
         {
             DefaultSync = configuration.DefaultSync ?? new SlimFaasSyncConfiguration(),

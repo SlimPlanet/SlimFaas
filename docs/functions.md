@@ -221,6 +221,37 @@ Every section is optional. When a section or property is omitted, SlimFaas appli
 }
 ```
 
+### HTTP versions and streaming
+
+Configure the two sides of the proxy independently. The [application listener](get-started.md#http-listeners) accepts client connections. Set `HttpTransport` once per function inside `SlimFaas/Configuration` for synchronous calls, queued deliveries, Pub/Sub and Durable Streams. Merge this section with any existing timeouts and retry policies.
+
+```yaml
+annotations:
+  SlimFaas/Function: "true"
+  SlimFaas/Configuration: |
+    {
+      "HttpTransport": {
+        "Protocol": "Http2OrLower",
+        "UseTls": true,
+        "EnableMultipleHttp2Connections": true,
+        "MaxConnectionsPerServer": 4
+      }
+    }
+```
+
+| Protocol | Connection to the function |
+|---|---|
+| `Http11` (default) | HTTP/1.1 with the existing version policy. |
+| `Http2OrLower` | On HTTPS, negotiate HTTP/2 or HTTP/1.1 using ALPN. Plain HTTP uses HTTP/1.1. |
+| `Http2` | Require HTTPS and HTTP/2. Negotiation fails if the destination only supports HTTP/1.1. |
+| `H2c` | Use HTTP/2 prior knowledge on a cleartext HTTP endpoint. The server must accept the HTTP/2 preface directly. |
+
+`UseTls` defaults to false. Set it to true to use HTTPS on the selected function port, including when the base URL template uses HTTP. An HTTPS URL stays HTTPS. Use a certificate trusted by SlimFaas that matches the destination host. For direct pod routing the host can be a pod IP. Configuring both `UseTls` and `H2c` is invalid.
+
+HTTP/2 streams share a connection. With `EnableMultipleHttp2Connections` (default false), SlimFaas can open another connection when the peer reaches its concurrent stream limit. `MaxConnectionsPerServer` is a positive socket limit per destination and transport configuration on each SlimFaas node. It defaults to `2147483647`. Functions with the same settings share a pool. This limit is independent of the function's execution slots.
+
+The synchronous proxy streams uploads and responses, including SSE. It removes connection-specific headers and fields named by `Connection`, forwards redirects to the caller and keeps cookies under caller control. Negotiation adds no application retry. If the function fails after response headers have been sent, SlimFaas aborts the response. HTTP/2 keeps unrelated streams open. For applications that implement SSE replay, reconnect with their original `Last-Event-ID`. SlimFaas forwards that header and leaves event bytes unchanged.
+
 ---
 
 ## 7. The DependsOn Annotation

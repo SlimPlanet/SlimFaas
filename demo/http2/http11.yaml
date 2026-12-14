@@ -1,0 +1,4 @@
+functions:
+  benchmark-latency:
+    annotations:
+      SlimFaas/Configuration: '{"HttpTransport":{"Protocol":"Http11"}}'

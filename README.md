@@ -103,6 +103,7 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
 
 ### 🧵 Synchronous and Asynchronous Functions
 
+- [HTTP/2 proxying](docs/functions.md#http-versions-and-streaming) supports TLS negotiation, explicit h2c and multiplexed SSE streams. HTTP/1.1 remains the default.
 - Simple HTTP endpoints for both **sync** and **async** calls.
 - Async mode:
     - Limit the number of concurrent requests per function.

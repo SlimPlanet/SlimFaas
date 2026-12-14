@@ -118,7 +118,10 @@ public static class SyncFunctionEndpoints
 
             // ── Fonction HTTP classique ──
             historyHttpService.BeginActiveCall(functionName);
-            SlimFaasSyncConfiguration syncConfiguration = function.Configuration.DefaultSync;
+            SlimFaasSyncConfiguration syncConfiguration = function.Configuration.DefaultSync with
+            {
+                Transport = function.Configuration.HttpTransport
+            };
 
             // Signal that SlimFaas is waiting for a pod to start (for UI visualization)
             bool functionWasReady = IsFunctionReady(function);
@@ -165,6 +168,7 @@ public static class SyncFunctionEndpoints
             context.Response.StatusCode = (int)responseMessage.StatusCode;
             CopyFromTargetResponseHeaders(context, responseMessage);
 
+            await context.Response.StartAsync(ct).ConfigureAwait(false);
             var stream = await responseMessage.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await stream.CopyToAsync(context.Response.Body, ct).ConfigureAwait(false);
 
@@ -173,12 +177,12 @@ public static class SyncFunctionEndpoints
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             logger.LogRequestAbortedByClientFor(functionName);
-            return Results.StatusCode(499); // Client Closed Request
+            return EndFailedResponse(context, 499);
         }
         catch (Exception ex)
         {
             logger.LogUnhandledSyncErrorFor(ex, functionName);
-            return Results.StatusCode(503);
+            return EndFailedResponse(context, 503);
         }
         finally
         {
@@ -194,6 +198,20 @@ public static class SyncFunctionEndpoints
                 sourcePod: activityCaller.SourcePod,
                 correlationId: requestInId);
         }
+    }
+
+    private static IResult EndFailedResponse(HttpContext context, int statusCode)
+    {
+        if (!context.Response.HasStarted)
+        {
+            context.Response.Clear();
+            return Results.StatusCode(statusCode);
+        }
+
+        // Kestrel aborts just this request stream on HTTP/2. A new status or a clean EOF
+        // would misrepresent a truncated response as a complete one.
+        context.Abort();
+        return Results.Empty;
     }
 
     private static bool IsFunctionReady(DeploymentInformation f) =>
@@ -349,17 +367,13 @@ public static class SyncFunctionEndpoints
 
     private static void CopyFromTargetResponseHeaders(HttpContext context, HttpResponseMessage responseMessage)
     {
-        foreach (KeyValuePair<string, IEnumerable<string>> header in responseMessage.Headers)
-        {
-            context.Response.Headers[header.Key] = ToStringValues(header.Value);
-        }
-
-        foreach (KeyValuePair<string, IEnumerable<string>> header in responseMessage.Content.Headers)
-        {
-            context.Response.Headers[header.Key] = ToStringValues(header.Value);
-        }
-
-        context.Response.Headers.Remove("transfer-encoding");
+        var connection = ProxyHeaders.ConnectionTokens(responseMessage.Headers.Connection);
+        foreach (var header in responseMessage.Headers)
+            if (ProxyHeaders.Forward(header.Key, connection))
+                context.Response.Headers[header.Key] = ToStringValues(header.Value);
+        foreach (var header in responseMessage.Content.Headers)
+            if (ProxyHeaders.Forward(header.Key, connection))
+                context.Response.Headers[header.Key] = ToStringValues(header.Value);
     }
 
     private static StringValues ToStringValues(IEnumerable<string> values)

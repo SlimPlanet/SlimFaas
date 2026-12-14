@@ -518,6 +518,8 @@ endpoint succeeds. `cluster.nodeHttpPortBase` is the first direct node HTTP
 port; subsequent nodes use consecutive ports. Interrupted connections are
 never replayed; a later connection selects from the current ready set.
 
+Set `cluster.nodeH2cPortBase` to reserve a second, HTTP/2-only cleartext port on each node. For three nodes and base `31931`, use ports 31931 through 31933 with `curl --http2-prior-knowledge`. The original entrypoint and node HTTP ports remain available. All ranges must be disjoint. The supervisor uses the [function transport](functions.md#http-versions-and-streaming) for health and shutdown requests. See the [runnable three-node example](benchmarking.md#compare-http11-and-http2-connections).
+
 ## Logs and shutdown
 
 If an internal supervision task fails, Local prints its original exception before

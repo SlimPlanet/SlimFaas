@@ -54,7 +54,11 @@ public class Startup(IConfiguration configuration)
     public void ConfigureServices(IServiceCollection services)
     {
         services.PostConfigure<HttpClusterMemberConfiguration>(options =>
-            options.IsLeaderLeaseEnabled = true);
+        {
+            options.IsLeaderLeaseEnabled = true;
+            options.ProtocolVersion = DotNext.Net.Http.HttpProtocolVersion.Http1;
+            options.ProtocolVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        });
 
         // Configure RaftClientHandler options
         services.AddOptions<RaftClientHandlerOptions>()

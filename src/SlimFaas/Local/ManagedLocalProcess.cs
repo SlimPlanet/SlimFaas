@@ -178,10 +178,14 @@ public sealed class ManagedLocalProcess : IAsyncDisposable
         return null;
     }
 
-    public async Task StopAsync(
+    public Task StopAsync(
         Uri? shutdownUri,
         TimeSpan timeout,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        StopAsync(shutdownUri, timeout, null, cancellationToken);
+
+    internal async Task StopAsync(Uri? shutdownUri, TimeSpan timeout, FunctionHttpTransport? transport,
+        CancellationToken cancellationToken)
     {
         if (_process.HasExited)
             return;
@@ -209,7 +213,9 @@ public sealed class ManagedLocalProcess : IAsyncDisposable
             try
             {
                 using var client = new HttpClient { Timeout = timeout };
-                using HttpResponseMessage _ = await client.PostAsync(shutdownUri, null, cancellationToken);
+                using var request = new HttpRequestMessage(HttpMethod.Post, shutdownUri);
+                transport?.Apply(request);
+                using HttpResponseMessage _ = await client.SendAsync(request, cancellationToken);
             }
             catch (Exception exception) when (
                 exception is HttpRequestException or TaskCanceledException or OperationCanceledException)

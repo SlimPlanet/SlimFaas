@@ -34,6 +34,9 @@ public class SlimFaasOptions
     public int? PublicPort { get; set; }
     public int? PrivatePort { get; set; }
 
+    public int[] H2cPorts { get; set; } = [];
+    public int[] HttpsPorts { get; set; } = [];
+
     /// <summary>
     /// Jobs configuration in JSON format
     /// </summary>

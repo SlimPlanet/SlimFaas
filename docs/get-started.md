@@ -31,6 +31,18 @@ The tour includes API responses and cleanup commands. It explains which effects 
 
 A function is an HTTP application. On Kubernetes, add SlimFaas annotations to its workload; locally, declare its command and health check in a manifest; with Docker, use container labels. See [Functions](functions.md) for routing and visibility, [Local Mode](native-local-mode.md) for manifests and IDE routing, and [How It Works](how-it-works.md) for the architecture.
 
+## HTTP listeners
+
+Application ports use HTTP/1.1 by default. Select declared application ports by number, independently of the [function's outgoing protocol](functions.md#http-versions-and-streaming). Each port can appear in only one list. The runtime rejects undeclared, Raft and dedicated WebSocket ports. Raft, cluster membership and SlimData consensus always use their own HTTP/1.1 transport.
+
+| Environment variable | Purpose |
+|---|---|
+| `SlimFaas__HttpsPorts__0=5001` | Serve HTTPS with HTTP/2 and HTTP/1.1 negotiated through ALPN on port 5001. |
+| `SlimFaas__H2cPorts__0=5010` | Serve cleartext HTTP/2 only on port 5010. Use a trusted network and an HTTP/2 prior-knowledge client. |
+| `Kestrel__Certificates__Default__Path=/certs/server.pfx` | Supply the mounted HTTPS certificate and key. Set `Kestrel__Certificates__Default__Password` from a secret for a protected PFX. |
+
+Use indices `__1`, `__2` and so on for additional ports. Keep an HTTP/1.1 port for existing probes, internal services and clients that need it. In the [Kubernetes demo](get-started-kubernetes.md), the public and private listener rules still apply. To test h2c on the public function listener, set `SlimFaas__H2cPorts__0=5001` instead of enabling HTTPS there. Keep the private port 5000 for probes and callbacks. Configure the ingress or service mesh to speak the selected protocol on the connection to SlimFaas. TLS termination at an ingress only establishes the protocol on the client-facing connection.
+
 ## Go further
 
 Explore [WebSocket clients](clients.md), the [Kafka connector](kafka.md), and [Planet Saver](planet-saver.md) when your application needs them. These integrations have their own prerequisites and are not required for the introductory tour.
