@@ -182,6 +182,8 @@ public static partial class LocalManifestLoader
             manifest.Cluster.NodeHttpPortBase,
             manifest.Cluster.Nodes,
             errors);
+        if (manifest.Cluster.NodeH2cPortBase is int h2c)
+            ValidatePortRange("cluster.nodeH2cPortBase", h2c, manifest.Cluster.Nodes, errors);
         ValidatePortRange("cluster.raftPortBase", manifest.Cluster.RaftPortBase, manifest.Cluster.Nodes, errors);
         ValidatePort("processPorts.from", manifest.ProcessPorts.From, errors);
         ValidatePort("processPorts.to", manifest.ProcessPorts.To, errors);
@@ -191,11 +193,11 @@ public static partial class LocalManifestLoader
         var reservedPorts = new HashSet<int> { manifest.Cluster.EntrypointPort };
         for (int index = 0; index < manifest.Cluster.Nodes; index++)
         {
-            reservedPorts.Add(manifest.Cluster.NodeHttpPortBase + index);
-            reservedPorts.Add(manifest.Cluster.RaftPortBase + index);
+            reservedPorts.UnionWith(manifest.Cluster.NodePorts(index));
         }
 
-        if (reservedPorts.Count != 1 + manifest.Cluster.Nodes * 2)
+        int portsPerNode = manifest.Cluster.NodeH2cPortBase.HasValue ? 3 : 2;
+        if (reservedPorts.Count != 1 + manifest.Cluster.Nodes * portsPerNode)
             errors.Add("entrypoint, node HTTP and Raft port ranges must not overlap.");
         if (reservedPorts.Any(p => p >= manifest.ProcessPorts.From && p <= manifest.ProcessPorts.To))
             errors.Add("processPorts must not overlap entrypoint, node HTTP or Raft ports.");

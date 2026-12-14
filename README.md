@@ -103,6 +103,7 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
 
 ### 🧵 Synchronous and Asynchronous Functions
 
+- [HTTP/2 proxying](docs/functions.md#http-versions-and-streaming) uses HTTP/2 by default for the Fibonacci demo. SlimFaas detects cleartext HTTP/2 support once per function on each node, falls back to HTTP/1.1 for older servers and multiplexes SSE streams.
 - Simple HTTP endpoints for both **sync** and **async** calls.
 - Async mode:
     - Limit the number of concurrent requests per function.

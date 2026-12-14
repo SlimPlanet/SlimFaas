@@ -271,6 +271,7 @@ public class SlimQueuesWorker(
             historyHttpService.SetTickLastCall(functionName, DateTime.UtcNow.Ticks);
             var configuration = new SlimFaasDefaultConfiguration
             {
+                Transport = function.Configuration.HttpTransport,
                 HttpTimeout = function.Configuration.DefaultAsync.HttpTimeout,
                 TimeoutRetries = [],
                 HttpStatusRetries = []

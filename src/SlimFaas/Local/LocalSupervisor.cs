@@ -208,11 +208,7 @@ public sealed class LocalSupervisor(LoadedLocalManifest loaded, bool clean)
                 Ready: false,
                 Ip: "127.0.0.1",
                 DeploymentName: "slimfaas",
-                Ports:
-                [
-                    loaded.Manifest.Cluster.RaftPortBase + index,
-                    loaded.Manifest.Cluster.NodeHttpPortBase + index
-                ],
+                Ports: loaded.Manifest.Cluster.NodePorts(index),
                 ServiceName: "slimfaas")
             {
                 Annotations = LocalNodeManager.MetricsAnnotations(
@@ -230,6 +226,8 @@ public sealed class LocalSupervisor(LoadedLocalManifest loaded, bool clean)
         {
             ports[loaded.Manifest.Cluster.NodeHttpPortBase + index] =
                 $"cluster.nodeHttpPortBase[{index}]";
+            if (loaded.Manifest.Cluster.NodeH2cPortBase is int h2c)
+                ports[h2c + index] = $"cluster.nodeH2cPortBase[{index}]";
             ports[loaded.Manifest.Cluster.RaftPortBase + index] = $"cluster.raftPortBase[{index}]";
         }
 

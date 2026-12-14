@@ -145,7 +145,10 @@ public static class EventEndpoints
                     }
 
                     Task task = SendRequestAsync(queryString, sendClient, customRequest with { FunctionName = function.Deployment },
-                        baseUrl, pod.Name, logger, eventName, function.Configuration.DefaultPublish, caller.SourcePod, deliveryId);
+                        baseUrl, pod.Name, logger, eventName, function.Configuration.DefaultPublish with
+                        {
+                            Transport = function.Configuration.HttpTransport
+                        }, caller.SourcePod, deliveryId);
                     tasks.Add(task);
                 }
             }

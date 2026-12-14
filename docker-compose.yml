@@ -5,8 +5,14 @@ x-demo-function: &demo-function
   build:
     context: .
     dockerfile: samples/Fibonacci/Dockerfile
+  # Docker discovery selects the highest exposed port for invocations.
+  expose:
+    - "5002"
   environment:
-    ASPNETCORE_URLS: http://+:5000
+    Kestrel__Endpoints__Function__Url: http://+:5002
+    Kestrel__Endpoints__Function__Protocols: Http2
+    Kestrel__Endpoints__Http__Url: http://+:5000
+    Kestrel__Endpoints__Http__Protocols: Http1
     SlimFaas__BaseUrl: http://slimfaas:30021
   networks:
     - slimfaas-net
@@ -82,6 +88,7 @@ services:
       dockerfile: ./Dockerfile
     ports:
       - "30021:30021"
+      - "30031:30031"
     user: "0:0"
     environment:
       DOCKER_HOST: "${DOCKER_HOST:-unix:///var/run/docker.sock}"
@@ -89,6 +96,7 @@ services:
       HOSTNAME: "slimfaas-1"
       SlimFaas__BaseSlimDataUrl: "http://localhost:3262/"
       SlimFaas__Orchestrator: "Docker"
+      SlimFaas__H2cPorts__0: "30031"
       # Set true to expose only keys, expiry and file sizes in the dashboard.
       SlimFaas__ExposeDataMetadata: "false"
       SlimFaas__ExposeLogs: "true"

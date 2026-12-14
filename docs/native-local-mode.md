@@ -518,6 +518,14 @@ endpoint succeeds. `cluster.nodeHttpPortBase` is the first direct node HTTP
 port; subsequent nodes use consecutive ports. Interrupted connections are
 never replayed; a later connection selects from the current ready set.
 
+Set `cluster.nodeH2cPortBase` to reserve a cleartext HTTP/2 (h2c) port on each node. The demo uses `30031–30033` for h2c and `30021–30023` for HTTP/1.1. Keep all ranges disjoint. The shared entrypoint on `30020` forwards connections that start with the HTTP/2 preface to the h2c port. Browsers and other HTTP/1.1 clients can keep using the same address.
+
+```bash
+curl -i --http2-prior-knowledge http://127.0.0.1:30020/function/fibonacci1/hello/local
+```
+
+The four Fibonacci functions serve HTTP/2 by default. The supervisor uses the [function transport](functions.md#http-versions-and-streaming) for health and shutdown requests. Each node uses `Auto` to detect h2c and remembers the protocol per function, including an HTTP/1.1 fallback.
+
 ## Logs and shutdown
 
 If an internal supervision task fails, Local prints its original exception before
@@ -661,7 +669,7 @@ dotnet publish src/SlimFaas/SlimFaas.csproj -c Release -r osx-arm64 -o artifacts
 python3 .bin/test-native-local.py --runtime artifacts/native-local/runtime/SlimFaas
 ```
 
-It validates the manifest, starts three nodes on ports 30020–30023, calls the
-real Fibonacci function, waits for a job, then restarts the cluster and verifies
+It validates the manifest, starts three nodes on ports 30020–30023 and 30031–30033,
+checks HTTP/2 responses from Fibonacci, waits for a job, then restarts the cluster and verifies
 persisted data. Its temporary state is isolated from the normal demo directory;
 logs are kept in `artifacts/native-local`. The same check runs on pull requests.

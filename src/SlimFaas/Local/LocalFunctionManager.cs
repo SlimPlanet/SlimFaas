@@ -9,7 +9,9 @@ public sealed class LocalFunctionManager : IAsyncDisposable
     private readonly LocalPortAllocator _ports;
     private readonly LocalStateStore _state;
     private readonly string _token;
-    private readonly HttpClient _healthClient = new();
+#pragma warning disable CA2000 // The supervisor disposes the client, which owns its handler.
+    private readonly HttpClient _healthClient = new(new FunctionHttpHandler(false));
+#pragma warning restore CA2000
     private readonly Dictionary<string, FunctionRuntime> _functions;
     private readonly CancellationTokenSource _stopping = new();
     private Task? _reconcileTask;
@@ -331,9 +333,9 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 : SendClient.CombinePaths(function.DebugUri.AbsoluteUri, healthPath);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(function.Manifest.Health.TimeoutSeconds));
-            using HttpResponseMessage response = await _healthClient.GetAsync(
-                new Uri(healthUrl),
-                timeout.Token);
+            using var probe = new HttpRequestMessage(HttpMethod.Get, new Uri(healthUrl));
+            function.Metadata.Configuration.HttpTransport.Apply(probe, function.Name);
+            using HttpResponseMessage response = await _healthClient.SendAsync(probe, timeout.Token);
             ready = response.IsSuccessStatusCode;
         }
         catch (Exception exception) when (
@@ -411,7 +413,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 timeout = TimeSpan.FromSeconds(function.Manifest.Shutdown.TimeoutSeconds);
             }
 
-            await process.StopAsync(shutdownUri, timeout, cancellationToken);
+            await process.StopAsync(shutdownUri, timeout, (function.Metadata.Configuration.HttpTransport, function.Name, _healthClient), cancellationToken);
             await process.DisposeAsync();
             Interlocked.Increment(ref _resourceVersion);
         }

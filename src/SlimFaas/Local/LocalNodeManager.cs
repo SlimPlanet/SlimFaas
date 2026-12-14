@@ -39,6 +39,9 @@ public sealed class LocalNodeManager : IAsyncDisposable
         }
     }
 
+    internal int? H2cPortFor(int httpPort) =>
+        _loaded.Manifest.Cluster.NodeH2cPortBase + (httpPort - _loaded.Manifest.Cluster.NodeHttpPortBase);
+
     public Task StartAsync(CancellationToken cancellationToken)
     {
         foreach (NodeRuntime node in _nodes)
@@ -57,7 +60,7 @@ public sealed class LocalNodeManager : IAsyncDisposable
                 Ready: node.Ready,
                 Ip: "127.0.0.1",
                 DeploymentName: "slimfaas",
-                Ports: [RaftPort(node), HttpPort(node)],
+                Ports: _loaded.Manifest.Cluster.NodePorts(node.Index),
                 ResourceVersion: node.StartedAt.UtcTicks.ToString(CultureInfo.InvariantCulture),
                 ServiceName: "slimfaas")
             {
@@ -155,7 +158,7 @@ public sealed class LocalNodeManager : IAsyncDisposable
     internal Dictionary<string, string> BuildNodeEnvironment(int nodeIndex)
     {
         string logLevel = _loaded.Manifest.Cluster.NodeLogLevel;
-        return new Dictionary<string, string>(StringComparer.Ordinal)
+        var environment = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["HOSTNAME"] = $"slimfaas-{nodeIndex}",
             ["SlimFaas__ExposeLogs"] = Environment.GetEnvironmentVariable("SlimFaas__ExposeLogs")
@@ -189,6 +192,9 @@ public sealed class LocalNodeManager : IAsyncDisposable
             ["Logging__LogLevel__DotNext.Net.Cluster"] = logLevel,
             ["Logging__LogLevel__DotNext.Net.Cluster.Consensus.Raft"] = logLevel
         };
+        if (_loaded.Manifest.Cluster.NodeH2cPortBase is int h2c)
+            environment["SlimFaas__H2cPorts__0"] = (h2c + nodeIndex).ToString(CultureInfo.InvariantCulture);
+        return environment;
     }
 
     private async Task ProbeAsync(NodeRuntime node, CancellationToken cancellationToken)
@@ -261,7 +267,6 @@ public sealed class LocalNodeManager : IAsyncDisposable
     }
 
     private int HttpPort(NodeRuntime node) => _loaded.Manifest.Cluster.NodeHttpPortBase + node.Index;
-    private int RaftPort(NodeRuntime node) => _loaded.Manifest.Cluster.RaftPortBase + node.Index;
 
     public async ValueTask DisposeAsync()
     {

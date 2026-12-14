@@ -5,6 +5,7 @@ cluster:
   nodes: 3
   entrypointPort: 31020
   nodeHttpPortBase: 31021
+  nodeH2cPortBase: 31031
   raftPortBase: 3162
   nodeLogLevel: Error
 
