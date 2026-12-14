@@ -58,13 +58,13 @@ public sealed class SlimDataDiagnosticsWorker(
             {
                 break;
             }
-            catch (Exception ex) when (ex is UnreachableException or WriteAheadLog.InternalException)
+            catch (Exception ex) when (GetTerminalWalFailure(ex) is Exception failure)
             {
                 // DotNext marks its WAL terminal after a failed background
                 // flush or application. That instance cannot resume after space returns.
                 // Let the host stop and its supervisor restart retained storage.
-                logger.LogTerminalSlimDataWalFailure(ex);
-                throw;
+                logger.LogTerminalSlimDataWalFailure(failure);
+                ExceptionDispatchInfo.Throw(failure);
             }
             catch (Exception ex)
             {
@@ -73,6 +73,14 @@ public sealed class SlimDataDiagnosticsWorker(
             }
         }
     }
+
+    private static Exception? GetTerminalWalFailure(Exception exception) => exception switch
+    {
+        UnreachableException or WriteAheadLog.InternalException => exception,
+        // DotNext can interrupt an apply waiter with the background WAL failure as its reason.
+        PendingTaskInterruptedException { Reason: WriteAheadLog.InternalException failure } => failure,
+        _ => null
+    };
 
     private async Task CheckWalHealthAsync(CancellationToken stoppingToken)
     {
@@ -84,11 +92,6 @@ public sealed class SlimDataDiagnosticsWorker(
         {
             IPersistentState wal = cluster.AuditTrail;
             await wal.WaitForApplyAsync(wal.LastCommittedEntryIndex, deadline.Token).ConfigureAwait(false);
-        }
-        catch (PendingTaskInterruptedException ex) when (ex.Reason is WriteAheadLog.InternalException failure)
-        {
-            // DotNext interrupts apply waiters when a background WAL task fails.
-            ExceptionDispatchInfo.Throw(failure);
         }
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
         {

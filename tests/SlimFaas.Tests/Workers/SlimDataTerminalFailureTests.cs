@@ -43,15 +43,17 @@ public sealed class SlimDataTerminalFailureTests
             cluster.SetupGet(value => value.AuditTrail).Returns(wal);
             await using var coordinator = new SlimDataCommandBatchCoordinator(cluster.Object,
                 NullLogger<SlimDataCommandBatchCoordinator>.Instance);
+            var logger = new FailureLogger();
             using var worker = new SlimFaas.Workers.SlimDataDiagnosticsWorker(state, cluster.Object, coordinator,
                 new RaftAppendEntriesCommitIndexGuard(NullLogger<RaftAppendEntriesCommitIndexGuard>.Instance),
                 Mock.Of<ISlimDataProtocolCompatibility>(), Mock.Of<IDatabaseService>(),
-                new DynamicGaugeService(Metrics.WithCustomRegistry(Metrics.NewCustomRegistry())), new FailureLogger());
+                new DynamicGaugeService(Metrics.WithCustomRegistry(Metrics.NewCustomRegistry())), logger);
             try
             {
                 await worker.StartAsync(CancellationToken.None);
-                await Assert.ThrowsAsync<WriteAheadLog.InternalException>(() =>
+                var surfaced = await Assert.ThrowsAsync<WriteAheadLog.InternalException>(() =>
                     worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.Same(surfaced, await logger.Observed.Task.WaitAsync(TimeSpan.FromSeconds(3)));
             }
             finally
             {
@@ -99,6 +101,7 @@ public sealed class SlimDataTerminalFailureTests
                     UnreachableException surfaced = await Assert.ThrowsAsync<UnreachableException>(() =>
                         worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(3)));
                     Assert.Same(failure, surfaced);
+                    Assert.Same(surfaced, await logger.Observed.Task.WaitAsync(TimeSpan.FromSeconds(3)));
                 }
                 else
                 {
