@@ -14,7 +14,39 @@ spec:
             matchLabels:
               app: slimfaas
 ---
-# SlimFaas routes to the first port (h2c). HTTP probes, Services and metrics keep port 5000.
+# Only SlimFaas calls the internal h2c listener. Keep existing Service and probe access on 5000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: slimfaas-function-h2c
+  namespace: slimfaas-demo
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [fibonacci1, fibonacci2, fibonacci3]}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 5000}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: slimfaas
+      ports:
+        - {protocol: TCP, port: 5002}
+---
+# The demo exercises h2c detection on the first container port and HTTP/1.1 probes on the second.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fibonacci-listeners
+  namespace: slimfaas-demo
+data:
+  Kestrel__Endpoints__Function__Url: "http://+:5002"
+  Kestrel__Endpoints__Function__Protocols: Http2
+  Kestrel__Endpoints__Http__Url: "http://+:5000"
+  Kestrel__Endpoints__Http__Protocols: Http1
+---
 # Optional external exporter demo: see demo/external-autoscaling/README.md.
 apiVersion: apps/v1
 kind: Deployment
@@ -98,15 +130,10 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           env:
-            - name: Kestrel__Endpoints__Function__Url
-              value: http://+:5002
-            - name: Kestrel__Endpoints__Function__Protocols
-              value: Http2
-            - name: Kestrel__Endpoints__Http__Url
-              value: http://+:5000
-            - name: Kestrel__Endpoints__Http__Protocols
-              value: Http1
             - name: Logging__LogLevel__Default
               value: Debug
           resources:
@@ -170,15 +197,9 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
-          env:
-            - name: Kestrel__Endpoints__Function__Url
-              value: http://+:5002
-            - name: Kestrel__Endpoints__Function__Protocols
-              value: Http2
-            - name: Kestrel__Endpoints__Http__Url
-              value: http://+:5000
-            - name: Kestrel__Endpoints__Http__Protocols
-              value: Http1
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           resources:
             limits:
               memory: "96Mi"
@@ -239,15 +260,9 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
-          env:
-            - name: Kestrel__Endpoints__Function__Url
-              value: http://+:5002
-            - name: Kestrel__Endpoints__Function__Protocols
-              value: Http2
-            - name: Kestrel__Endpoints__Http__Url
-              value: http://+:5000
-            - name: Kestrel__Endpoints__Http__Protocols
-              value: Http1
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           resources:
             limits:
               memory: "512Mi"
@@ -306,15 +321,9 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
-          env:
-            - name: Kestrel__Endpoints__Function__Url
-              value: http://+:5002
-            - name: Kestrel__Endpoints__Function__Protocols
-              value: Http2
-            - name: Kestrel__Endpoints__Http__Url
-              value: http://+:5000
-            - name: Kestrel__Endpoints__Http__Protocols
-              value: Http1
+          envFrom:
+            - configMapRef:
+                name: fibonacci-listeners
           resources:
             limits:
               memory: "96Mi"
