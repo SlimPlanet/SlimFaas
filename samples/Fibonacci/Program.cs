@@ -4,10 +4,18 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Primitives;
 using Prometheus;
 
 WebApplicationBuilder builder = WebApplication.CreateSlimBuilder(args);
+// The Kubernetes demo reserves one internal port for HTTP/2 and keeps HTTP/1.1 probes.
+if (builder.Configuration.GetValue<int?>("Fibonacci:H2cPort") is int h2cPort)
+{
+    builder.WebHost.ConfigureKestrel(options => options.ConfigureEndpointDefaults(endpoint =>
+        endpoint.Protocols = endpoint.IPEndPoint?.Port == h2cPort ? HttpProtocols.Http2 : HttpProtocols.Http1));
+}
+
 IServiceCollection serviceCollection = builder.Services;
 string slimFaasBaseUrl = (
     builder.Configuration["SlimFaas:BaseUrl"] ??

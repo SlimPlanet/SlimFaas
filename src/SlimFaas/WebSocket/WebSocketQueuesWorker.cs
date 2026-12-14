@@ -179,6 +179,7 @@ public class WebSocketQueuesWorker(
                 item.Id,
                 requestCancellation);
             active[item.Id] = tracked;
+            Streams.StreamPublisher.AttachToken(customRequest, item);
             Task<int> responseTask = webSocketSendClient.SendAsync(
                 functionName,
                 customRequest,

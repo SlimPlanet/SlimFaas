@@ -26,7 +26,7 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
     {
         await status.WaitForReadyAsync().ConfigureAwait(false);
         demand.SetReader(state.Invoke);
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        long observed = demand.Changed.Version;
         try
         {
             do
@@ -42,6 +42,7 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
                     }
                     if (master.IsMaster)
                         await ConfigureAsync(stoppingToken).ConfigureAwait(false);
+                    else _configuration.Clear();
                     var payload = state.Invoke();
                     foreach (var definition in DurableStreamStore.Definitions(payload))
                     {
@@ -50,6 +51,8 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
                         foreach (var subscription in DurableStreamStore.Subscriptions(payload, definition.Name).Where(item => item.Active))
                         {
                             var function = service.Function(subscription.Function);
+                            if (master.IsMaster)
+                                await RetireMissingAsync(payload, definition, subscription, function, stoppingToken).ConfigureAwait(false);
                             if (function is null || (function.PodType != PodType.WebSocket && !master.IsMaster))
                                 continue;
                             await DispatchAsync(definition, function, stoppingToken).ConfigureAwait(false);
@@ -64,7 +67,10 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
                 catch (Exception exception) { logger.LogStreamDispatcherFailed(exception); }
-            } while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+                // Remote commits, discovery and lease expiry also need a bounded fallback.
+                observed = await demand.Changed.WaitForChangeAsync(observed, TimeSpan.FromMilliseconds(250), stoppingToken)
+                    .ConfigureAwait(false);
+            } while (!stoppingToken.IsCancellationRequested);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally { await Task.WhenAll(_requests.Values).ConfigureAwait(false); }
@@ -74,7 +80,7 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
     {
         foreach (var function in replicas.Deployments.Functions)
         {
-            string signature = string.Join(',', (function.SubscribeStreams ?? []).Select(item => item.Visibility + ":" + item.Name)) +
+            string signature = string.Join(',', (function.SubscribeStreams ?? []).Select(item => item.Visibility + ":" + item.Name + ":" + item.DeliveryMode)) +
                 FormattableString.Invariant($";{function.StreamMaxAgeSeconds};{function.StreamMaxLength};{function.NumberParallelRequest};{function.NumberParallelRequestPerPod};{function.Visibility}");
             if (_configuration.GetValueOrDefault(function.Deployment) == signature)
                 continue;
@@ -89,11 +95,38 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
     private static bool NeedsSweep(SlimDataPayload payload, DurableStreamDefinition definition)
     {
         long now = DateTime.UtcNow.Ticks;
-        var first = DurableStreamStore.Messages(payload, definition, definition.Earliest - 1, 1).FirstOrDefault();
-        return first is not null && first.AppendedAtTicks <= now - definition.MaxAgeSeconds * TimeSpan.TicksPerSecond ||
-            DurableStreamStore.Subscriptions(payload, definition.Name).Any(subscription =>
-                DurableStreamStore.Deliveries(payload, definition.Name, subscription.Function)
-                    .Any(delivery => delivery.State is "Running" or "WaitingForCallback" && delivery.DeadlineTicks <= now));
+        return DurableStreamStore.AgeExpired(payload, definition, now) ||
+            DurableStreamStore.ActiveAttempts(payload, definition.Name).Any(delivery => delivery.DeadlineTicks <= now);
+    }
+
+    private static string Identity(PodInformation pod) => pod.Uid ?? Proxy.RoutingTarget(pod);
+
+    private async Task RetireMissingAsync(SlimDataPayload payload, DurableStreamDefinition definition,
+        DurableStreamSubscription subscription, DeploymentInformation? function, CancellationToken cancellationToken)
+    {
+        bool webSocket = subscription.ConfigurationFingerprint.Length != 0;
+        var snapshot = replicas.Deployments;
+        if (!webSocket && function is null && snapshot.PresentReplicaIds is null) return;
+        HashSet<string>? present = null;
+        foreach (var delivery in DurableStreamStore.Deliveries(payload, definition.Name, subscription.Function))
+        {
+            if (delivery.State != "Distributing" || delivery.Targets is null ||
+                (!webSocket && snapshot.ObservedAtTicks < delivery.StartedTicks)) continue;
+            present ??= webSocket
+                ? WebSocketDirectoryStore.Connections(payload, DateTime.UtcNow.Ticks)
+                    .Where(c => c.Function == subscription.Function).Select(c => c.Id).ToHashSet(StringComparer.Ordinal)
+                : snapshot.PresentReplicaIds ?? function!.Pods.Where(p => p.AppFailureReason != "ProcessExited")
+                    .Select(Identity).ToHashSet(StringComparer.Ordinal);
+            var missing = delivery.Targets.Where(t => t.State is not ("Acknowledged" or "Removed") &&
+                    (delivery.DeliveryMode == StreamDeliveryMode.BroadcastAll || t.State == "Pending") && !present.Contains(t.Id))
+                .Select(t => t.Id).ToArray();
+            if (missing.Length == 0) continue;
+            await service.MutateAsync(new()
+            {
+                Action = DurableStreamAction.Retire, Stream = definition.Name, ExpectedGeneration = definition.Generation,
+                Function = subscription.Function, MessageId = delivery.MessageId, TargetIds = missing, WebSocket = webSocket
+            }, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task DispatchAsync(DurableStreamDefinition definition, DeploymentInformation function, CancellationToken cancellationToken)
@@ -103,10 +136,10 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
         if (subscription is null) return;
         if (function.DependsOn?.Any(dependency => service.Function(dependency)?.Pods.Any(pod => pod.Ready == true) != true) == true)
             return;
-        var counters = DurableStreamStore.Counters(payload, definition, subscription);
-        if (counters.Lag <= counters.PendingCount &&
-            !DurableStreamStore.Deliveries(payload, definition.Name, function.Deployment)
-                .Any(delivery => delivery.State == "RetryScheduled" && delivery.RetryAtTicks <= DateTime.UtcNow.Ticks))
+        var pending = DurableStreamStore.Deliveries(payload, definition.Name, function.Deployment).ToArray();
+        long now = DateTime.UtcNow.Ticks;
+        if (subscription.NextSequence > definition.Tail &&
+            !pending.Any(item => item.State == "Distributing" || item.State == "RetryScheduled" && item.RetryAtTicks <= now))
             return;
         SlimFaasDefaultConfiguration retry = function.Configuration.DefaultAsync with { Transport = function.Configuration.HttpTransport };
         var localConnections = function.PodType == PodType.WebSocket
@@ -114,11 +147,26 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
                 .Select(static connection => connection.ConnectionId).ToHashSet(StringComparer.Ordinal)
             : null;
         var runningByReplica = DurableStreamStore.RunningByReplica(payload, function.Deployment);
-        var candidates = function.Pods.AsValueEnumerable().Where(pod => pod.Ready == true && !string.IsNullOrEmpty(pod.Ip) &&
-                (localConnections is null || localConnections.Contains(pod.Ip)))
+        var ready = function.Pods.Where(pod => pod.Ready == true && !pod.IsTerminating && !string.IsNullOrEmpty(pod.Ip))
+            .DistinctBy(Identity, StringComparer.Ordinal).ToArray();
+        var targetIds = ready.Select(Identity).ToArray();
+        var candidates = ready.AsValueEnumerable().Where(pod => localConnections is null || localConnections.Contains(pod.Ip))
             .OrderBy(pod => runningByReplica.GetValueOrDefault(Proxy.RoutingTarget(pod))).ToArray();
         foreach (var pod in candidates)
         {
+            var latest = state.Invoke();
+            var current = DurableStreamStore.Subscription(latest, definition.Name, function.Deployment);
+            if (current?.Generation != subscription.Generation || !current.Active) return;
+            string targetId = Identity(pod);
+            var due = DurableStreamStore.Deliveries(latest, definition.Name, function.Deployment)
+                .Where(item => DurableStreamStore.HasWork(item, targetId, now))
+                .MinBy(item => item.MessageId, StringComparer.Ordinal);
+            if (current.NextSequence > definition.Tail && due is null) continue;
+            bool startRound = due is null
+                ? current.DeliveryMode != StreamDeliveryMode.Single || current.PreviousModes is not null
+                : due.DeliveryMode != StreamDeliveryMode.Single && due.State == "RetryScheduled";
+            if (!DurableStreamStore.CanReserve(latest, function.Deployment, Proxy.RoutingTarget(pod),
+                function.NumberParallelRequest, function.NumberParallelRequestPerPod, now)) continue;
             var connection = function.PodType == PodType.WebSocket
                 ? registry.GetConnections(function.Deployment).FirstOrDefault(item => item.ConnectionId == pod.Ip)
                 : null;
@@ -128,35 +176,42 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
             bool transferred = false;
             try
             {
-            var result = await service.MutateAsync(new()
-            {
-                Action = DurableStreamAction.Reserve, Stream = definition.Name, Function = function.Deployment,
-                Owner = _owner, Replica = Proxy.RoutingTarget(pod), MaximumParallel = function.NumberParallelRequest,
-                MaximumPerReplica = function.NumberParallelRequestPerPod, TimeoutSeconds = retry.HttpTimeout,
-                Retries = retry.TimeoutRetries.ToArray(), RetryStatuses = retry.HttpStatusRetries.ToArray()
-            }, cancellationToken).ConfigureAwait(false);
-            if (result.Delivery is not { } delivery) continue;
-            var value = DurableStreamStore.Body(state.Invoke(), definition.Name, delivery.MessageId);
-            if (value.IsEmpty)
-            {
-                await CompleteAsync(delivery, 410, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-            var request = MemoryPackSerializer.Deserialize<CustomRequest>(value.Span) with { FunctionName = function.Deployment };
-            request.Headers.RemoveAll(header => header.Key.StartsWith("SlimFaas-", StringComparison.OrdinalIgnoreCase));
-            request.Headers.Add(new(SlimQueuesWorker.SlimfaasElementId, [delivery.ElementId]));
-            request.Headers.Add(new(SlimQueuesWorker.SlimfaasTryNumber, [delivery.Attempt.ToString(CultureInfo.InvariantCulture)]));
-            request.Headers.Add(new(SlimQueuesWorker.SlimfaasLastTry, [(delivery.Attempt > retry.TimeoutRetries.Count).ToString()]));
-            request.Headers.Add(new("SlimFaas-Stream-Name", [definition.Name]));
-            request.Headers.Add(new("SlimFaas-Stream-Message-Id", [delivery.MessageId]));
-            if (function.PodType == PodType.WebSocket)
-            {
-                connection!.StreamRequests[delivery.ElementId] = 1;
-                transferred = true;
-                await SendWebSocketAsync(delivery, request, connection, cancellationToken).ConfigureAwait(false);
-            }
-            else
-                _requests.Add(delivery.ElementId, SendHttpAsync(delivery, request, pod, retry, cancellationToken));
+                var result = await service.MutateAsync(new()
+                {
+                    Action = DurableStreamAction.Reserve, Stream = definition.Name, Function = function.Deployment,
+                    ExpectedGeneration = definition.Generation, TargetId = targetId, WebSocket = connection is not null,
+                    TargetIds = connection is null && startRound ? targetIds : null,
+                    Owner = _owner, Replica = Proxy.RoutingTarget(pod), MaximumParallel = function.NumberParallelRequest,
+                    MaximumPerReplica = function.NumberParallelRequestPerPod, TimeoutSeconds = retry.HttpTimeout,
+                    Retries = retry.TimeoutRetries.ToArray(), RetryStatuses = retry.HttpStatusRetries.ToArray()
+                }, cancellationToken).ConfigureAwait(false);
+                if (result.Delivery is not { } delivery) continue;
+                var committed = state.Invoke();
+                if (DurableStreamStore.Attempt(committed, delivery.ElementId) is null)
+                    committed = await service.ReadAsync(cancellationToken).ConfigureAwait(false);
+                var value = DurableStreamStore.Body(committed, definition.Name, delivery.MessageId);
+                if (value.IsEmpty)
+                {
+                    await CompleteAsync(delivery, 410, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                var request = MemoryPackSerializer.Deserialize<CustomRequest>(value.Span) with { FunctionName = function.Deployment };
+                request.Headers.RemoveAll(header => header.Key.StartsWith("SlimFaas-", StringComparison.OrdinalIgnoreCase));
+                request.Headers.Add(new(SlimQueuesWorker.SlimfaasElementId, [delivery.ElementId]));
+                request.Headers.Add(new(SlimQueuesWorker.SlimfaasTryNumber, [delivery.Attempt.ToString(CultureInfo.InvariantCulture)]));
+                request.Headers.Add(new(SlimQueuesWorker.SlimfaasLastTry, [(delivery.Attempt > delivery.Retries.Length).ToString()]));
+                StreamPublisher.Forward(request, DurableStreamStore.Publication(committed, definition.Name, delivery.MessageId));
+                request.Headers.Add(new("SlimFaas-Stream-Delivery-Mode", [delivery.DeliveryMode.ToString()]));
+                request.Headers.Add(new("SlimFaas-Stream-Name", [definition.Name]));
+                request.Headers.Add(new("SlimFaas-Stream-Message-Id", [delivery.MessageId]));
+                if (function.PodType == PodType.WebSocket)
+                {
+                    connection!.StreamRequests[delivery.ElementId] = 1;
+                    transferred = true;
+                    await SendWebSocketAsync(delivery, request, connection, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                    _requests.Add(delivery.ElementId, SendHttpAsync(delivery, request, pod, retry, cancellationToken));
             }
             finally
             {
@@ -180,7 +235,7 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
                         static header => header.Values.AsValueEnumerable().Select(static value => value ?? "").ToArray()),
                     Body = request.Body is null ? null : Convert.ToBase64String(request.Body),
                     TryNumber = delivery.Attempt, IsLastTry = delivery.Attempt > delivery.Retries.Length,
-                    StreamName = delivery.Stream, MessageId = delivery.MessageId
+                    StreamName = delivery.Stream, MessageId = delivery.MessageId, DeliveryMode = delivery.DeliveryMode.ToString()
                 }, AppJsonContext.Default.AsyncRequestPayload)
             }, cancellationToken).ConfigureAwait(false);
         }
@@ -201,7 +256,7 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
         {
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             using var response = await sender.SendStreamHttpRequestAsync(request,
-                retry with { TimeoutRetries = [], HttpStatusRetries = [] },
+                retry with { HttpTimeout = delivery.TimeoutSeconds, TimeoutRetries = [], HttpStatusRetries = [] },
                 baseUrl: SlimDataEndpoint.Get(pod, options.Value.BaseFunctionPodUrl, namespaceProvider.CurrentNamespace),
                 cancellationToken: cancellation, reservedPodIp: pod.Ip).ConfigureAwait(false);
             code = (int)response.StatusCode;

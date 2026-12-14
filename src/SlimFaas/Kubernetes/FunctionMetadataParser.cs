@@ -1,3 +1,4 @@
+using SlimData;
 using System.Text.Json;
 using System.Globalization;
 
@@ -56,7 +57,7 @@ public sealed record FunctionMetadata(
     }
 }
 
-public sealed record SubscribeStream(string Name, FunctionVisibility Visibility);
+public sealed record SubscribeStream(string Name, FunctionVisibility Visibility, StreamDeliveryMode DeliveryMode = StreamDeliveryMode.Single);
 
 public static class FunctionMetadataParser
 {
@@ -147,9 +148,19 @@ public static class FunctionMetadataParser
                     throw new FormatException("SlimFaas/SubscribeStream has an invalid visibility.");
                 name = token[(separator + 1)..].Trim();
             }
+            var mode = StreamDeliveryMode.Single;
+            int suffix = name.IndexOf(':', StringComparison.Ordinal);
+            if (suffix >= 0)
+            {
+                string raw = name[(suffix + 1)..].Trim();
+                if (!Enum.TryParse(raw, true, out mode) || !Enum.IsDefined(mode) ||
+                    !raw.Equals(mode.ToString(), StringComparison.OrdinalIgnoreCase))
+                    throw new FormatException("Invalid Stream delivery mode.");
+                name = name[..suffix].Trim();
+            }
             if (!IdValidator.IsSafeId(name) || !names.Add(name))
                 throw new FormatException("SlimFaas/SubscribeStream requires unique, safe Stream names.");
-            result.Add(new(name, visibility));
+            result.Add(new(name, visibility, mode));
         }
         return result;
     }

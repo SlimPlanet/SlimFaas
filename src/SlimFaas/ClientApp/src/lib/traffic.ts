@@ -1,5 +1,5 @@
 import type { NetworkActivityEvent } from '../types.ts';
-import { eventPath, selectedEvent, type Topology } from './topology.ts';
+import { eventPath, isStreamAck, selectedEvent, type Topology } from './topology.ts';
 
 export const ANIMATION_LIMIT = 200;
 export const SPEEDS = { Fast: 450, Normal: 800, Slow: 1400 } as const;
@@ -59,7 +59,7 @@ export class TrafficPlayback {
 
   private correlatedParent(event: NetworkActivityEvent): Receipt | undefined {
     if (!event.StreamName) return this.records.get(event.CorrelationId ?? '');
-    if (event.Type !== 'stream_ack') return undefined;
+    if (!isStreamAck(event)) return undefined;
     // Stream correlation identifies the delivery attempt, not an HTTP activity event.
     for (const id of this.children.get(event.CorrelationId ?? '') ?? []) {
       const receipt = this.records.get(id);
@@ -83,7 +83,7 @@ export class TrafficPlayback {
   /** The same presentation rules apply to moving markers and their static links. */
   visualKind(event: NetworkActivityEvent): MessageKind | null {
     if (event.StreamName) return event.Type === 'stream_append' ? 'publication' :
-      event.Type === 'stream_delivery' ? 'queue' : event.Type === 'stream_ack' ? 'reply' : null;
+      event.Type === 'stream_delivery' ? 'queue' : isStreamAck(event) ? 'reply' : null;
     if (['dead_letter_deleted', 'dead_letter_expired', 'dead_letter_evicted'].includes(event.Type)) return null;
     if (event.Type === 'request_waiting' || event.Type === 'request_started') return null;
     // The HTTP response is transport metadata. The queue worker records the
@@ -175,7 +175,7 @@ export class TrafficPlayback {
         const queued = !!dispatchIdentity(event);
         const finish = (end = now) => { receipt.end = end; this.pending.delete(id); changed = true; };
         if (now - receipt.received >= INCOMPLETE_MS) { finish(); this.omitted++; continue; }
-        if (event.CorrelationId && !queued && (!event.StreamName || event.Type === 'stream_ack')) {
+        if (event.CorrelationId && !queued && (!event.StreamName || isStreamAck(event))) {
           if (!parent) {
             if (now - receipt.received >= MISSING_PARENT_MS) finish();
             continue;

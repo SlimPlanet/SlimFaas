@@ -3,7 +3,13 @@ export interface StreamSummary {
   OldestAppendedAt: string | null; NewestAppendedAt: string | null; MaxAgeSeconds: number; MaxLength: number;
   EarliestMessageId: string | null; LatestMessageId: string | null; Generation: string; CapturedAt: string; Revision: number;
 }
+export type DeliveryMode = 'Single' | 'BroadcastAny' | 'BroadcastAll';
+export interface StreamDelivery {
+  Function: string; DeliveryMode: DeliveryMode; Outcome: string; Replica: string | null;
+  State: string; Attempt: number; LastStatus: number; RetryAt: string | null;
+}
 export interface StreamFunction {
+  DeliveryMode?: DeliveryMode;
   Stream: string; Function: string; Active: boolean; Generation: string; StartSequence: number;
   AcknowledgedThrough: number; LastAcknowledged: number; RetentionGapCount: number; Lag: number;
   PendingCount: number; WaitingForCallbackCount: number; RetryScheduledCount: number; FailedCount: number;
@@ -26,7 +32,13 @@ export const isStreamSummary = (value: unknown): value is StreamSummary => objec
   strings(value, ['Name', 'Visibility', 'Generation', 'CapturedAt']) &&
   numbers(value, ['RetainedMessageCount', 'VisibleFunctionCount', 'MaxAgeSeconds', 'MaxLength', 'Revision']) &&
   ['OldestAppendedAt', 'NewestAppendedAt', 'EarliestMessageId', 'LatestMessageId'].every(key => value[key] === null || typeof value[key] === 'string');
+const validMode = (mode: unknown) => mode === 'Single' || mode === 'BroadcastAny' || mode === 'BroadcastAll';
+export const isStreamDelivery = (value: unknown): value is StreamDelivery => object(value) &&
+  validMode(value.DeliveryMode) && strings(value, ['Function', 'Outcome', 'State']) &&
+  numbers(value, ['Attempt', 'LastStatus']) && (value.Replica === null || typeof value.Replica === 'string') &&
+  (value.RetryAt === null || typeof value.RetryAt === 'string');
 export const isStreamFunction = (value: unknown): value is StreamFunction => object(value) &&
+  (value.DeliveryMode === undefined || validMode(value.DeliveryMode)) &&
   strings(value, ['Stream', 'Function', 'Generation', 'CapturedAt']) && typeof value.Active === 'boolean' &&
   (value.LastStatus === null || typeof value.LastStatus === 'number') &&
   numbers(value, ['StartSequence', 'AcknowledgedThrough', 'LastAcknowledged', 'RetentionGapCount', 'Lag', 'PendingCount',

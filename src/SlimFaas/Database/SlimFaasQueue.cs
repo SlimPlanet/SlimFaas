@@ -13,7 +13,11 @@ public class SlimFaasQueue(IDatabaseService databaseService) : ISlimFaasQueue
 
     public async Task<IList<QueueData>?> DequeueAsync(string key, int count = 1, IList<string>? reservedIps = null)
     {
-        var data = await databaseService.ListRightPopAsync($"{KeyPrefix}{key}", Guid.NewGuid().ToString(), count, reservedIps);
+        string transaction = Guid.NewGuid().ToString();
+        var data = await databaseService.ListRightPopAsync($"{KeyPrefix}{key}", transaction, count, reservedIps);
+        if (data is not null)
+            foreach (var item in data)
+                item.ProducerToken = StreamPublication.Token(key, item.Id, item.TryNumber, transaction);
         return data;
     }
 

@@ -282,7 +282,8 @@ public sealed class SlimFaasClient : IAsyncDisposable
             {
                 DependsOn = _config.DependsOn,
                 SubscribeStreams = _config.SubscribeStreams.Select(item => new SubscribeEventConfigDto
-                    { Name = item.Name, Visibility = item.Visibility?.ToString() }).ToList(),
+                    { Name = item.Name, Visibility = item.Visibility?.ToString(),
+                      DeliveryMode = item.DeliveryMode == StreamDeliveryMode.Single ? null : item.DeliveryMode.ToString() }).ToList(),
                 StreamMaxAgeSeconds = _config.StreamMaxAgeSeconds,
                 StreamMaxLength = _config.StreamMaxLength,
                 SubscribeEvents = _config.SubscribeEvents
@@ -341,6 +342,9 @@ public sealed class SlimFaasClient : IAsyncDisposable
             _connectionId = resp.ConnectionId;
             if (_config.SubscribeStreams.Count > 0 && !resp.Capabilities.Contains("streams-v1", StringComparer.Ordinal))
                 throw new SlimFaasRegistrationException("This server does not support durable Streams.");
+            if (_config.SubscribeStreams.Any(item => item.DeliveryMode != StreamDeliveryMode.Single) &&
+                !resp.Capabilities.Contains("streams-broadcast-v1", StringComparer.Ordinal))
+                throw new SlimFaasRegistrationException("This server does not support Stream broadcast.");
             _logger.LogRegisteredSuccessfullyConnectionId(_connectionId);
             return;
         }
@@ -488,6 +492,7 @@ public sealed class SlimFaasClient : IAsyncDisposable
                         throw new InvalidDataException("Stream delivery is missing its message identity.");
                     var message = new SlimFaasStreamMessage
                     {
+                        DeliveryMode = Enum.Parse<StreamDeliveryMode>(reqDto.DeliveryMode ?? "Single"),
                         StreamName = reqDto.StreamName, MessageId = reqDto.MessageId, ElementId = reqDto.ElementId,
                         Method = reqDto.Method, Path = reqDto.Path, Query = reqDto.Query, Headers = reqDto.Headers,
                         Body = reqDto.Body is null ? null : Convert.FromBase64String(reqDto.Body),

@@ -111,7 +111,7 @@ jobs:
         run: >-
           uv run --locked --no-sync --no-build --project client/python/slimfaas-client
           python .bin/test-slimdata-local-chaos.py --output artifacts/local-chaos/websocket
-          --scenarios websocket --delivery-diagnostics --request-timeout 120 --recovery-timeout 300
+          --scenarios broadcast,websocket --delivery-diagnostics --request-timeout 120 --recovery-timeout 300
       - name: Recover Async delivery after a WebSocket owner timeout
         env:
           PYTHONPATH: client/python/slimfaas-client/src

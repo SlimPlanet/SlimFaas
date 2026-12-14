@@ -175,6 +175,24 @@ To check the negotiated protocols across the cluster, use the following PromQL q
 sum by (operation, protocol) (rate(slimfaas_slimdata_http_requests_total[5m]))
 ```
 
+## Durable Stream delivery
+
+The `SlimFaas.Streams` activity source records Stream operations. Delivery spans
+include `messaging.destination.name`, `messaging.message.id` and `slimfaas.stream.*`
+attributes for mode, event, attempt, replica, target count, removals and outcome
+when available. The meter of the same name exports the following instruments.
+
+| Instrument | Meaning |
+| --- | --- |
+| `slimfaas.stream.events` | Operations by `mode` and `event`, including delivery, redelivery, callback wait, target ACK and function ACK |
+| `slimfaas.stream.targets` | Target count sampled at each reservation |
+| `slimfaas.stream.targets.removed` | Targets removed after disappearance |
+
+A `stream_target_ack` records progress toward a function ACK. Use `stream_ack`
+for the committed function outcome. Message and replica identities stay out of
+metric labels. Inspect [retained deliveries](streams.md#observe-without-consuming)
+for the current durable state.
+
 ## SlimData Raft progress
 
 Raft transition messages use the structured fields `LastLogIndex`,

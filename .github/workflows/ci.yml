@@ -147,9 +147,9 @@ jobs:
           if-no-files-found: warn
 
   traffic-e2e:
-    name: Native traffic animations (Playwright)
+    name: Native traffic animations (Playwright) and Kubernetes Streams
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       DASHBOARD_COVERAGE_DIR: ${{ github.workspace }}/artifacts/dashboard-coverage
     steps:
@@ -176,6 +176,11 @@ jobs:
       - name: Test traffic animations on three nodes
         working-directory: src/SlimFaas/ClientApp
         run: npm run test:e2e
+      - name: Test durable broadcast on Kubernetes with a replacement pod
+        run: |
+          dotnet publish src/SlimFaas/SlimFaas.csproj -c Release -p:PublishAot=false -p:PublishTrimmed=false \
+            -p:SkipClientAppBuild=true -p:UseAppHost=false --self-contained false -o artifacts/streams-kind/runtime
+          bash .bin/test-kubernetes-streams.sh
       - name: Export dashboard browser and unit coverage
         working-directory: src/SlimFaas/ClientApp
         run: |

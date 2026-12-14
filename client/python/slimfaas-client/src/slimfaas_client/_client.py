@@ -286,6 +286,9 @@ class SlimFaasClient:
                     raise SlimFaasRegistrationError(error)
                 if self._config.subscribe_streams and "streams-v1" not in resp_payload.get("capabilities", []):
                     raise SlimFaasRegistrationError("This server does not support durable Streams.")
+                if (any(s.delivery_mode.value != "Single" for s in self._config.subscribe_streams)
+                        and "streams-broadcast-v1" not in resp_payload.get("capabilities", [])):
+                    raise SlimFaasRegistrationError("This server does not support Stream broadcast.")
                 self._connection_id = resp_payload.get("connectionId")
                 logger.info(
                     "Registered successfully. connectionId=%s",

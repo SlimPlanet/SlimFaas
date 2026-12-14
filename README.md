@@ -187,7 +187,7 @@ Check out:
     - [User Interface](docs/user-interface.md) – Monitor functions, queues, jobs, and real-time messages.
     - [Clients](docs/clients.md) – Integrate SlimFaas with .NET and Python applications.
     - [Events](docs/events.md) – Use internal publish/subscribe events.
-    - [Streams](docs/streams.md) - Durable events, retained history, and independent HTTP/WebSocket function consumption.
+    - [Streams](docs/streams.md) - Durable events and retained history. Each HTTP or WebSocket subscription can deliver to one replica, accept the first success or wait for all ready replicas. Try the [broadcast demo](docs/guided-tour.md#broadcast-to-two-ready-replicas).
     - [Jobs](docs/jobs.md) – Define, schedule, and run one-off jobs.
     - [OpenTelemetry](docs/opentelemetry.md) – Enable distributed tracing, metrics, and logs.
     - [Benchmarks](docs/benchmarking.md) – Measure sync/async, data, Files, Streams, Jobs and WebSocket throughput, CPU/RAM, latency and native-local scaling; export campaign tables offline.

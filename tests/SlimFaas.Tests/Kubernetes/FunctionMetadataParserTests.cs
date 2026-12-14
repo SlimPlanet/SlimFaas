@@ -6,6 +6,29 @@ namespace SlimFaas.Tests.Kubernetes;
 
 public sealed class FunctionMetadataParserTests
 {
+    [Theory]
+    [InlineData("Private:orders:")]
+    [InlineData("Public:orders:2")]
+    [InlineData("Public:orders:Broadcast")]
+    [InlineData("Public:orders:BroadcastAll:extra")]
+    [InlineData("Public:orders:BroadcastAll,orders")]
+    public void Invalid_delivery_modes_and_repeated_streams_are_rejected(string value)
+    {
+        Assert.Throws<FormatException>(() => FunctionMetadataParser.Parse(new Dictionary<string, string>
+            { [FunctionAnnotationNames.SubscribeStream] = value }, "worker"));
+    }
+
+    [Fact]
+    public void Delivery_modes_belong_to_individual_subscriptions()
+    {
+        var result = FunctionMetadataParser.Parse(new Dictionary<string, string>
+        {
+            [FunctionAnnotationNames.SubscribeStream] = "orders,Private:chat:BroadcastAny,Public:audit:BroadcastAll"
+        }, "worker");
+        Assert.Equal(new[] { "Single", "BroadcastAny", "BroadcastAll" },
+            result.SubscribeStreams!.Select(s => s.DeliveryMode.ToString()));
+    }
+
     [Fact]
     public void ParsePrefersCanonicalMinimumsAndWarnsOncePerFunctionAndLegacyName()
     {
