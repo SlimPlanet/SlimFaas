@@ -20,7 +20,7 @@ public sealed record FunctionHttpTransport
     public FunctionHttpProtocol Protocol { get; init; } = FunctionHttpProtocol.Auto;
     public bool UseTls { get; init; }
     public bool EnableMultipleHttp2Connections { get; init; } = true;
-    public int MaxConnectionsPerServer { get; init; } = int.MaxValue;
+    public int MaxConnectionsPerServer { get; init; } = 128;
 
     internal void Apply(HttpRequestMessage request, string functionName)
     {

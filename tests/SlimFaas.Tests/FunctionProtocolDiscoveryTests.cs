@@ -29,7 +29,7 @@ public sealed class FunctionProtocolDiscoveryTests
         FunctionHttpTransport transport = FunctionMetadataParser.Parse(annotations, "worker").Configuration.HttpTransport;
         Assert.Equal(FunctionHttpProtocol.Auto, transport.Protocol);
         Assert.True(transport.EnableMultipleHttp2Connections);
-        Assert.Equal(int.MaxValue, transport.MaxConnectionsPerServer);
+        Assert.Equal(128, transport.MaxConnectionsPerServer);
     }
 
     [Fact]
