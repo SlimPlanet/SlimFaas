@@ -24,7 +24,7 @@ public sealed record FunctionHttpTransport
 
     internal void Apply(HttpRequestMessage request, string functionName)
     {
-        var destination = request.RequestUri!;
+        Uri destination = request.RequestUri!;
         if (UseTls && destination.Scheme == Uri.UriSchemeHttp)
             request.RequestUri = new UriBuilder(destination) { Scheme = Uri.UriSchemeHttps }.Uri;
 

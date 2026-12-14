@@ -108,7 +108,7 @@ public static class StreamEndpoints
             }
         }
         finally { ArrayPool<byte>.Shared.Return(chunk); }
-        var headers = ProxyHeaders.Capture(context.Request.Headers);
+        List<CustomHeader> headers = ProxyHeaders.Capture(context.Request.Headers);
         var request = new CustomRequest(headers, buffer.ToArray(), "", "/" + (functionPath ?? "").TrimStart('/'),
             "POST", context.Request.QueryString.ToUriComponent());
         var result = await service.MutateAsync(new()

@@ -4,7 +4,7 @@ internal static class InternalHttpClientHandler
 {
     public static SocketsHttpHandler CreateForFunctions(bool allowUnsecureSsl)
     {
-        var handler = Create(allowUnsecureSsl, TimeSpan.FromMinutes(5));
+        SocketsHttpHandler handler = Create(allowUnsecureSsl, TimeSpan.FromMinutes(5));
         // A 307/308 must reach the caller without replaying the body. Cookies belong to the caller.
         handler.AllowAutoRedirect = false;
         handler.UseCookies = false;

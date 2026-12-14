@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
 using SlimFaas.Jobs;
@@ -367,13 +368,18 @@ public static class SyncFunctionEndpoints
 
     private static void CopyFromTargetResponseHeaders(HttpContext context, HttpResponseMessage responseMessage)
     {
-        var connection = ProxyHeaders.ConnectionTokens(responseMessage.Headers.Connection);
-        foreach (var header in responseMessage.Headers)
-            if (ProxyHeaders.Forward(header.Key, connection))
-                context.Response.Headers[header.Key] = ToStringValues(header.Value);
-        foreach (var header in responseMessage.Content.Headers)
-            if (ProxyHeaders.Forward(header.Key, connection))
-                context.Response.Headers[header.Key] = ToStringValues(header.Value);
+        HashSet<string>? connection = ProxyHeaders.ConnectionTokens(responseMessage.Headers.Connection);
+        CopyHeaders(responseMessage.Headers);
+        CopyHeaders(responseMessage.Content.Headers);
+
+        void CopyHeaders(HttpHeaders source)
+        {
+            foreach ((string name, IEnumerable<string> values) in source)
+            {
+                if (!ProxyHeaders.Forward(name, connection)) continue;
+                context.Response.Headers[name] = ToStringValues(values);
+            }
+        }
     }
 
     private static StringValues ToStringValues(IEnumerable<string> values)

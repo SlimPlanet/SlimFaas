@@ -12,7 +12,7 @@ public sealed class LocalManifestLoaderTests
         using var directory = new TemporaryDirectory();
         string yaml = ValidYaml().Replace("nodeHttpPortBase: 41001",
             "nodeHttpPortBase: 41001\n  nodeH2cPortBase: 42001", StringComparison.Ordinal);
-        var cluster = LocalManifestLoader.Load(directory.Write("valid.yaml", yaml)).Manifest.Cluster;
+        LocalClusterManifest cluster = LocalManifestLoader.Load(directory.Write("valid.yaml", yaml)).Manifest.Cluster;
         Assert.Equal(42001, cluster.NodeH2cPortBase);
         Assert.Equal(42002, cluster.NodePorts(1)[2]);
         string overlapping = directory.Write("overlap.yaml", yaml.Replace("42001", "41001", StringComparison.Ordinal));

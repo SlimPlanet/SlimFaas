@@ -316,7 +316,7 @@ public static class FunctionEndpointsHelpers
         // ILoggerFactory.CreateLogger(string) which takes a lock on every call.
         var logger = context.RequestServices.GetRequiredService<ILogger<FunctionEndpointsHelpersLog>>();
         context.Items.Remove(FileAdmissionService.ContextKey);
-        var customHeaders = ProxyHeaders.Capture(contextRequest.Headers);
+        List<CustomHeader> customHeaders = ProxyHeaders.Capture(contextRequest.Headers);
 
         string requestMethod = contextRequest.Method;
         byte[]? requestBodyBytes = null;

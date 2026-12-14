@@ -90,7 +90,7 @@ public sealed class LocalTcpGateway : IAsyncDisposable
     // partial prefaces, and stop reading as soon as an HTTP/1.x method diverges.
     internal static async Task<ReadOnlyMemory<byte>> ReadPrefixAsync(Stream stream, CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         byte[] buffer = new byte[H2cProbe.ClientPreface.Length];
         int length = 0;

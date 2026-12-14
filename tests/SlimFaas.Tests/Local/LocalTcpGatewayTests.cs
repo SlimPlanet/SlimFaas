@@ -16,7 +16,7 @@ public sealed class LocalTcpGatewayTests
     {
         byte[] bytes = Encoding.ASCII.GetBytes(input);
         using var stream = new FragmentedStream(bytes);
-        var prefix = await LocalTcpGateway.ReadPrefixAsync(stream, CancellationToken.None);
+        ReadOnlyMemory<byte> prefix = await LocalTcpGateway.ReadPrefixAsync(stream, CancellationToken.None);
         Assert.Equal(length, prefix.Length);
         Assert.Equal(h2c, prefix.Span.SequenceEqual(H2cProbe.ClientPreface));
         Assert.Equal(bytes[..length], prefix.ToArray());

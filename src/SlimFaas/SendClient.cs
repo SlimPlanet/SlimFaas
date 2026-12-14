@@ -8,6 +8,8 @@ using SlimFaas.Kubernetes;
 using SlimFaas.Options;
 
 using System.Globalization;
+using ZLinq;
+
 namespace SlimFaas;
 
 public interface ISendClient
@@ -279,9 +281,9 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
 
         // Older queue entries may still contain connection-specific headers.
         HashSet<string>? connection = null;
-        foreach (var header in context.Headers)
-            if (header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase))
-                connection = ProxyHeaders.ConnectionTokens(header.Values, connection);
+        foreach (CustomHeader header in context.Headers.AsValueEnumerable()
+                     .Where(static header => header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)))
+            connection = ProxyHeaders.ConnectionTokens(header.Values, connection);
 
         foreach (CustomHeader header in context.Headers)
         {
@@ -535,7 +537,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
         CopyFromOriginalRequestContentAndHeaders(context, requestMessage);
 
         requestMessage.RequestUri = targetUri;
-        var connection = ProxyHeaders.ConnectionTokens(context.Request.Headers.Connection);
+        HashSet<string>? connection = ProxyHeaders.ConnectionTokens(context.Request.Headers.Connection);
         foreach (KeyValuePair<string, StringValues> header in context.Request.Headers)
         {
             if (!ProxyHeaders.Forward(header.Key, connection))

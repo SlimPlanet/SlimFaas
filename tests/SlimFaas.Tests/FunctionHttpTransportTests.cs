@@ -30,13 +30,13 @@ public sealed class FunctionHttpTransportTests
     [InlineData("H2c", 2, HttpVersionPolicy.RequestVersionExact)]
     public void Metadata_selects_the_request_version(string protocol, int major, HttpVersionPolicy policy)
     {
-        var metadata = FunctionMetadataParser.Parse(new Dictionary<string, string>
+        FunctionMetadata metadata = FunctionMetadataParser.Parse(new Dictionary<string, string>
         {
             ["SlimFaas/Configuration"] = $$$"""
                 {"HttpTransport":{"Protocol":"{{{protocol}}}","EnableMultipleHttp2Connections":true,"MaxConnectionsPerServer":3}}
                 """
         }, "worker");
-        var settings = metadata.Configuration.HttpTransport;
+        FunctionHttpTransport settings = metadata.Configuration.HttpTransport;
         using var request = new HttpRequestMessage(HttpMethod.Post,
             new Uri(protocol == "H2c" ? "http://localhost" : "https://localhost"));
         settings.Apply(request, "worker");
@@ -92,17 +92,17 @@ public sealed class FunctionHttpTransportTests
     [InlineData(FunctionHttpProtocol.Http2OrLower, true, 2, true)]
     public async Task Tls_negotiates_before_sending_a_post(FunctionHttpProtocol protocol, bool h2, int expected, bool resetAfterBody = false)
     {
-        using var key = RSA.Create(2048);
+        using RSA key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         var names = new SubjectAlternativeNameBuilder();
         names.AddIpAddress(IPAddress.Loopback);
         certificateRequest.CertificateExtensions.Add(names.Build());
-        using var selfSigned = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(10));
+        using X509Certificate2 selfSigned = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(10));
         // Schannel needs a key container for the server handshake on Windows.
-        using var certificate = X509CertificateLoader.LoadPkcs12(
+        using X509Certificate2 certificate = X509CertificateLoader.LoadPkcs12(
             selfSigned.ExportPkcs12(Pkcs12ExportPbeParameters.Pbes2Aes256Sha256, password: null),
             password: null, X509KeyStorageFlags.UserKeySet);
-        var builder = WebApplication.CreateSlimBuilder();
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseKestrelHttpsConfiguration().ConfigureKestrel(server =>
         {
@@ -113,7 +113,7 @@ public sealed class FunctionHttpTransportTests
                 if (!h2) listen.Protocols = HttpProtocols.Http1;
             });
         });
-        await using var target = builder.Build();
+        await using WebApplication target = builder.Build();
         int calls = 0;
         target.MapPost("/run", async (HttpContext context) =>
         {
@@ -125,7 +125,7 @@ public sealed class FunctionHttpTransportTests
         });
         await target.StartAsync();
         using var http = new HttpClient(new FunctionHttpHandler(true));
-        var sender = Sender(http, target.Urls.Single().Replace("https://", "http://", StringComparison.Ordinal));
+        SendClient sender = Sender(http, target.Urls.Single().Replace("https://", "http://", StringComparison.Ordinal));
         var settings = new SlimFaasSyncConfiguration { Transport = new() { Protocol = protocol, UseTls = true } };
         var context = new DefaultHttpContext();
         context.Request.Method = "POST";
@@ -139,7 +139,7 @@ public sealed class FunctionHttpTransportTests
         }
         else
         {
-            using var response = await sender.SendHttpRequestSync(context, "worker", "run", "", settings);
+            using HttpResponseMessage response = await sender.SendHttpRequestSync(context, "worker", "run", "", settings);
             Assert.Equal(expected, response.Version.Major);
             Assert.Equal(expected == 2 ? "HTTP/2" : "HTTP/1.1", await response.Content.ReadAsStringAsync());
             Assert.Equal(1, calls);
@@ -152,7 +152,7 @@ public sealed class FunctionHttpTransportTests
     public async Task Queued_publish_and_stream_deliveries_use_h2c_and_keep_ids_on_retry(FunctionHttpProtocol protocol)
     {
         var calls = new List<string>();
-        await using var target = Server();
+        await using WebApplication target = Server();
         target.MapPost("/run", (HttpContext context) =>
         {
             calls.Add($"{context.Request.Protocol} {context.Request.Headers["SlimFaas-Element-Id"]} {context.Request.Headers["X-Hop"]}");
@@ -161,14 +161,14 @@ public sealed class FunctionHttpTransportTests
         await target.StartAsync();
         using var http = new HttpClient(new FunctionHttpHandler(false));
         string url = target.Urls.Single();
-        var sender = Sender(http, url);
+        SendClient sender = Sender(http, url);
         var request = new CustomRequest([new("Connection", ["X-Hop"]), new("x-hop", ["secret"]),
             new("SlimFaas-Element-Id", ["stable"])], [1], "worker", "run", "POST", "");
         var settings = new SlimFaasDefaultConfiguration { Transport = new() { Protocol = protocol }, TimeoutRetries = [0] };
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        using var publish = await sender.SendHttpRequestAsync(request, settings, url, cancellation);
-        using var queued = await sender.SendHttpRequestAsync(request, settings, url, cancellation, activityQueueName: "worker");
-        using var stream = await sender.SendStreamHttpRequestAsync(request, settings, url, cancellation, "127.0.0.1");
+        using HttpResponseMessage publish = await sender.SendHttpRequestAsync(request, settings, url, cancellation);
+        using HttpResponseMessage queued = await sender.SendHttpRequestAsync(request, settings, url, cancellation, activityQueueName: "worker");
+        using HttpResponseMessage stream = await sender.SendStreamHttpRequestAsync(request, settings, url, cancellation, "127.0.0.1");
         Assert.All(new[] { publish, queued, stream }, response => Assert.Equal(HttpStatusCode.NoContent, response.StatusCode));
         Assert.Equal(4, calls.Count);
         Assert.All(calls, call => Assert.Equal("HTTP/2 stable ", call));
@@ -179,7 +179,7 @@ public sealed class FunctionHttpTransportTests
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var target = Server(1);
+        await using WebApplication target = Server(1);
         target.MapGet("/run", async context =>
         {
             context.Response.Headers["X-Connection"] = context.Connection.Id;
@@ -189,7 +189,7 @@ public sealed class FunctionHttpTransportTests
         });
         await target.StartAsync(deadline.Token);
         using var http = new HttpClient(new FunctionHttpHandler(false));
-        var sender = Sender(http, target.Urls.Single());
+        SendClient sender = Sender(http, target.Urls.Single());
         var settings = new SlimFaasSyncConfiguration
         {
             Transport = H2c with { EnableMultipleHttp2Connections = true, MaxConnectionsPerServer = 2 }
@@ -197,14 +197,14 @@ public sealed class FunctionHttpTransportTests
         Task<HttpResponseMessage> Open() => sender.SendHttpRequestSync(Get(deadline.Token), "worker", "run", "", settings);
         try
         {
-            using var first = await Open();
-            using var second = await Open();
+            using HttpResponseMessage first = await Open();
+            using HttpResponseMessage second = await Open();
             string[] ids = [Connection(first), Connection(second)];
             Assert.NotEqual(ids[0], ids[1]);
-            var pending = Open();
+            Task<HttpResponseMessage> pending = Open();
             await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(TimeSpan.FromMilliseconds(250)));
             release.SetResult();
-            using var third = await pending;
+            using HttpResponseMessage third = await pending;
             Assert.Contains(Connection(third), ids);
             Assert.Equal("AB", await third.Content.ReadAsStringAsync(deadline.Token));
         }
@@ -217,23 +217,23 @@ public sealed class FunctionHttpTransportTests
     public async Task Multiplexed_sse_is_incremental_and_cancellation_and_truncation_are_isolated(FunctionHttpProtocol protocol)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var token = deadline.Token;
+        CancellationToken token = deadline.Token;
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var truncate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int attempts = 0;
-        await using var target = Server();
-        target.MapGet("/{path}", async context =>
+        await using WebApplication target = Server();
+        target.MapGet("/{path}", async (string path, HttpContext context) =>
         {
             context.Response.ContentType = "text/event-stream";
             context.Response.Headers["X-Connection"] = context.Connection.Id;
             await context.Response.WriteAsync("id: 1\ndata: A\n\n", context.RequestAborted);
-            if (context.Request.Path == "/cancel")
+            if (path == "cancel")
             {
-                using var registration = context.RequestAborted.Register(() => cancelled.TrySetResult());
+                using CancellationTokenRegistration registration = context.RequestAborted.Register(() => cancelled.TrySetResult());
                 await Task.Delay(Timeout.Infinite, context.RequestAborted);
             }
-            else if (context.Request.Path == "/partial")
+            else if (path == "partial")
             {
                 Interlocked.Increment(ref attempts);
                 await truncate.Task.WaitAsync(context.RequestAborted);
@@ -246,13 +246,13 @@ public sealed class FunctionHttpTransportTests
             }
         });
         await target.StartAsync(token);
-        await using var proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token);
-        using var client = Client(proxy);
+        await using WebApplication proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token);
+        using HttpClient client = Client(proxy);
         try
         {
-            using var first = await client.GetAsync("/function/worker/cancel", HttpCompletionOption.ResponseHeadersRead, token);
-            using var other = await client.GetAsync("/function/worker/other", HttpCompletionOption.ResponseHeadersRead, token);
-            using var partial = await client.GetAsync("/function/worker/partial", HttpCompletionOption.ResponseHeadersRead, token);
+            using HttpResponseMessage first = await client.GetAsync("/function/worker/cancel", HttpCompletionOption.ResponseHeadersRead, token);
+            using HttpResponseMessage other = await client.GetAsync("/function/worker/other", HttpCompletionOption.ResponseHeadersRead, token);
+            using HttpResponseMessage partial = await client.GetAsync("/function/worker/partial", HttpCompletionOption.ResponseHeadersRead, token);
             Assert.Equal(HttpVersion.Version20, other.Version);
             Assert.Equal(Connection(first), Connection(other));
             Assert.Equal(Connection(first), Connection(partial));
@@ -276,13 +276,13 @@ public sealed class FunctionHttpTransportTests
         // This fixture supplies the application replay store. Exercise both real SendClient
         // paths without assuming that a queued HTTP 202 creates a response log.
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var token = deadline.Token;
+        CancellationToken token = deadline.Token;
         byte[] first = "id: 1\ndata: first\n\n"u8.ToArray();
         byte[] last = "id: 2\ndata: last\n\n"u8.ToArray();
         var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var captured = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         int executions = 0;
-        await using var target = Server();
+        await using WebApplication target = Server();
         target.MapPost("/producer", async context =>
         {
             Interlocked.Increment(ref executions);
@@ -303,25 +303,25 @@ public sealed class FunctionHttpTransportTests
             await context.Response.Body.WriteAsync(await captured.Task.WaitAsync(context.RequestAborted), context.RequestAborted);
         });
         await target.StartAsync(token);
-        var sender = Sender(http, target.Urls.Single());
-        using var producer = await sender.SendHttpRequestAsync(new CustomRequest([], [], "worker", "producer", "POST", ""),
+        SendClient sender = Sender(http, target.Urls.Single());
+        using HttpResponseMessage producer = await sender.SendHttpRequestAsync(new CustomRequest([], [], "worker", "producer", "POST", ""),
             new SlimFaasDefaultConfiguration { Transport = H2c }, cancellationToken: deadline);
         Assert.Equal(HttpVersion.Version20, producer.Version);
-        await using var upstream = await producer.Content.ReadAsStreamAsync(token);
+        await using Stream upstream = await producer.Content.ReadAsStreamAsync(token);
         await upstream.ReadExactlyAsync(prefix, token);
         Assert.Equal(first, prefix);
-        await using var proxy = await StartProxyAsync(target, H2c, token, sender: sender);
-        using var client = Client(proxy);
+        await using WebApplication proxy = await StartProxyAsync(target, H2c, token, sender: sender);
+        using HttpClient client = Client(proxy);
         const string url = "/function/worker/replay";
         try
         {
-            using var disappearing = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
-            using var live = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
+            using HttpResponseMessage disappearing = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
+            using HttpResponseMessage live = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
             Assert.Equal(Connection(producer), Connection(disappearing));
             Assert.Equal(Connection(producer), Connection(live));
             disappearing.Dispose();
             finish.SetResult();
-            var suffix = new byte[last.Length];
+            byte[] suffix = new byte[last.Length];
             await upstream.ReadExactlyAsync(suffix, token);
             Assert.Equal(0, await upstream.ReadAsync(new byte[1], token));
             captured.SetResult(suffix);
@@ -339,22 +339,22 @@ public sealed class FunctionHttpTransportTests
     public async Task H2c_upload_and_download_cross_the_proxy_before_the_producer_finishes(FunctionHttpProtocol protocol)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var token = deadline.Token;
+        CancellationToken token = deadline.Token;
         var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var target = Server();
+        await using WebApplication target = Server();
         target.MapPost("/upload", async context =>
         {
-            var buffer = new byte[1];
+            byte[] buffer = new byte[1];
             await context.Request.Body.ReadExactlyAsync(buffer, context.RequestAborted);
             received.SetResult();
             await context.Request.Body.CopyToAsync(context.Response.Body, context.RequestAborted);
         });
         await target.StartAsync(token);
-        await using var proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token);
-        using var client = Client(proxy);
+        await using WebApplication proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token);
+        using HttpClient client = Client(proxy);
         byte[] tail = RandomNumberGenerator.GetBytes(256 * 1024);
         using var body = new UploadContent(received.Task, tail, token);
-        using var response = await client.PostAsync("/function/worker/upload", body, token);
+        using HttpResponseMessage response = await client.PostAsync("/function/worker/upload", body, token);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(tail, await response.Content.ReadAsByteArrayAsync(token));
     }
@@ -365,9 +365,9 @@ public sealed class FunctionHttpTransportTests
     public async Task Http11_strips_connection_tokens_and_never_follows_a_redirect(FunctionHttpProtocol protocol)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        var token = deadline.Token;
+        CancellationToken token = deadline.Token;
         int calls = 0;
-        await using var target = Server(http2: false);
+        await using WebApplication target = Server(http2: false);
         target.MapPost("/run", (HttpContext context) =>
         {
             Interlocked.Increment(ref calls);
@@ -378,12 +378,12 @@ public sealed class FunctionHttpTransportTests
             return Results.Redirect("/run", preserveMethod: true);
         });
         await target.StartAsync(token);
-        await using var proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token, http2: false);
-        using var client = Client(proxy, http2: false);
+        await using WebApplication proxy = await StartProxyAsync(target, new() { Protocol = protocol }, token, http2: false);
+        using HttpClient client = Client(proxy, http2: false);
         using var request = new HttpRequestMessage(HttpMethod.Post, "/function/worker/run") { Content = new StringContent("body") };
         request.Headers.Connection.Add("x-hop");
         request.Headers.Add("X-Hop", "hidden");
-        using var response = await client.SendAsync(request, token);
+        using HttpResponseMessage response = await client.SendAsync(request, token);
         Assert.Equal(HttpStatusCode.TemporaryRedirect, response.StatusCode);
         Assert.Equal("HTTP/1.1", response.Headers.GetValues("X-Observed").Single());
         Assert.False(response.Headers.Contains("X-Secret"));
@@ -397,8 +397,8 @@ public sealed class FunctionHttpTransportTests
     public async Task Sync_and_queued_calls_share_detection_across_replicas_but_route_to_the_selected_server(bool http2)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        await using var first = Server(http2: http2);
-        await using var second = Server(http2: http2);
+        await using WebApplication first = Server(http2: http2);
+        await using WebApplication second = Server(http2: http2);
         first.MapGet("/run", () => Results.Text("first"));
         second.MapPost("/run", () => Results.Text("second"));
         await first.StartAsync(deadline.Token);
@@ -410,16 +410,16 @@ public sealed class FunctionHttpTransportTests
             return H2cProbe.DetectAsync(host, port, token);
         });
         using var http = new HttpClient(new FunctionHttpHandler(false, discovery));
-        var sender = Sender(http, first.Urls.Single());
-        using var sync = await sender.SendHttpRequestSync(Get(deadline.Token), "worker", "run", "", new());
+        SendClient sender = Sender(http, first.Urls.Single());
+        using HttpResponseMessage sync = await sender.SendHttpRequestSync(Get(deadline.Token), "worker", "run", "", new());
         var request = new CustomRequest([], [], "worker", "run", "POST", "");
-        using var queued = await sender.SendHttpRequestAsync(request, new(), second.Urls.Single(), deadline);
+        using HttpResponseMessage queued = await sender.SendHttpRequestAsync(request, new(), second.Urls.Single(), deadline);
         Assert.Equal("first", await sync.Content.ReadAsStringAsync(deadline.Token));
         Assert.Equal("second", await queued.Content.ReadAsStringAsync(deadline.Token));
         Assert.Equal(http2 ? HttpVersion.Version20 : HttpVersion.Version11, sync.Version);
         Assert.Equal(sync.Version, queued.Version);
         Assert.Equal(1, probes);
-        using var other = await sender.SendHttpRequestSync(Get(deadline.Token), "other", "run", "", new());
+        using HttpResponseMessage other = await sender.SendHttpRequestSync(Get(deadline.Token), "other", "run", "", new());
         Assert.Equal(HttpStatusCode.OK, other.StatusCode);
         Assert.Equal(2, probes);
     }
@@ -430,7 +430,7 @@ public sealed class FunctionHttpTransportTests
     public async Task Default_transport_discovers_each_function_once_before_sending_a_post(bool http2)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        await using var target = Server(http2: http2);
+        await using WebApplication target = Server(http2: http2);
         int posts = 0, probes = 0;
         target.MapPost("/run", async context =>
         {
@@ -446,7 +446,7 @@ public sealed class FunctionHttpTransportTests
             return H2cProbe.DetectAsync(host, port, token);
         });
         using var http = new HttpClient(new FunctionHttpHandler(false, discovery));
-        var sender = Sender(http, target.Urls.Single());
+        SendClient sender = Sender(http, target.Urls.Single());
         var settings = new SlimFaasSyncConfiguration();
         Assert.Equal(FunctionHttpProtocol.Auto, settings.Transport.Protocol);
         await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
@@ -455,7 +455,7 @@ public sealed class FunctionHttpTransportTests
             context.Request.Method = "POST";
             using var body = new MemoryStream("payload"u8.ToArray());
             context.Request.Body = body;
-            using var response = await sender.SendHttpRequestSync(context, "worker", "run", "", settings);
+            using HttpResponseMessage response = await sender.SendHttpRequestSync(context, "worker", "run", "", settings);
             Assert.Equal(http2 ? "HTTP/2" : "HTTP/1.1", await response.Content.ReadAsStringAsync(deadline.Token));
         }));
         Assert.Equal(8, posts);
@@ -466,7 +466,7 @@ public sealed class FunctionHttpTransportTests
     public async Task Cleartext_reset_after_post_never_replays_and_allows_later_rediscovery()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        await using var target = Server();
+        await using WebApplication target = Server();
         int calls = 0, probes = 0;
         target.MapPost("/run", async context =>
         {
@@ -481,14 +481,14 @@ public sealed class FunctionHttpTransportTests
             return H2cProbe.DetectAsync(host, port, token);
         });
         using var http = new HttpClient(new FunctionHttpHandler(false, discovery));
-        var sender = Sender(http, target.Urls.Single());
+        SendClient sender = Sender(http, target.Urls.Single());
         async Task Post()
         {
             var context = new DefaultHttpContext { RequestAborted = deadline.Token };
             context.Request.Method = "POST";
             using var body = new MemoryStream([1, 2]);
             context.Request.Body = body;
-            using var response = await sender.SendHttpRequestSync(context, "worker", "run", "", new());
+            using HttpResponseMessage response = await sender.SendHttpRequestSync(context, "worker", "run", "", new());
             Assert.Equal(HttpVersion.Version20, response.Version);
         }
         await Assert.ThrowsAnyAsync<HttpRequestException>(Post);
@@ -541,7 +541,7 @@ public sealed class FunctionHttpTransportTests
 
     private static WebApplication Server(int streams = 100, bool http2 = true, Action<IServiceCollection>? services = null)
     {
-        var builder = WebApplication.CreateSlimBuilder();
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(server =>
         {
@@ -560,7 +560,7 @@ public sealed class FunctionHttpTransportTests
             [new PodInformation("worker", true, true, "127.0.0.1", "worker")],
             new SlimFaasConfiguration { HttpTransport = transport }, 1, EndpointReady: true);
         var deployments = new DeploymentsInformations([deployment], new(1, []), []);
-        var proxy = Server(http2: http2, services: services =>
+        WebApplication proxy = Server(http2: http2, services: services =>
         {
             services.AddSingleton(Mock.Of<IReplicasService>(replicas => replicas.Deployments == deployments));
             services.AddSingleton(Mock.Of<ISlimFaasPorts>(listener => listener.Ports == ports));

@@ -49,10 +49,10 @@ public sealed class SlimDataHttpTransportTests
         var pipe = new Pipe();
         byte[] bytes = System.Text.Encoding.ASCII.GetBytes(data);
         await pipe.Writer.WriteAsync(bytes.AsMemory(0, 1), timeout.Token);
-        var decision = SlimDataListener.HasHttp2PrefaceAsync(pipe.Reader, timeout.Token);
+        ValueTask<bool> decision = SlimDataListener.HasHttp2PrefaceAsync(pipe.Reader, timeout.Token);
         await pipe.Writer.WriteAsync(bytes.AsMemory(1), timeout.Token);
         Assert.Equal(http2, await decision);
-        var buffer = await pipe.Reader.ReadAsync(timeout.Token);
+        ReadResult buffer = await pipe.Reader.ReadAsync(timeout.Token);
         Assert.True(new System.Buffers.SequenceReader<byte>(buffer.Buffer).IsNext(bytes));
         pipe.Reader.AdvanceTo(buffer.Buffer.End);
         await pipe.Writer.CompleteAsync();
@@ -63,8 +63,8 @@ public sealed class SlimDataHttpTransportTests
     public async Task Data_clients_prefer_h2c_and_raft_uses_http11_on_the_same_socket_with_legacy_peer_fallback()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var token = timeout.Token;
-        var builder = WebApplication.CreateSlimBuilder();
+        CancellationToken token = timeout.Token;
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
         builder.Services.AddSingleton<IConnectionListenerFactory, SlimDataListener.Factory>();
         builder.WebHost.ConfigureKestrel(server =>
@@ -72,7 +72,7 @@ public sealed class SlimDataHttpTransportTests
             SlimDataListener.Listen(server, 0, IPAddress.Loopback);
             server.Listen(IPAddress.Loopback, 0, options => options.Protocols = HttpProtocols.Http1);
         });
-        await using var app = builder.Build();
+        await using WebApplication app = builder.Build();
         int posts = 0;
         app.Run(context =>
         {
@@ -80,28 +80,28 @@ public sealed class SlimDataHttpTransportTests
             return context.Response.WriteAsync(context.Request.Protocol);
         });
         await app.StartAsync(token);
-        var addresses = app.Urls.Where(url => url.StartsWith("http://127.0.0.1:", StringComparison.Ordinal)).ToArray();
+        string[] addresses = app.Urls.Where(url => url.StartsWith("http://127.0.0.1:", StringComparison.Ordinal)).ToArray();
         Assert.Equal(2, addresses.Length);
-        var configuration = new ConfigurationBuilder().Build();
+        IConfigurationRoot configuration = new ConfigurationBuilder().Build();
         var services = new ServiceCollection();
         services.AddSingleton<IConfiguration>(configuration).AddLogging();
         new Startup(configuration).ConfigureServices(services);
         services.AddHttpClient("test-batches").PreferSlimDataHttp2();
-        await using var provider = services.BuildServiceProvider();
-        var factory = provider.GetRequiredService<IHttpClientFactory>();
-        using var raft = factory.CreateClient("RaftClient");
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        IHttpClientFactory factory = provider.GetRequiredService<IHttpClientFactory>();
+        using HttpClient raft = factory.CreateClient("RaftClient");
         Assert.Equal(HttpVersion.Version11, raft.DefaultRequestVersion);
         Assert.Equal(HttpVersionPolicy.RequestVersionExact, raft.DefaultVersionPolicy);
         Assert.Equal("HTTP/1.1", await raft.GetStringAsync(addresses[0], token));
-        foreach (var name in new[] { "test-batches", "ClusterFilesTransfer", SlimDataProtocolClient.HttpClientName })
+        foreach (string name in new[] { "test-batches", "ClusterFilesTransfer", SlimDataProtocolClient.HttpClientName })
         {
-            using var client = factory.CreateClient(name);
+            using HttpClient client = factory.CreateClient(name);
             Assert.Equal(HttpVersion.Version20, client.DefaultRequestVersion);
             Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, client.DefaultVersionPolicy);
-            using var response = await client.PostAsync(addresses[0], null, token);
+            using HttpResponseMessage response = await client.PostAsync(addresses[0], null, token);
             Assert.Equal(HttpVersion.Version20, response.Version);
             Assert.Equal("HTTP/2", await response.Content.ReadAsStringAsync(token));
-            using var fallback = await client.PostAsync(addresses[1], null, token);
+            using HttpResponseMessage fallback = await client.PostAsync(addresses[1], null, token);
             Assert.Equal(HttpVersion.Version11, fallback.Version);
             Assert.Equal("HTTP/1.1", await fallback.Content.ReadAsStringAsync(token));
             Assert.Equal("HTTP/2", await client.GetStringAsync(addresses[0], token));

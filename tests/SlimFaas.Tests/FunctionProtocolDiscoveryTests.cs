@@ -20,9 +20,9 @@ public sealed class FunctionProtocolDiscoveryTests
     [Fact]
     public void Missing_configuration_and_empty_transport_default_to_auto()
     {
-        foreach (var json in new[] { "{}", """{"HttpTransport":{}}""", """{"HttpTransport":{"Protocol":"Auto"}}""" })
+        foreach (string json in new[] { "{}", """{"HttpTransport":{}}""", """{"HttpTransport":{"Protocol":"Auto"}}""" })
         {
-            var metadata = FunctionMetadataParser.Parse(new Dictionary<string, string>
+            FunctionMetadata metadata = FunctionMetadataParser.Parse(new Dictionary<string, string>
             {
                 ["SlimFaas/Configuration"] = json
             }, "worker");
@@ -59,7 +59,7 @@ public sealed class FunctionProtocolDiscoveryTests
         var function = new DeploymentInformation("worker", "test", [pod], new(), 1);
         using var health = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1:9090/metrics");
         using var exporter = new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.2:8080/metrics");
-        foreach (var request in new[] { health, exporter })
+        foreach (HttpRequestMessage request in new[] { health, exporter })
         {
             await MetricsScrapingWorker.ApplyFunctionProtocolAsync(request, function, cache, CancellationToken.None);
             Assert.Equal(HttpVersion.Version11, request.Version);
@@ -87,13 +87,38 @@ public sealed class FunctionProtocolDiscoveryTests
         Assert.Null((await cache.Resolve("worker", First)).Http2);
         clock.Seconds = 5;
         using var cancellation = new CancellationTokenSource();
-        var first = cache.Resolve("worker", First).WaitAsync(cancellation.Token);
-        var second = cache.Resolve("worker", new Uri("http://127.0.0.2:9090"));
+        Task<H2cProtocolCache.Observation> first = cache.Resolve("worker", First).WaitAsync(cancellation.Token);
+        Task<H2cProtocolCache.Observation> second = cache.Resolve("worker", new Uri("http://127.0.0.2:9090"));
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
         completion.SetResult(true);
         Assert.True((await second).Http2);
         Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task Discovery_skips_unavailable_pods_and_only_forgets_removed_functions()
+    {
+        List<string> probedHosts = [];
+        var discovery = new FunctionProtocolDiscovery(new Clock(), (host, _, _) =>
+        {
+            probedHosts.Add(host);
+            return Task.FromResult<bool?>(true);
+        });
+        var pod = new PodInformation("ready", true, true, First.Host, "worker", [First.Port]);
+        var worker = new DeploymentInformation("worker", "test",
+            [pod with { IsTerminating = true, Ip = "127.0.0.2" }, pod with { EndpointUrl = "https://example.test" }, pod],
+            new(), 1);
+        var other = new DeploymentInformation("other", "test",
+            [pod with { Ip = "127.0.0.3", DeploymentName = "other" }], new(), 1);
+        var options = new SlimFaasOptions();
+
+        discovery.Update(new([worker, other], new(1, []), []), options, "test");
+        Assert.Equal([First.Host, "127.0.0.3"], probedHosts);
+        discovery.Update(new([worker], new(1, []), []), options, "test");
+        Assert.True((await discovery.Resolve("worker", First)).Http2);
+        Assert.True((await discovery.Resolve("other", First)).Http2);
+        Assert.Equal([First.Host, "127.0.0.3", First.Host], probedHosts);
     }
 
     [Fact]
@@ -112,7 +137,7 @@ public sealed class FunctionProtocolDiscoveryTests
         Assert.Equal(0, calls);
         Sync(function with { Pods = [pod, pod with { Ip = "127.0.0.2", Uid = "replica" }] });
         Assert.Equal(1, calls);
-        var original = cache.Resolve("worker", First);
+        Task<H2cProtocolCache.Observation> original = cache.Resolve("worker", First);
         Assert.True((await original).Http2);
         Sync(function with { Pods = [pod with { ResourceVersion = "updated" }] });
         Assert.Equal(1, calls);
@@ -139,13 +164,13 @@ public sealed class FunctionProtocolDiscoveryTests
     public async Task Probe_never_sends_business_headers_and_requires_valid_settings(string reply, bool? expected)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var token = deadline.Token;
+        CancellationToken token = deadline.Token;
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        var result = H2cProbe.DetectAsync(First.Host, port, token);
-        using var connection = await listener.AcceptTcpClientAsync(token);
-        using var stream = connection.GetStream();
+        Task<bool?> result = H2cProbe.DetectAsync(First.Host, port, token);
+        using TcpClient connection = await listener.AcceptTcpClientAsync(token);
+        using NetworkStream stream = connection.GetStream();
         byte[] preface = new byte[33];
         await stream.ReadExactlyAsync(preface, token);
         Assert.Equal("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8.ToArray(), preface[..24]);

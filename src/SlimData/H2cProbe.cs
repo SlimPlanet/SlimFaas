@@ -15,7 +15,7 @@ internal static class H2cProbe
     {
         using var client = new TcpClient { NoDelay = true };
         await client.ConnectAsync(host, port, token).ConfigureAwait(false);
-        using var stream = client.GetStream();
+        using NetworkStream stream = client.GetStream();
         await stream.WriteAsync(Preface, token).ConfigureAwait(false);
         byte[] header = new byte[9];
         await stream.ReadExactlyAsync(header, token).ConfigureAwait(false);

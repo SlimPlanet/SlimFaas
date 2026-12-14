@@ -14,10 +14,11 @@ internal sealed class FunctionHttpHandler(bool allowUnsecureSsl, FunctionProtoco
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        var settings = request.Options.TryGetValue(Transport, out var value) ? value : FunctionHttpTransport.Default;
-        var pool = _pools.GetOrAdd(settings, static (key, owner) =>
+        FunctionHttpTransport settings = request.Options.TryGetValue(Transport, out FunctionHttpTransport? value)
+            ? value : FunctionHttpTransport.Default;
+        Lazy<HttpMessageInvoker> pool = _pools.GetOrAdd(settings, static (key, owner) =>
             new Lazy<HttpMessageInvoker>(() => owner.CreatePool(key)), this);
-        var response = await pool.Value.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        HttpResponseMessage response = await pool.Value.SendAsync(request, cancellationToken).ConfigureAwait(false);
         ApplicationHttpMetrics.Response(response.Version);
         return response;
     }
@@ -25,7 +26,7 @@ internal sealed class FunctionHttpHandler(bool allowUnsecureSsl, FunctionProtoco
     private HttpMessageInvoker CreatePool(FunctionHttpTransport settings)
     {
 #pragma warning disable CA2000 // The returned HttpMessageInvoker owns its handler.
-        var handler = InternalHttpClientHandler.CreateForFunctions(allowUnsecureSsl);
+        SocketsHttpHandler handler = InternalHttpClientHandler.CreateForFunctions(allowUnsecureSsl);
 #pragma warning restore CA2000
         handler.EnableMultipleHttp2Connections = settings.EnableMultipleHttp2Connections;
         handler.MaxConnectionsPerServer = settings.MaxConnectionsPerServer;
@@ -43,7 +44,7 @@ internal sealed class FunctionHttpHandler(bool allowUnsecureSsl, FunctionProtoco
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-            foreach (var pool in _pools.Values)
+            foreach (Lazy<HttpMessageInvoker> pool in _pools.Values)
                 if (pool.IsValueCreated) pool.Value.Dispose();
         base.Dispose(disposing);
     }
@@ -59,7 +60,10 @@ internal sealed class FunctionHttpHandler(bool allowUnsecureSsl, FunctionProtoco
             lock (_destinations)
             {
                 if (!_destinations.TryGetValue(endpoint, out gate!))
-                    _destinations.Add(endpoint, gate = new Gate(maximum));
+                {
+                    gate = new Gate(maximum);
+                    _destinations.Add(endpoint, gate);
+                }
                 gate.Users++;
             }
 

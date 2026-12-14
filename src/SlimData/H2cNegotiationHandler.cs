@@ -9,14 +9,14 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        var uri = request.RequestUri!;
+        Uri uri = request.RequestUri!;
         if (uri.Scheme != Uri.UriSchemeHttp)
             return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
 
         string key;
         if (useFunctionName)
         {
-            if (!request.Options.TryGetValue(FunctionName, out var name) || string.IsNullOrEmpty(name))
+            if (!request.Options.TryGetValue(FunctionName, out string? name) || string.IsNullOrEmpty(name))
                 return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
             key = name;
         }
@@ -26,13 +26,13 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
             key = uri.Authority;
         }
 
-        var probe = cache.Resolve(key, uri);
-        var observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Task<H2cProtocolCache.Observation> probe = cache.Resolve(key, uri);
+        H2cProtocolCache.Observation observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);
         request.Version = observation.Http2 == true ? HttpVersion.Version20 : HttpVersion.Version11;
         request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
         try
         {
-            var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            HttpResponseMessage response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (observation.Http2 is null && response.IsSuccessStatusCode)
                 cache.ConfirmHttp11(key, probe);
             return response;

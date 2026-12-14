@@ -294,7 +294,7 @@ public class MetricsScrapingWorker(
     internal static async Task ApplyFunctionProtocolAsync(HttpRequestMessage request, DeploymentInformation? function,
         FunctionProtocolDiscovery protocols, CancellationToken token)
     {
-        var uri = request.RequestUri!;
+        Uri uri = request.RequestUri!;
         if (function is null || function.PodType == PodType.WebSocket || uri.Scheme != Uri.UriSchemeHttp ||
             function.Configuration.HttpTransport is not { UseTls: false, Protocol: var protocol } ||
             protocol is not (FunctionHttpProtocol.Auto or FunctionHttpProtocol.H2c) ||

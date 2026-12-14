@@ -17,31 +17,41 @@ internal static class ApplicationHttpMetrics
 
     internal static void SlimDataRequest(HttpRequest request)
     {
-        string? operation = request.Headers.ContainsKey(RaftAppendEntriesCommitIndexGuard.MessageTypeHeader) ? "raft" :
-            request.Path.Equals(Startup.CommandBatchResource, StringComparison.OrdinalIgnoreCase) ? "batch" :
-            request.Path.Equals(Startup.ProtocolResource, StringComparison.OrdinalIgnoreCase) ? "protocol" :
-            request.Path.Equals(Startup.MembershipAnnounceResource, StringComparison.OrdinalIgnoreCase) ? "membership" :
-            request.Path.StartsWithSegments("/cluster/files", StringComparison.OrdinalIgnoreCase) ? "files" : null;
+        string? operation = SlimDataOperation(request);
         if (operation is not null)
             DataRequests.WithLabels(operation, request.Protocol).Inc();
     }
 
+    private static string? SlimDataOperation(HttpRequest request)
+    {
+        if (request.Headers.ContainsKey(RaftAppendEntriesCommitIndexGuard.MessageTypeHeader)) return "raft";
+        PathString path = request.Path;
+        if (path.Equals(Startup.CommandBatchResource, StringComparison.OrdinalIgnoreCase)) return "batch";
+        if (path.Equals(Startup.ProtocolResource, StringComparison.OrdinalIgnoreCase)) return "protocol";
+        if (path.Equals(Startup.MembershipAnnounceResource, StringComparison.OrdinalIgnoreCase)) return "membership";
+        return path.StartsWithSegments("/cluster/files", StringComparison.OrdinalIgnoreCase) ? "files" : null;
+    }
+
     internal static void Request(string protocol) => Requests.WithLabels("incoming", protocol).Inc();
     internal static void Response(Version version) => Requests.WithLabels("outgoing", Protocol(version)).Inc();
-    private static string Protocol(Version version) => version.Major == 2 ? "HTTP/2" :
-        version.Minor == 0 ? "HTTP/1.0" : "HTTP/1.1";
+    private static string Protocol(Version version) => version switch
+    {
+        { Major: 2 } => "HTTP/2",
+        { Minor: 0 } => "HTTP/1.0",
+        _ => "HTTP/1.1"
+    };
 
     internal static async Task TrackIncomingAsync(ConnectionContext connection, ConnectionDelegate next, bool h2c)
     {
-        var tls = connection.Features.Get<ITlsApplicationProtocolFeature>();
+        ITlsApplicationProtocolFeature? tls = connection.Features.Get<ITlsApplicationProtocolFeature>();
         bool http2 = h2c || (tls is not null && tls.ApplicationProtocol.Span.SequenceEqual("h2"u8));
-        using var lifetime = Connections.WithLabels("incoming", http2 ? "HTTP/2" : "HTTP/1.1").TrackInProgress();
+        using IDisposable lifetime = Connections.WithLabels("incoming", http2 ? "HTTP/2" : "HTTP/1.1").TrackInProgress();
         await next(connection).ConfigureAwait(false);
     }
 
     internal static ValueTask<Stream> TrackConnection(SocketsHttpPlaintextStreamFilterContext context, CancellationToken _)
     {
-        var gauge = Connections.WithLabels("outgoing", Protocol(context.NegotiatedHttpVersion));
+        Gauge.Child gauge = Connections.WithLabels("outgoing", Protocol(context.NegotiatedHttpVersion));
 #pragma warning disable CA2000 // SocketsHttpHandler owns the stream returned by its filter.
         return ValueTask.FromResult<Stream>(new ConnectionStream(context.PlaintextStream, gauge.TrackInProgress()));
 #pragma warning restore CA2000

@@ -17,8 +17,8 @@ public sealed class RaftTransportTests
         services.AddSingleton(configuration).AddLogging();
         services.Configure<HttpClusterMemberConfiguration>(configuration);
         new Startup(configuration).ConfigureServices(services);
-        await using var provider = services.BuildServiceProvider();
-        var options = provider.GetRequiredService<IOptions<HttpClusterMemberConfiguration>>().Value;
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        HttpClusterMemberConfiguration options = provider.GetRequiredService<IOptions<HttpClusterMemberConfiguration>>().Value;
         Assert.Equal(HttpProtocolVersion.Http1, options.ProtocolVersion);
         Assert.Equal(HttpVersionPolicy.RequestVersionExact, options.ProtocolVersionPolicy);
     }

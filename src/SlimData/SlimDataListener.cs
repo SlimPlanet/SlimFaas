@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.IO.Pipelines;
 using System.Net;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
@@ -19,7 +20,11 @@ internal static class SlimDataListener
         server.Listen(http2, options =>
         {
             options.Protocols = HttpProtocols.Http2;
-            options.Use(next => http2.Process = next);
+            options.Use(next =>
+            {
+                http2.Process = next;
+                return next;
+            });
         });
         if (address is null)
             server.ListenAnyIP(port, Configure);
@@ -36,7 +41,7 @@ internal static class SlimDataListener
     private static async Task DispatchAsync(ConnectionContext connection, ConnectionDelegate http1, ConnectionDelegate http2)
     {
         bool h2;
-        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(connection.ConnectionClosed))
+        using (CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(connection.ConnectionClosed))
         {
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
             try
@@ -51,14 +56,14 @@ internal static class SlimDataListener
         await (h2 ? http2 : http1)(connection).ConfigureAwait(false);
     }
 
-    internal static async ValueTask<bool> HasHttp2PrefaceAsync(System.IO.Pipelines.PipeReader input, CancellationToken token)
+    internal static async ValueTask<bool> HasHttp2PrefaceAsync(PipeReader input, CancellationToken token)
     {
         int length = H2cProbe.ClientPreface.Length;
         int examined = 0;
         while (true)
         {
-            var result = await input.ReadAsync(token).ConfigureAwait(false);
-            var buffer = result.Buffer;
+            ReadResult result = await input.ReadAsync(token).ConfigureAwait(false);
+            ReadOnlySequence<byte> buffer = result.Buffer;
             int count = (int)Math.Min(buffer.Length, length);
             bool matches = new SequenceReader<byte>(buffer).IsNext(H2cProbe.ClientPreface[..count]);
             if (!matches || count == length || result.IsCompleted || result.IsCanceled)

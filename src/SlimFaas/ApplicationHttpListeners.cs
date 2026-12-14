@@ -19,8 +19,15 @@ internal static class ApplicationHttpListeners
 
     internal static void Configure(ListenOptions listener, bool h2c, bool https)
     {
-        listener.Protocols = https ? HttpProtocols.Http1AndHttp2 : h2c ? HttpProtocols.Http2 : HttpProtocols.Http1;
-        if (https) listener.UseHttps();
+        if (https)
+        {
+            listener.Protocols = HttpProtocols.Http1AndHttp2;
+            listener.UseHttps();
+        }
+        else
+        {
+            listener.Protocols = h2c ? HttpProtocols.Http2 : HttpProtocols.Http1;
+        }
         listener.Use(next => connection => ApplicationHttpMetrics.TrackIncomingAsync(connection, next, h2c));
     }
 }

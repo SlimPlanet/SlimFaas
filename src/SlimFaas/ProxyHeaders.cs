@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using ZLinq;
 
 namespace SlimFaas;
 
@@ -20,18 +21,20 @@ internal static class ProxyHeaders
         {
             if (value is null) continue;
             foreach (string token in value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                (tokens ??= new(StringComparer.OrdinalIgnoreCase)).Add(token);
+            {
+                tokens ??= [with(StringComparer.OrdinalIgnoreCase)];
+                tokens.Add(token);
+            }
         }
         return tokens;
     }
 
     internal static List<CustomHeader> Capture(IHeaderDictionary headers)
     {
-        var connection = ConnectionTokens(headers.Connection);
-        var result = new List<CustomHeader>(headers.Count);
-        foreach (var header in headers)
-            if (Forward(header.Key, connection))
-                result.Add(new CustomHeader(header.Key, header.Value.ToArray()));
-        return result;
+        HashSet<string>? connection = ConnectionTokens(headers.Connection);
+        return headers.AsValueEnumerable()
+            .Where(header => Forward(header.Key, connection))
+            .Select(static header => new CustomHeader(header.Key, header.Value.ToArray()))
+            .ToList();
     }
 }

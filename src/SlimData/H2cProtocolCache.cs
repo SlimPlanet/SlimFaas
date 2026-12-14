@@ -30,17 +30,19 @@ internal sealed class H2cProtocolCache
     // Only the wait belongs to the caller. Cancelling one stream must not cancel discovery for other streams.
     internal Task<Observation> Resolve(string key, Uri destination)
     {
-        if (_entries.TryGetValue(key, out var current) && IsCurrent(current)) return current;
+        if (_entries.TryGetValue(key, out Task<Observation>? current) && IsCurrent(current)) return current;
         lock (_gate)
         {
             if (_entries.TryGetValue(key, out current) && IsCurrent(current)) return current;
             if (_clock.GetElapsedTime(_lastSweep) >= TimeSpan.FromMinutes(1))
             {
-                foreach (var item in _entries)
-                    if (!IsCurrent(item.Value)) _entries.TryRemove(item);
+                foreach (KeyValuePair<string, Task<Observation>> item in _entries.Where(entry => !IsCurrent(entry.Value)))
+                    _entries.TryRemove(item);
                 _lastSweep = _clock.GetTimestamp();
             }
-            return _entries[key] = ProbeAsync(destination);
+            Task<Observation> probe = ProbeAsync(destination);
+            _entries[key] = probe;
+            return probe;
         }
     }
 
@@ -48,7 +50,7 @@ internal sealed class H2cProtocolCache
     {
         if (!task.IsCompleted) return true;
         if (!task.IsCompletedSuccessfully) return false;
-        var result = task.Result;
+        Observation result = task.Result;
         return _clock.GetElapsedTime(result.Timestamp) <
                (result.Http2.HasValue ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(5));
     }
