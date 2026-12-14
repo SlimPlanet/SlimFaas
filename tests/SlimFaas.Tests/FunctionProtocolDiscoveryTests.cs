@@ -17,17 +17,19 @@ public sealed class FunctionProtocolDiscoveryTests
         public override long GetTimestamp() => Seconds;
     }
 
-    [Fact]
-    public void Missing_configuration_and_empty_transport_default_to_auto()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{}")]
+    [InlineData("""{"HttpTransport":{}}""")]
+    [InlineData("""{"HttpTransport":{"Protocol":"Auto"}}""")]
+    public void Default_transport_uses_auto_and_allows_multiple_http2_connections(string? json)
     {
-        foreach (string json in new[] { "{}", """{"HttpTransport":{}}""", """{"HttpTransport":{"Protocol":"Auto"}}""" })
-        {
-            FunctionMetadata metadata = FunctionMetadataParser.Parse(new Dictionary<string, string>
-            {
-                ["SlimFaas/Configuration"] = json
-            }, "worker");
-            Assert.Equal(FunctionHttpProtocol.Auto, metadata.Configuration.HttpTransport.Protocol);
-        }
+        var annotations = new Dictionary<string, string>();
+        if (json is not null) annotations["SlimFaas/Configuration"] = json;
+        FunctionHttpTransport transport = FunctionMetadataParser.Parse(annotations, "worker").Configuration.HttpTransport;
+        Assert.Equal(FunctionHttpProtocol.Auto, transport.Protocol);
+        Assert.True(transport.EnableMultipleHttp2Connections);
+        Assert.Equal(int.MaxValue, transport.MaxConnectionsPerServer);
     }
 
     [Fact]

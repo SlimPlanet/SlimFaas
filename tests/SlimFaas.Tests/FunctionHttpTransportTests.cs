@@ -33,7 +33,7 @@ public sealed class FunctionHttpTransportTests
         FunctionMetadata metadata = FunctionMetadataParser.Parse(new Dictionary<string, string>
         {
             ["SlimFaas/Configuration"] = $$$"""
-                {"HttpTransport":{"Protocol":"{{{protocol}}}","EnableMultipleHttp2Connections":true,"MaxConnectionsPerServer":3}}
+                {"HttpTransport":{"Protocol":"{{{protocol}}}","EnableMultipleHttp2Connections":false,"MaxConnectionsPerServer":3}}
                 """
         }, "worker");
         FunctionHttpTransport settings = metadata.Configuration.HttpTransport;
@@ -43,7 +43,7 @@ public sealed class FunctionHttpTransportTests
         Assert.Equal(major, request.Version.Major);
         Assert.Equal(policy, request.VersionPolicy);
         Assert.Equal(3, settings.MaxConnectionsPerServer);
-        Assert.True(settings.EnableMultipleHttp2Connections);
+        Assert.False(settings.EnableMultipleHttp2Connections);
     }
 
     [Theory]
@@ -192,7 +192,7 @@ public sealed class FunctionHttpTransportTests
         SendClient sender = Sender(http, target.Urls.Single());
         var settings = new SlimFaasSyncConfiguration
         {
-            Transport = H2c with { EnableMultipleHttp2Connections = true, MaxConnectionsPerServer = 2 }
+            Transport = H2c with { MaxConnectionsPerServer = 2 }
         };
         Task<HttpResponseMessage> Open() => sender.SendHttpRequestSync(Get(deadline.Token), "worker", "run", "", settings);
         try

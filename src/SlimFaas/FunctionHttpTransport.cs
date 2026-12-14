@@ -19,7 +19,7 @@ public sealed record FunctionHttpTransport
     internal static readonly FunctionHttpTransport Default = new();
     public FunctionHttpProtocol Protocol { get; init; } = FunctionHttpProtocol.Auto;
     public bool UseTls { get; init; }
-    public bool EnableMultipleHttp2Connections { get; init; }
+    public bool EnableMultipleHttp2Connections { get; init; } = true;
     public int MaxConnectionsPerServer { get; init; } = int.MaxValue;
 
     internal void Apply(HttpRequestMessage request, string functionName)

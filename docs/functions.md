@@ -233,8 +233,6 @@ annotations:
   SlimFaas/Configuration: |
     {
       "HttpTransport": {
-        "Protocol": "Auto",
-        "EnableMultipleHttp2Connections": true,
         "MaxConnectionsPerServer": 4
       }
     }
@@ -262,7 +260,9 @@ HTTP/1.1 servers may log a rejected `PRI` request for the probe. Set `Protocol` 
 
 #### Connection limits and streaming
 
-HTTP/2 streams share a connection. With `EnableMultipleHttp2Connections` (default false), SlimFaas can open another connection when the peer reaches its concurrent stream limit. `MaxConnectionsPerServer` is a positive socket limit per destination and transport configuration on each SlimFaas node. It defaults to `2147483647`. Functions with the same settings share a pool. This limit is independent of the function's execution slots.
+HTTP/2 streams share a connection. `EnableMultipleHttp2Connections` defaults to `true`, so SlimFaas can open another connection when all available streams are busy. This lets new requests proceed while long-lived SSE streams occupy the first connection. Set it to `false` to queue requests until a stream becomes available.
+
+`MaxConnectionsPerServer` defaults to `2147483647` (`int.MaxValue`). Set a smaller positive value to limit sockets per destination and transport configuration on each SlimFaas node. Functions with the same settings share a pool. This limit is independent of the function's execution slots.
 
 The synchronous proxy streams uploads and responses, including SSE. It removes connection-specific headers and fields named by `Connection`, forwards redirects to the caller and keeps cookies under caller control. Negotiation adds no application retry. If the function fails after response headers have been sent, SlimFaas aborts the response. HTTP/2 keeps unrelated streams open. For applications that implement SSE replay, reconnect with their original `Last-Event-ID`. SlimFaas forwards that header and leaves event bytes unchanged.
 
