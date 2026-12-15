@@ -113,17 +113,22 @@ Activity IDs are opaque and unique across process restarts. Peer activity uses a
 
 ## 5. Network Map
 
-![Live traffic map with jobs, SlimFaas nodes, queues and functions](images/dashboard/traffic-reactive.png)
+![Fifteen jobs on the left and fifteen functions on the right, with three, five and seven workloads per column moving out from SlimFaas](images/dashboard/traffic-pyramids.png)
 
 When `SlimFaas:EnableFront` is enabled, Traffic draws a canvas map of external callers, managed jobs, SlimFaas nodes, queues and functions. The overview groups replicas and executions by workload. Zooming reveals individual instances with no fixed instance-count cap. Groups reserve space for their instances; offscreen points are omitted from drawing.
 
-External callers sit above SlimFaas. Jobs remain on the left and functions on the right.
-Each compact queue sits next to its destination, vertically centered: **job ← job queue ← SlimFaas → function queue → function**.
+Jobs appear on the left and functions on the right. Each side grows independently. Up to three workloads share one column. From four workloads, the columns form a pyramid with its narrow end facing SlimFaas. With 15 workloads, the nearest column holds three, the next holds five and the outermost holds seven.
+
+Each compact queue sits between SlimFaas and its workload, vertically centered on the workload. External callers sit above SlimFaas.
 Known empty job queues remain visible; observed function queues and retained DLQs keep their existing visibility.
 **Set** and **Files** sit below SlimFaas, with compact Streams arranged further below.
 Queues, Streams and logical stores are smaller than workload boxes, whose replicas keep their reserved space.
 
 ![Compact queues beside workloads and Data stores beneath SlimFaas](images/dashboard/traffic-data-topology.png)
+
+Messages follow the shortest clear path around other boxes. A bend in a line adds no extra event or delay. Only the actors in the event journal participate in the exchange.
+
+As you zoom out, box names shrink and secondary details disappear. Long names keep their beginning and end with an ellipsis in the middle. Hover over a box or select it to read the full name. On a small screen, use **Actors** to find a name that is too small to read.
 
 Scroll or use the zoom buttons, drag to pan and use **Fit map** to return to the overview. Keyboard users can focus the canvas and use arrow keys, `+`, `-` and Home. The searchable actor table provides another way to select every instance. Selection highlights its connections while retaining other traffic. Use **Show replicas** or **Locate actor** to explicitly center the camera. Enable **Isolate selection** to filter the map and journal to that actor. Active traffic filters are displayed above the map; **Clear filters** restores the global view.
 

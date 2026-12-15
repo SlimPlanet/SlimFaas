@@ -423,3 +423,19 @@ retain canonical operations; capacity failures retain the public 413/429/503 sta
 the journal. A browser scenario exercises observation before inventory, revocation during
 Slow playback, buffered activity, reauthorization and fresh authorized activity. Other
 traffic keeps its in-flight animation when Data access is revoked.
+
+## Mirrored workload pyramids (issue #607)
+
+Both captures use the same synthetic inventory, activity and 1920 × 1080 viewport.
+Each side contains 15 workloads with one instance and one adjacent queue per workload.
+Open **Dashboard / NetworkMap / Mirrored pyramids with adjacent queues** in Storybook
+to inspect the layout.
+
+| Single columns at `a57ae96c` | Three, five and seven workloads per column |
+|---|---|
+| ![Tall columns with hidden names](images/dashboard/traffic-columns-before.png) | ![Mirrored pyramids with visible names and clear routes](images/dashboard/traffic-pyramids.png) |
+
+The geometry tests check the full length of each segment against unrelated boxes,
+including the margin for moving markers. The browser tests compare a WebSocket delivery
+and its acknowledgement with the links drawn around the Files box, then exercise zoom,
+full names and keyboard focus on a dense map.

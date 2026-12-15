@@ -1,4 +1,4 @@
-import { fixtureIdentity } from '../lib/fixtures';
+import { fixtureIdentity, makePyramidFixture } from '../lib/fixtures';
 import type { Meta, StoryObj } from '@storybook/react';
 import React from 'react';
 import NetworkMap from '../components/NetworkMap';
@@ -414,4 +414,9 @@ export const DataTopology: Story = {
         MaxAgeSeconds: 86400, MaxLength: 100000, Revision: 1, Generation: 'demo', CapturedAt: '',
         OldestAppendedAt: null, NewestAppendedAt: null, EarliestMessageId: null, LatestMessageId: null }]} />;
   },
+};
+
+export const Pyramids: Story = {
+  name: 'Mirrored pyramids with adjacent queues',
+  args: makePyramidFixture(),
 };

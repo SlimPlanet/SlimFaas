@@ -82,3 +82,29 @@ export function makeObservationFixture(replicas = 4, executions = 5) {
     KnownPods: replicas + activeRuns + slimFaasNodes.length, UnknownPods: 0 };
   return { ...fixture, slimFaasNodes, requests };
 }
+
+/** One replica and one execution per workload, with independently addressable queue pairs. */
+export function makePyramidFixture(count = 15) {
+  const { functions: [fn], jobs: [job], slimFaasNodes } = makeFixtures(1, 1);
+  const number = (i: number) => String(i + 1).padStart(2, '0');
+  const functions = Array.from({ length: count }, (_, i) => {
+    const Name = 'worker-' + number(i);
+    return { ...fn, Name, Pods: [{ ...fn.Pods![0], Name: Name + '-0', Identity: fixtureIdentity(i + 1) }] };
+  });
+  const jobs = Array.from({ length: count }, (_, i) => {
+    const Name = 'batch-' + number(i);
+    return { ...job, Name, RunningJobs: [{ ...job.RunningJobs[0], Name: Name + '-slimfaas-job-0' }] };
+  });
+  const queues = functions.map(({ Name }, i) => ({ Name, Length: i % 4 + 1 }));
+  const activity: NetworkActivityEvent[] = [];
+  for (let i = 0; i < count; i += 2) {
+    const base = { TimestampMs: Date.now(), NodeId: 'slimfaas-0', QueueName: null };
+    activity.push(
+      { ...base, Id: 'in-' + i, Type: 'request_in', Source: jobs[i].Name, SourcePod: jobs[i].RunningJobs[0].Name,
+        Target: 'slimfaas', TargetPod: null },
+      { ...base, Id: 'out-' + i, Type: 'request_out', Source: 'slimfaas', SourcePod: null,
+        Target: functions[i].Name, TargetPod: functions[i].Pods[0].Identity },
+    );
+  }
+  return { functions, jobs, queues, queuesWithActivity: new Set(queues.map(q => q.Name)), slimFaasNodes, slimFaasReplicas: 3, activity };
+}
