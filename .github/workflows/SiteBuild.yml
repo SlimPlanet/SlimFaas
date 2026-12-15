@@ -31,7 +31,13 @@ jobs:
       pages_artifact: ${{ steps.upload.outputs.artifact_id && env.PAGES_ARTIFACT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # Fetch site media without downloading benchmark archives and recording sources.
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: lfs.fetchinclude
+          GIT_CONFIG_VALUE_0: 'docs/images/**,docs/media/**,docs/*.gif'
         with:
+          lfs: true
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -1,4 +1,4 @@
-import { readdir, readFile, writeFile, mkdir, copyFile, rm } from 'node:fs/promises';
+import { readdir, readFile, writeFile, mkdir, copyFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { load } from 'cheerio';
 import { loadDocumentationPage, readDocumentationSource } from '../src/lib/documentation.ts';
@@ -42,6 +42,9 @@ await rm(path.join(publicDirectory, 'documentation-assets'), { recursive: true, 
 for (const asset of assets) {
     const source = path.resolve(repository, asset);
     if (!source.startsWith(repository + path.sep)) throw new Error(`Asset escapes repository: ${asset}`);
+    if ((await stat(source)).size <= 1024 && (await readFile(source, 'utf8')).startsWith('version https://git-lfs.github.com/spec/')) {
+        throw new Error(`${asset} is a Git LFS pointer. Run git lfs pull before building the site.`);
+    }
     const target = path.join(publicDirectory, 'documentation-assets', asset);
     await mkdir(path.dirname(target), { recursive: true });
     await copyFile(source, target);

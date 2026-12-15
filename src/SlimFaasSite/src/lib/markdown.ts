@@ -44,7 +44,9 @@ export function rewriteRelativeUrl(
         return `${publicRoute}${suffix}`;
     }
 
-    if (target === 'asset' || resolvedPath.startsWith('docs/media/live-stream/')) return `/documentation-assets/${resolvedPath}${suffix}`;
+    if (target === 'asset' || resolvedPath.startsWith('docs/images/') || resolvedPath.startsWith('docs/media/live-stream/')) {
+        return `/documentation-assets/${resolvedPath}${suffix}`;
+    }
     return `${REPOSITORY_BLOB_URL}/${resolvedPath}${suffix}`;
 }
 

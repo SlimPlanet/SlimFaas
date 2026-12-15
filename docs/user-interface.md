@@ -130,6 +130,8 @@ Messages travel in a straight line when the path is clear. Detours use sweeping 
 
 For a queued message, follow the amber square from SlimFaas to the queue. A second square travels from that queue to the job execution or function replica when the message is dequeued. [Watch deliveries on both sides of the map](images/dashboard/traffic-queue-deliveries.gif).
 
+For larger examples, open the full-size maps of [mixed traffic with 50 jobs and 50 functions](images/dashboard/traffic-pyramids-50.png) and [queue deliveries with 100 jobs and 100 functions](images/dashboard/traffic-pyramids-100.png).
+
 As you zoom out, box names shrink and secondary details disappear. Long names keep their beginning and end with an ellipsis in the middle. Hover over a box or select it to read the full name. On a small screen, use **Actors** to find a name that is too small to read.
 
 Scroll or use the zoom buttons, drag to pan and use **Fit map** to return to the overview. Keyboard users can focus the canvas and use arrow keys, `+`, `-` and Home. The searchable actor table provides another way to select every instance. Selection highlights its connections while retaining other traffic. Use **Show replicas** or **Locate actor** to explicitly center the camera. Enable **Isolate selection** to filter the map and journal to that actor. Active traffic filters are displayed above the map; **Clear filters** restores the global view.

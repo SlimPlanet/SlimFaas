@@ -261,8 +261,8 @@ a 2.1 MiB offloaded body; its 64 KiB preview remains inert.
 | [Message detail and JSON preview](images/dashboard/dlq-message-detail.png) | Original request, replay/delete actions and explicit body download |
 | [Bounded HTML preview](images/dashboard/dlq-bounded-preview.png) | Inert text, truncation notice and full-body download |
 | [Overview function details](images/dashboard/dlq-function-details.png) | Retained count and direct DLQ link |
-| [Traffic DLQ actor details](images/dashboard/dlq-traffic-details.png) | Separate DLQ actor, retained count and management link |
-| [Replay event journal](images/dashboard/dlq-replay-journal.png) | Function/event filters and the DLQ-to-function replay transition |
+| [Traffic queue details](images/dashboard/dlq-traffic-details.png) | The function queue shows its retained count and a link to manage dead letters |
+| [Replay event journal](images/dashboard/dlq-replay-journal.png) | The event filter isolates the requeued message and links to its dead letter |
 | [Mobile catalog](images/dashboard/dlq-mobile-catalog.png) | Responsive navigation and horizontally scrollable inventory |
 
 ### Management API

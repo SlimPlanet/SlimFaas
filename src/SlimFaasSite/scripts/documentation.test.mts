@@ -107,18 +107,32 @@ test('website footer includes the Linux Foundation trademark disclaimer', async 
     assert.match(footer, /Copyright .+ a Series of LF Projects, LLC/);
 });
 
-test('relative Markdown links and images resolve in the checked-out repository', async () => {
-    for (const entry of Object.values(DOCUMENTATION_CATALOG)) {
-        const source = path.resolve('../..', entry.sourcePath);
+test('relative Markdown links resolve and every dashboard capture is in use', async () => {
+    const captures = path.resolve('../../docs/images/dashboard');
+    const unused = new Set(await filesUnder(captures));
+    const sources = Object.values(DOCUMENTATION_CATALOG).map(entry => entry.sourcePath);
+    for (const sourcePath of [...sources, 'docs/dashboard-validation.md']) {
+        const source = path.resolve('../..', sourcePath);
         const parsed = await remark().use(html).process(await readFile(source, 'utf8'));
         const $ = load(String(parsed));
         for (const element of $('a[href], img[src]').toArray()) {
             const value = $(element).attr(element.tagName === 'img' ? 'src' : 'href')!;
             if (/^(?:[a-z][a-z\d+.-]*:|\/\/|#|\/)/i.test(value)) continue;
             const target = path.resolve(path.dirname(source), decodeURIComponent(value.split(/[?#]/)[0]));
-            await access(target).catch(() => assert.fail(`${entry.sourcePath}: missing ${value}`));
+            await access(target).catch(() => assert.fail(`${sourcePath}: missing ${value}`));
+            unused.delete(target);
         }
     }
+    assert.deepEqual([...unused].map(file => path.relative(captures, file)), [], 'Unreferenced dashboard captures');
+});
+
+test('linked screenshots and animations use the same local assets as inline images', async () => {
+    const source = '<a href="images/dashboard/view.png">View</a><a href="images/dashboard/queue.gif">Play</a>';
+    const { contentHtml } = await renderMarkdownWithHighlight(source, 'docs/user-interface.md');
+    const $ = load(contentHtml);
+    assert.deepEqual($('a').map((_, link) => $(link).attr('href')).get(), [
+        '/documentation-assets/docs/images/dashboard/view.png', '/documentation-assets/docs/images/dashboard/queue.gif',
+    ]);
 });
 
 test('ZIP entries have predictable contents and offsets', () => {
