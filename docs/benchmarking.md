@@ -212,6 +212,62 @@ experiments, SDKs, platforms and measurement windows are not pooled. Missing
 repetitions, unsupported legacy shapes and failed executions remain visible.
 Review these artifacts before explicitly adding measured rows to this page.
 
+## Benchmark and evidence retention
+
+Keep the reviewed report, verdicts, failed attempts, source and binary hashes,
+parameters and links to retained evidence with the publication. Store new raw
+archives, request journals and database state under `artifacts/`. Git ignores
+common raw formats under `docs/benchmark-results/` and `docs/reliability/` as
+a precaution. Removing a Git LFS pointer
+[does not reclaim hosted storage](https://docs.github.com/en/repositories/working-with-files/managing-large-files/removing-files-from-git-large-file-storage).
+
+Historical reports link to the original [benchmark archives](https://github.com/SlimPlanet/SlimFaas/tree/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/benchmark-results)
+and [reliability evidence](https://github.com/SlimPlanet/SlimFaas/tree/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability)
+at commit `a57ae96c`. Resolve filenames and hashes in the original JSON manifests
+against that snapshot. Use **Download raw file** on GitHub or extract one archive
+from a clone containing that commit.
+
+```bash
+mkdir -p artifacts
+git show a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4:docs/benchmark-results/pr504-windows-evidence.zip > artifacts/pr504-windows-evidence.zip
+shasum -a 256 artifacts/pr504-windows-evidence.zip
+```
+
+| GitHub Actions artifact | Retention |
+|---|---:|
+| Coverage inputs and browser diagnostics | 7 days |
+| Native local diagnostics and quick reliability runs | 14 days |
+| Linux and Windows endurance runs | 30 days |
+
+Download and verify any [reliability evidence](slimdata-reliability.md#evidence-to-retain)
+needed for publication, investigation or replay before the CI artifact expires.
+Keep an independent copy of the raw data and its SHA-256 if a report relies on it.
+
+The SlimFaas benchmark skill runs local cleanup after every campaign once the
+host is idle and the evidence has been verified. To run it independently, preview
+the exact paths and byte count from the repository root. The default minimum age is 30 days. Change
+`--days` in both commands to use a different positive number of days.
+
+```bash
+python3 .bin/prune-benchmarks.py --days 30
+# Only after reviewing the preview and preserving required evidence
+python3 .bin/prune-benchmarks.py --days 30 --apply
+```
+
+Only successful, timestamped runs in these default directories are eligible.
+
+| Directory under `artifacts/` | Files eligible for cleanup |
+|---|---|
+| `slimfaas-local-benchmark/` | HTTP latency sample CSVs (plain or gzip) and the local runtime log |
+| `memory-lab/` | Operation CSV, data stream capture and workload logs after a recorded successful exit |
+| `slimdata-benchmark/` | The same MemoryLab files after a successful run matrix and passing comparison |
+
+Place an empty `.keep` file in a run directory to protect it. The tool skips
+recently modified runs, tracked files, links, locks, incomplete reports and
+failures. Older standalone MemoryLab runs without an exit code stay intact.
+It preserves manifests, JSON results, summaries, comparisons, WALs, snapshots
+and custom output directories. It never cleans Git LFS or CI storage.
+
 ## Offload, WAL and queue optimization candidates
 
 Use **1 MiB (1,048,576 bytes)** as the general async body offload threshold.

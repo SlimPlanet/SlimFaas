@@ -19,6 +19,7 @@ export interface Topology {
 }
 const CELL = 34;
 const GAP = 90;
+const COMPACT_WIDTH = 180;
 export const nodeId = (kind: string, name: string) => `${kind}:${name}`;
 
 /** A job queue keeps the name SlimFaas records in activity, apart from function queues. */
@@ -67,7 +68,7 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
     const compact = ['queue', 'stream', 'sets', 'files'].includes(kind);
     const columns = Math.max(1, Math.ceil(Math.sqrt(children.length)));
     const group: MapGroup = { id: nodeId(kind, label), label, kind, parent: null, x: 0, y: 0, status, detail,
-      width: compact ? 180 : Math.max(260, columns * CELL + 60), height: compact ? 104 : Math.max(150, Math.ceil((kind === 'function' || kind === 'job' ? Math.max(1, children.length) : children.length) / columns) * CELL + 160), children: [] };
+      width: compact ? COMPACT_WIDTH : Math.max(260, columns * CELL + 60), height: compact ? 104 : Math.max(150, Math.ceil((kind === 'function' || kind === 'job' ? Math.max(1, children.length) : children.length) / columns) * CELL + 160), children: [] };
     group.children = children.map((child, i) => ({ ...child, kind, parent: group.id,
       x: 30 + i % columns * CELL, y: 125 + Math.floor(i / columns) * CELL }));
     groups.push(group);
@@ -136,61 +137,97 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
       `Logical ${kind} store · unexpired public API entries` + (unknown ? ` · ${unknown} unknown file sizes` : ''));
   }
 
-  // Pack each workload together with its queue, reserving the full instance rectangle.
-  const pairGap = 28;
-  const workloads = (kind: 'job' | 'function') => groups.filter(group => group.kind === kind);
-  const sideWidth = (kind: 'job' | 'function') => Math.max(0, ...workloads(kind).map(group => group.width)) + 180 + pairGap;
-  const leftWidth = sideWidth('job');
-  const hub = groups.find(group => group.kind === 'slimfaas')!;
-  const centerWidth = Math.max(hub.width, 2 * 180 + pairGap);
-  const centerX = leftWidth + GAP;
-  const rightX = centerX + centerWidth + GAP;
-  const placedQueues = new Set<string>();
-  const queueByName = new Map(groups.filter(group => group.kind === 'queue').map(group => [group.label, group]));
-  const packSide = (kind: 'job' | 'function') => {
-    let y = 0;
-    for (const workload of workloads(kind)) {
-      const queue = queueByName.get(kind === 'job' ? jobQueueName(workload.label) : workload.label);
-      const rowHeight = Math.max(workload.height, queue?.height ?? 0);
-      workload.x = kind === 'job' ? leftWidth - 180 - pairGap - workload.width : rightX + 180 + pairGap;
-      workload.y = y + (rowHeight - workload.height) / 2;
-      if (queue) {
-        queue.x = kind === 'job' ? leftWidth - queue.width : rightX;
-        queue.y = y + (rowHeight - queue.height) / 2;
-        placedQueues.add(queue.id);
-      }
-      y += rowHeight + GAP;
-    }
-    for (const queue of groups.filter(group => group.kind === 'queue' && !placedQueues.has(group.id) && isJobQueueName(group.label) === (kind === 'job'))) {
-      queue.x = kind === 'job' ? leftWidth - queue.width : rightX; queue.y = y;
-      placedQueues.add(queue.id); y += queue.height + GAP;
-    }
-    return y;
-  };
-  const leftHeight = packSide('job'), rightHeight = packSide('function');
-  const external = groups.find(group => group.kind === 'external')!;
-  const sideOffset = external.height + GAP;
-  for (const group of groups) if (['job', 'function', 'queue'].includes(group.kind)) {
-    const sideHeight = group.kind === 'job' || group.kind === 'queue' && isJobQueueName(group.label) ? leftHeight : rightHeight;
-    group.y += sideOffset + (Math.max(leftHeight, rightHeight) - sideHeight) / 2;
-  }
-  external.x = centerX + (centerWidth - external.width) / 2; external.y = 0;
-  hub.x = centerX + (centerWidth - hub.width) / 2;
-  hub.y = sideOffset + Math.max(0, (Math.max(leftHeight, rightHeight) - GAP - hub.height) / 2);
-  const stores = groups.filter(group => group.kind === 'sets' || group.kind === 'files');
-  stores.forEach((group, index) => { group.x = centerX + (centerWidth - (2 * 180 + pairGap)) / 2 + index * (180 + pairGap); group.y = hub.y + hub.height + GAP; });
-  const streamGroups = groups.filter(group => group.kind === 'stream').sort((a, b) => a.label.localeCompare(b.label));
-  const streamTop = hub.y + hub.height + GAP + 104 + GAP;
-  streamGroups.forEach((group, index) => {
-    const columns = Math.min(2, streamGroups.length);
-    group.x = centerX + (centerWidth - (columns * 180 + (columns - 1) * pairGap)) / 2 + index % columns * (180 + pairGap);
-    group.y = streamTop + Math.floor(index / columns) * (104 + pairGap);
-  });
+  const { width, height } = layoutGroups(groups);
   for (const group of groups) for (const child of group.children) { child.x += group.x; child.y += group.y; }
-  const width = Math.max(...groups.map(group => group.x + group.width)) + GAP;
-  const height = Math.max(...groups.map(group => group.y + group.height)) + GAP;
   const nodes = groups.flatMap(g => [g, ...g.children]);
   return { groups, nodes, byId: new Map(nodes.map(n => [n.id, n])), actors, pods, sourcePods, width, height };
+}
+
+/** Column counts from the hub outwards. Full pyramids hold 3 + 5 + … + (2k + 1) = k(k + 2). */
+export function pyramidColumns(count: number): number[] {
+  if (!count) return [];
+  if (count < 4) return [count];
+  if (count === 4) return [1, 3];
+  if (count < 7) return [2, count - 2];
+  // Switch when the next full pyramid is closer than the current one.
+  const capacity = (k: number) => k * (k + 2);
+  let columns = 2;
+  while (2 * count > capacity(columns) + capacity(columns + 1)) columns++;
+  const sizes = Array.from({ length: columns }, (_, i) => 3 + i * 2);
+  const delta = count - capacity(columns);
+  // Adjust from the base, keeping the three-box tip and strictly increasing heights.
+  for (let i = 0; i < Math.abs(delta); i++) sizes[columns - 1 - i % (columns - 1)] += Math.sign(delta);
+  return sizes;
+}
+
+function layoutGroups(groups: MapGroup[]) {
+  // Lay out relative to the hub, then translate the whole drawing into positive map coordinates.
+  const pairGap = 28;
+  const hub = groups.find(group => group.kind === 'slimfaas')!;
+  const external = groups.find(group => group.kind === 'external')!;
+  const stores = groups.filter(group => group.kind === 'sets' || group.kind === 'files');
+  const centerWidth = Math.max(hub.width, stores[0].width * 2 + pairGap);
+  hub.x = -hub.width / 2;
+  hub.y = -hub.height / 2;
+  external.x = -external.width / 2;
+  external.y = hub.y - GAP - external.height;
+  const placeCentralRows = (items: MapGroup[], top: number) => {
+    const columns = Math.min(2, items.length);
+    items.forEach((group, i) => {
+      group.x = -(columns * group.width + (columns - 1) * pairGap) / 2 + i % columns * (group.width + pairGap);
+      group.y = top + Math.floor(i / columns) * (group.height + pairGap);
+    });
+  };
+  placeCentralRows(stores, hub.height / 2 + GAP);
+  placeCentralRows(groups.filter(group => group.kind === 'stream').sort((a, b) => a.label.localeCompare(b.label)),
+    stores[0].y + stores[0].height + GAP);
+
+  const queues = new Map(groups.filter(group => group.kind === 'queue').map(group => [group.label, group]));
+  for (const kind of ['job', 'function'] as const) {
+    const jobs = kind === 'job';
+    const workloads = groups.filter(group => group.kind === kind).sort((a, b) => a.label.localeCompare(b.label));
+    const inner = centerWidth / 2 + GAP;
+    const place = (group: MapGroup, offset: number, y: number) => {
+      group.x = jobs ? -offset - group.width : offset;
+      group.y = y - group.height / 2;
+    };
+    let offset = inner, start = 0, bottom = 0;
+    for (const size of pyramidColumns(workloads.length)) {
+      const column = workloads.slice(start, start + size);
+      const height = column.reduce((sum, group) => sum + group.height, 0) + GAP * (size - 1);
+      let top = -height / 2;
+      bottom = Math.max(bottom, height / 2);
+      // Reserve the queue slot even while empty so traffic does not shift the column.
+      const workloadOffset = offset + COMPACT_WIDTH + pairGap;
+      for (const workload of column) {
+        const y = top + workload.height / 2;
+        place(workload, workloadOffset, y);
+        const queue = queues.get(jobs ? jobQueueName(workload.label) : workload.label);
+        if (queue) {
+          place(queue, offset, y);
+          queues.delete(queue.label);
+        }
+        top += workload.height + GAP;
+      }
+      offset = workloadOffset + Math.max(...column.map(group => group.width)) + GAP;
+      start += size;
+    }
+    // Unpaired queues (including retained DLQs) do not change the workload counts.
+    const orphaned = [...queues.values()].filter(queue => isJobQueueName(queue.label) === jobs);
+    const columns = Math.ceil(Math.sqrt(orphaned.length));
+    orphaned.forEach((queue, i) => place(queue, inner + i % columns * (queue.width + pairGap),
+      bottom + GAP + queue.height / 2 + Math.floor(i / columns) * (queue.height + pairGap)));
+  }
+  const left = Math.min(...groups.map(group => group.x));
+  const top = Math.min(...groups.map(group => group.y));
+  for (const group of groups) {
+    group.x += GAP / 2 - left;
+    group.y += GAP / 2 - top;
+  }
+  return {
+    width: Math.max(...groups.map(group => group.x + group.width)) + GAP / 2,
+    height: Math.max(...groups.map(group => group.y + group.height)) + GAP / 2,
+  };
 }
 
 export function resolveSource(topology: Topology, actor: string, pod: string | null): string {

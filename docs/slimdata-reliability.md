@@ -125,10 +125,14 @@ duplicates. A received success proves execution, not that its queue acknowledgem
 was durably committed before a subsequent fault.
 
 After restoration, every confirmed immutable value/file/retained Stream body is
-read from every node through the API and checked by checksum. Wrong values and
-server errors fail immediately; only missing values may wait within a single
-bounded convergence deadline. Confirmed Async/Stream publications and jobs must
-execute. Counter responses must be unique and all nodes must converge to a value
+read from every node through the API and checked by checksum. All convergence
+reads share one deadline. A missing value may wait for replication. If a node
+returns HTTP 429, the harness journals the throttling and repeats only that GET,
+honoring the server's `Retry-After` delay in seconds within the remaining budget.
+Wrong values and server errors fail immediately. A throttled write is never replayed.
+
+Confirmed Async/Stream publications and jobs must execute. Counter responses
+must be unique and all nodes must converge to a value
 between confirmed increments and confirmed plus unknown increments. Sequential
 node reads can overlap a still-running unknown increment. The campaign journals
 each observation and requires convergence within the existing phase deadline;
@@ -216,6 +220,10 @@ campaigns need disjoint port ranges. Do not run correctness load, compilation or
 other campaigns alongside a performance comparison.
 
 ## Evidence to retain
+
+The [retention policy](benchmarking.md#benchmark-and-evidence-retention) gives
+quick CI runs 14 days and endurance runs 30 days. Download the required evidence
+before expiry. Local benchmark cleanup excludes chaos campaigns and their volumes.
 
 - `parameters.json`: commit, platform, exact arguments and start time.
 - `manifest.yaml`, `state/`: actual configuration, original WAL/snapshots and files.

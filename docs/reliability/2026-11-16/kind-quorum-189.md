@@ -52,17 +52,17 @@ acceptance. One additional deliberately truncated upload is intent-only and
 checked absent after a write barrier. All **9,171 client intents** are accounted
 for, including that separate negative control.
 
-The [structured evidence and complete original-tree index](kind-quorum-189.json.gz)
+The [structured evidence and complete original-tree index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-quorum-189.json.gz)
 has SHA-256 `5ccc83ea47ff5c71333de0c37dbe6462205bfe8e25d9eb2ed08874f0121dff82`.
 It hashes **396 original files**, including state, WALs, snapshots and journals,
-after all campaign writers stop. The [raw archive](kind-quorum-189-raw.tar.gz),
+after all campaign writers stop. The [raw archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-quorum-189-raw.tar.gz),
 SHA-256 `0d500cd1ef688fe7972c63cbab14cbb8c3bb55d82f63b3fdb71e03e8c70ef56b`,
 contains 184 independently verified campaign files, including two receipt
 journals and the repair sentinel. Original state remains in the VM and is
 indexed separately from the compact archive.
 
 The [runtime resource summary](kind-quorum-runtime-resources-189.json) and
-[696 raw observations](kind-quorum-runtime-resources-189.jsonl.gz) cover eight
+[696 raw observations](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-quorum-runtime-resources-189.jsonl.gz) cover eight
 observed container lifetimes and six pod UIDs. The maximum observed kernel
 `memory.peak` is 200.81 MiB under a 1 GiB limit; observed per-lifetime memory-limit,
 OOM/kill and socket-throttling counters remain zero. These are cgroup

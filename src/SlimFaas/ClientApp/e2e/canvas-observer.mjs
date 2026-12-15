@@ -21,6 +21,7 @@ export function observeCanvas() {
     proto[name] = function(...args) { if (watched(this)) observe.call(this, ...args); return original.apply(this, args); };
   };
   wrap('fillRect', function() {
+    observation.links = [];
     frame = { time: performance.now(), markers: [], waiting: false };
     observation.frames.push(frame);
     if (observation.frames.length > 10_000) observation.frames.shift();
@@ -31,12 +32,14 @@ export function observeCanvas() {
   wrap('rect', function(x, y, width, height) { path.push({ rect: true, x, y, width, height }); });
   wrap('moveTo', function(x, y) { path.push({ x, y }); });
   wrap('lineTo', function(x, y) { path.push({ x, y }); });
+  wrap('quadraticCurveTo', function(cx, cy, x, y) { path.push({ cx, cy, x, y }); });
   wrap('fillText', function(text) {
     if (frame && text === 'Waiting for a ready replica') frame.waiting = true;
     if (frame?.markers.length && /^×\d+$/.test(text)) frame.markers.at(-1).count = Number(text.slice(1));
   });
   for (const method of ['fill', 'stroke']) wrap(method, function() {
     if (!frame) return;
+    if (method === 'stroke' && this.globalAlpha === 0.5 && path.length >= 2) observation.links.push(path);
     const scale = this.getTransform().a / devicePixelRatio;
     const circle = path.length === 1 && path[0].arc && Math.abs(path[0].radius * scale - 4) < 0.01;
     const data = path.length === 1 && path[0].data;

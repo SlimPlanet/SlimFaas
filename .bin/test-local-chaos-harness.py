@@ -376,6 +376,64 @@ class CampaignSafetyTests(unittest.TestCase):
             self.assertIn(identifier, campaign.unknown)
             self.assertNotIn(identifier, campaign.accepted)
 
+    def test_convergence_retries_only_the_throttled_read_and_still_checks_every_node(self):
+        with tempfile.TemporaryDirectory() as output:
+            campaign = self.campaign(output)
+            path = "/data/sets/lease-burst"
+            campaign.expected[path] = HARNESS.sha256(b"expected")
+            value = (200, {}, b"expected")
+            busy = (429, {"Retry-After": "5"}, b"Service temporarily overloaded. Please retry later.")
+            with patch.object(HARNESS, "request", side_effect=[value, busy, value, value]) as send, \
+                    patch.object(HARNESS.time, "sleep") as sleep:
+                campaign.verify()
+            first, second, third = campaign.ports
+            self.assertEqual([call(port, path, timeout=5) for port in (first, second, second, third)],
+                             send.call_args_list)
+            sleep.assert_called_once_with(5)
+            event = json.loads(campaign.client.path.read_text())
+            self.assertEqual(("convergence-throttled", second, path), (event["event"], event["port"], event["path"]))
+
+    def test_persistent_throttling_cannot_extend_the_shared_convergence_deadline(self):
+        with tempfile.TemporaryDirectory() as output:
+            campaign = self.campaign(output)
+            campaign.options.recovery_timeout = 6
+            campaign.expected["/data/sets/value"] = HARNESS.sha256(b"value")
+            clock = [0]
+
+            def advance(seconds):
+                clock[0] += seconds
+
+            replies = [(429, {"retry-after": "5"}, b""), (200, {}, b"value"), (429, {"Retry-After": "5"}, b"")]
+            with patch.object(HARNESS.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(HARNESS.time, "sleep", side_effect=advance), \
+                    patch.object(HARNESS, "request", side_effect=replies) as send:
+                with self.assertRaisesRegex(AssertionError, "HTTP 429"):
+                    campaign.verify()
+            self.assertLessEqual(clock[0], 6)
+            self.assertEqual([5, 1, 1], [c.kwargs["timeout"] for c in send.call_args_list])
+
+    def test_throttling_does_not_replace_deletion_or_counter_checks(self):
+        with tempfile.TemporaryDirectory() as output:
+            campaign = self.campaign(output)
+            campaign.deleted.add("/data/sets/deleted")
+            campaign.counter_results = [1]
+            replies = [(429, {}, b"")] + [(404, {}, b"")] * 3
+            replies += [(429, {"Retry-After": "invalid"}, b"")] + [(200, {}, b"1")] * 3
+            with patch.object(HARNESS, "request", side_effect=replies) as send, \
+                    patch.object(HARNESS.time, "sleep") as sleep:
+                campaign.verify()
+            self.assertEqual(8, send.call_count)
+            self.assertEqual([call(.2), call(.2)], sleep.call_args_list)
+
+    def test_throttled_mutation_is_never_replayed(self):
+        with tempfile.TemporaryDirectory() as output:
+            campaign = self.campaign(output)
+            with patch.object(HARNESS, "request", return_value=(429, {"Retry-After": "1"}, b"busy")) as send:
+                with self.assertRaisesRegex(AssertionError, "HTTP 429"):
+                    campaign.require_mutation("set", "/data/sets/value", b"value")
+            self.assertEqual(1, send.call_count)
+            self.assertFalse(campaign.accepted)
+
     def test_convergence_rejects_wrong_bytes_and_server_errors_without_retry(self):
         for response in ((200, {}, b"corrupt"), (503, {}, b"unavailable")):
             with self.subTest(response=response), tempfile.TemporaryDirectory() as output:

@@ -113,17 +113,26 @@ Activity IDs are opaque and unique across process restarts. Peer activity uses a
 
 ## 5. Network Map
 
-![Live traffic map with jobs, SlimFaas nodes, queues and functions](images/dashboard/traffic-reactive.png)
+![Fifteen jobs on the left and fifteen functions on the right, with three, five and seven workloads per column moving out from SlimFaas](images/dashboard/traffic-pyramids.png)
 
 When `SlimFaas:EnableFront` is enabled, Traffic draws a canvas map of external callers, managed jobs, SlimFaas nodes, queues and functions. The overview groups replicas and executions by workload. Zooming reveals individual instances with no fixed instance-count cap. Groups reserve space for their instances; offscreen points are omitted from drawing.
 
-External callers sit above SlimFaas. Jobs remain on the left and functions on the right.
-Each compact queue sits next to its destination, vertically centered: **job ← job queue ← SlimFaas → function queue → function**.
+Jobs appear on the left and functions on the right. Each side grows independently. Up to three workloads share one column. From four workloads, the columns form a pyramid with its narrow end facing SlimFaas. With 15 workloads, the nearest column holds three, the next holds five and the outermost holds seven.
+
+Each compact queue sits between SlimFaas and its workload, vertically centered on the workload. External callers sit above SlimFaas.
 Known empty job queues remain visible; observed function queues and retained DLQs keep their existing visibility.
 **Set** and **Files** sit below SlimFaas, with compact Streams arranged further below.
 Queues, Streams and logical stores are smaller than workload boxes, whose replicas keep their reserved space.
 
 ![Compact queues beside workloads and Data stores beneath SlimFaas](images/dashboard/traffic-data-topology.png)
+
+Messages travel in a straight line when the path is clear. Detours use sweeping curves in open space and tighter turns near boxes. The marker follows the same line at a steady speed. A turn adds no extra event or delay. [Watch requests and queued messages passing through SlimFaas](images/dashboard/traffic-rounded-routes.gif).
+
+For a queued message, follow the amber square from SlimFaas to the queue. A second square travels from that queue to the job execution or function replica when the message is dequeued. [Watch deliveries on both sides of the map](images/dashboard/traffic-queue-deliveries.gif).
+
+For larger examples, open the full-size maps of [mixed traffic with 50 jobs and 50 functions](images/dashboard/traffic-pyramids-50.png) and [queue deliveries with 100 jobs and 100 functions](images/dashboard/traffic-pyramids-100.png).
+
+As you zoom out, box names shrink and secondary details disappear. Long names keep their beginning and end with an ellipsis in the middle. Hover over a box or select it to read the full name. On a small screen, use **Actors** to find a name that is too small to read.
 
 Scroll or use the zoom buttons, drag to pan and use **Fit map** to return to the overview. Keyboard users can focus the canvas and use arrow keys, `+`, `-` and Home. The searchable actor table provides another way to select every instance. Selection highlights its connections while retaining other traffic. Use **Show replicas** or **Locate actor** to explicitly center the camera. Enable **Isolate selection** to filter the map and journal to that actor. Active traffic filters are displayed above the map; **Clear filters** restores the global view.
 

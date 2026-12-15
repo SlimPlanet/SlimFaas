@@ -124,13 +124,13 @@ observation runs. All 445 original files remain hash-identical after shutdown;
 the separate copied tree has 427 indexed files. Complete runtime history shows
 zero managed OOM. The fixture correction checks runtime readiness while gated
 and full function readiness after release; its two regressions fail before and
-pass afterward. The [closed recovery index](wal-gated-seed-recovery-index.json.gz)
+pass afterward. The [closed recovery index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/wal-gated-seed-recovery-index.json.gz)
 retains both copies and the correction sources. Fresh full geometry checks are
 separate observations.
 
 [Complete application evidence](persisted-copy-application-evidence-189.json),
-[raw index](admission-root-application-index-04.json.gz) (625 local files, nine
-retained VM roots), [per-ID journals](admission-root-per-id-ledgers-04.json.gz)
+[raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/admission-root-application-index-04.json.gz) (625 local files, nine
+retained VM roots), [per-ID journals](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/admission-root-per-id-ledgers-04.json.gz)
 (4,076 rows from 31 originals) and the
-[frozen reproducer](admission-root-application-reproducer-189.tar.gz) retain the
+[frozen reproducer](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/admission-root-application-reproducer-189.tar.gz) retain the
 exact sources, executable/image hashes, configurations and all raw observations.

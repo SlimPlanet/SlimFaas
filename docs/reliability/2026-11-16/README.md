@@ -175,14 +175,14 @@ generations separately; its completeness requires its own review.
 
 [Structured evidence](native-follower-189.json) includes the original report and
 parameters, independent counts, supervisor-log scan and hashes for **3,307 closed
-files**. The [raw archive](native-follower-189-raw.tar.gz) contains all top-level
+files**. The [raw archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/native-follower-189-raw.tar.gz) contains all top-level
 reports, logs, metrics/configuration and **3,272 per-ID journals**, including the
 client journal. Its SHA-256 is
 `347a424b3e49cf1e4f93d7b55c78e3d3892551f66c02b11c506c09fadae61e1d`.
 Original state, WALs and snapshots remain on disk; full-tree hashing is deferred
 to the consolidated quiescent export. This archive does not contain the WAL tree.
 
-The later [consolidated original-state index](native-original-state-and-failed-kind-index-189.json.gz)
+The later [consolidated original-state index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/native-original-state-and-failed-kind-index-189.json.gz)
 now completes full-tree hashing after all Native writers stop. It covers 36,037
 Native original files and 76 files in the stopped failed kind-startup root,
 including state/WAL/snapshots. The earlier export's pending-hashing statement

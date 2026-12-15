@@ -2,7 +2,7 @@
 
 Baseline `999ca152` versus final runtime `dc7e4812`, same immutable JIT/NativeAOT publications through hard-linked aliases. Two fixed reverse-order rounds, no retries, no concurrent builds/compression. Every failed attempt remains included. Two repetitions give limited timing precision.
 
-[All summaries, plans and hashes](pr504-windows-extra.json) · [Byte-exact original evidence and helper sources](pr504-windows-extra-evidence.zip)
+[All summaries, plans and hashes](pr504-windows-extra.json) · [Byte-exact original evidence and helper sources](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/benchmark-results/pr504-windows-extra-evidence.zip)
 
 Runtime CPU/RSS sum three nodes and exclude target/supervisor/driver. Process I/O includes cache/network traffic. Sampled GC/I/O cover first-to-last sample windows. The common .NET target drains full bodies and records IDs; it does not hash their contents. Earlier hash-verified diagnostics remain separate.
 

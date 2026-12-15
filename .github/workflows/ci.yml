@@ -43,6 +43,9 @@ jobs:
       - name: Test native Raft recovery harness
         run: python .bin/test-raft-recovery-harness.py
 
+      - name: Test benchmark retention safeguards
+        run: python .bin/test-prune-benchmarks.py
+
       - name: Test Podman Compose helper
         run: python .bin/test-podman-compose-helper.py
 
@@ -75,6 +78,7 @@ jobs:
           name: linux-file-cache-coverage
           path: artifacts/linux-coverage/linux-file-cache-coverage.xml
           if-no-files-found: error
+          retention-days: 7
 
       - name: ReportGenerator
         uses: danielpalme/ReportGenerator-GitHub-Action@fd404d06b34ea07a99ad9bf691bfc0b2cb9fcdb4 # 5.6.3
@@ -144,6 +148,7 @@ jobs:
           name: native-local-diagnostics
           path: artifacts/native-local/*.log
           if-no-files-found: warn
+          retention-days: 14
 
   traffic-e2e:
     name: Native traffic animations (Playwright) and Kubernetes Streams
@@ -192,6 +197,7 @@ jobs:
           name: dashboard-coverage
           path: artifacts/dashboard-coverage/*.info
           if-no-files-found: error
+          retention-days: 7
       - name: Upload browser and runtime diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

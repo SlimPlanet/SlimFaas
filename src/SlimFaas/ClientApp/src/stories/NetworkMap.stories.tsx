@@ -1,4 +1,5 @@
-import { fixtureIdentity } from '../lib/fixtures';
+import { fixtureIdentity, makePyramidFixture } from '../lib/fixtures';
+import PyramidTraffic from './PyramidTraffic';
 import type { Meta, StoryObj } from '@storybook/react';
 import React from 'react';
 import NetworkMap from '../components/NetworkMap';
@@ -414,4 +415,33 @@ export const DataTopology: Story = {
         MaxAgeSeconds: 86400, MaxLength: 100000, Revision: 1, Generation: 'demo', CapturedAt: '',
         OldestAppendedAt: null, NewestAppendedAt: null, EarliestMessageId: null, LatestMessageId: null }]} />;
   },
+};
+
+export const Pyramids: Story = {
+  name: 'Mirrored pyramids with adjacent queues',
+  args: makePyramidFixture(),
+};
+
+export const FiftyPerSide: Story = {
+  name: 'Live pyramids · 50 jobs and 50 functions',
+  parameters: { layout: 'fullscreen' },
+  render: () => <PyramidTraffic count={50} />,
+};
+
+export const HundredPerSide: Story = {
+  name: 'Live pyramids · 100 jobs and 100 functions',
+  parameters: { layout: 'fullscreen' },
+  render: () => <PyramidTraffic count={100} />,
+};
+
+export const MixedPyramids: Story = {
+  name: 'Requests and queues · 50 jobs and 50 functions',
+  parameters: { layout: 'fullscreen' },
+  render: () => <PyramidTraffic count={50} mode="mixed" />,
+};
+
+export const QueuePyramids: Story = {
+  name: 'Queue deliveries · 100 jobs and 100 functions',
+  parameters: { layout: 'fullscreen' },
+  render: () => <PyramidTraffic count={100} mode="queues" />,
 };

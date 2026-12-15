@@ -41,7 +41,7 @@ this correction does not add retries to that recovery stage.
 
 [Structured validation](bootstrap-seed-fixture-142.json) retains exact commands,
 exit codes, source hashes and TRX counters. The
-[31-file raw reproduction](bootstrap-seed-fixture-142-raw.tar.gz), SHA-256
+[31-file raw reproduction](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/bootstrap-seed-fixture-142-raw.tar.gz), SHA-256
 `f83f519ee507e29e6fda67e6144546ecb3bcce4028d88263b9a6a01eacc3f0da`,
 contains the original CI log, original fixture, RED/GREEN sources, test logs,
 TRX reports and instrumented coverage. Archive members are independently

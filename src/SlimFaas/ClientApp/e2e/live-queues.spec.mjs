@@ -3,8 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { makeFixtures, makeObservationFixture, makeSpeechFunctions } from '../src/lib/fixtures.ts';
-import { buildTopology, observedFunctions } from '../src/lib/topology.ts';
+import { makeFixtures, makeObservationFixture, makePyramidFixture, makeSpeechFunctions } from '../src/lib/fixtures.ts';
+import { buildTopology, jobQueues, observedFunctions } from '../src/lib/topology.ts';
 import { observeCanvas } from './canvas-observer.mjs';
 
 const servers = new Map();
@@ -119,20 +119,32 @@ test('a live WebSocket Stream delivery still moves to its connection when metada
   const stream = topology.byId.get('stream:fresh');
   const from = { x: stream.x + stream.width / 2, y: stream.y + stream.height / 2 };
   const to = topology.byId.get('pod:ws-render/ws-connection');
-  const progress = (point, start, end) => {
-    const value = (point.x - start.x) / (end.x - start.x);
-    return Math.abs(point.y - start.y - value * (end.y - start.y)) < 2 && value > 0.02 && value < 0.98 ? value : null;
-  };
   await expect.poll(() => page.evaluate(() => window.__traffic.frames.some(frame => frame.markers.some(marker => marker.outlined)))).toBe(true);
   await expect(page.locator('.traffic-canvas__activity')).toContainText('0 events / 0 markers');
-  const frames = await page.evaluate(() => window.__traffic.frames);
+  const { frames, links } = await page.evaluate(() => window.__traffic);
   for (const [start, end, predicate] of [
     [from, to, marker => marker.shape === 'square'],
     [to, from, marker => marker.shape === 'circle' && marker.outlined],
   ]) {
-    const samples = frames.flatMap(frame => frame.markers.filter(predicate).map(marker => progress(marker, start, end))).filter(value => value !== null);
+    const link = links.find(path => path[0].x === start.x && path[0].y === start.y &&
+      path.at(-1).x === end.x && path.at(-1).y === end.y);
+    expect(link.some(point => point.cx !== undefined)).toBe(true); // The direct line would cross Files.
+    const samples = frames.flatMap(frame => frame.markers.filter(predicate));
     expect(samples.length).toBeGreaterThan(5);
-    expect(Math.max(...samples) - Math.min(...samples)).toBeGreaterThan(0.5);
+    const length = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    expect(length(samples[0], start)).toBeLessThan(length(start, end) / 4);
+    expect(length(samples.at(-1), end)).toBeLessThan(length(start, end) / 4);
+    // Check actual marker centers against the browser's own curved stroke.
+    const onRoute = await page.evaluate(({ link, samples }) => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.moveTo(link[0].x, link[0].y);
+      for (const { cx, cy, x, y } of link.slice(1)) {
+        if (cx === undefined) ctx.lineTo(x, y);
+        else ctx.quadraticCurveTo(cx, cy, x, y);
+      }
+      return samples.every(p => ctx.isPointInStroke(p.x, p.y));
+    }, { link, samples });
+    expect(onRoute).toBe(true);
   }
 });
 
@@ -279,4 +291,61 @@ test('the map shows pod requests at detail zoom, local job schedules and a filte
   await page.setViewportSize({ width: 320, height: 700 });
   await expect(total).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});
+
+test('pyramids keep names at overview zoom and expose full names by pointer and keyboard', async ({ page }, info) => {
+  const fixture = makePyramidFixture();
+  const longName = 'worker-15-very-long-deployment-name-suffix';
+  fixture.functions[14].Name = fixture.queues[14].Name = longName;
+  const data = { ...frame(), Functions: fixture.functions, Jobs: fixture.jobs, Queues: fixture.queues };
+  await page.addInitScript(() => {
+    const proto = CanvasRenderingContext2D.prototype;
+    const { fillRect, fillText } = proto;
+    proto.fillRect = function(...args) {
+      if (this.canvas.classList.contains('traffic-canvas__surface')) window.__labels = [];
+      return fillRect.apply(this, args);
+    };
+    proto.fillText = function(text, ...args) {
+      if (this.canvas.classList.contains('traffic-canvas__surface')) {
+        const size = parseFloat(this.font.match(/([\d.]+)px/)[1]) * this.getTransform().a / devicePixelRatio;
+        window.__labels.push({ text, size });
+      }
+      return fillText.call(this, text, ...args);
+    };
+  });
+  await viewer(page, data);
+  const surface = page.locator('canvas');
+  await surface.focus();
+  const size = () => page.evaluate(() => window.__labels?.find(label => label.text === 'worker-01')?.size ?? 0);
+  await expect.poll(size).toBeGreaterThan(0);
+  const initial = await size();
+  await page.keyboard.press('-');
+  await page.keyboard.press('-');
+  await page.keyboard.press('-');
+  await expect.poll(async () => (await size()) || Infinity).toBeLessThan(initial);
+  expect(await size()).toBeGreaterThan(0);
+  const names = await page.evaluate(() => window.__labels.map(label => label.text));
+  for (const job of fixture.jobs) expect(names).toContain(job.Name);
+  for (const fn of fixture.functions.slice(0, -1)) expect(names).toContain(fn.Name);
+  expect(names).toContain('wor…suffix');
+  const model = buildTopology(data.Functions, data.Jobs, [...data.Queues, ...jobQueues(data.Jobs)], data.SlimFaasNodes);
+  const group = model.byId.get('function:' + longName);
+  const target = () => surface.evaluate(({ __zoom: { x, y, k } }, g) =>
+    ({ x: x + k * (g.x + g.width / 2), y: y + k * (g.y + g.height / 2) }), group);
+  await surface.hover({ position: await target() });
+  await expect(page.locator('.traffic-canvas__hover')).toContainText(longName);
+  await surface.click({ position: await target() });
+  await expect(page.getByRole('dialog').getByRole('heading', { level: 2 })).toHaveText(longName);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(surface).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect.poll(size).toBeCloseTo(initial);
+  await page.getByRole('button', { name: 'Clear selection' }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: 'Fit map' }).click();
+  await expect.poll(async () => (await size()) || Infinity).toBeLessThan(initial / 2);
+  expect(await size()).toBeGreaterThan(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath('pyramids-mobile.png') });
 });

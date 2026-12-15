@@ -53,6 +53,11 @@ SHA; an arbitrary tag, branch or SHA cannot be passed as a publication source.
 
 ## Pipeline and artifacts
 
+Each pull request keeps only the latest run of **SlimFaas main CI** and the
+latest applicable **SlimData Local reliability** run. A new run cancels older
+queued and running checks in the same workflow for that PR. Other PRs,
+manually started reliability campaigns and the shared release queue are independent.
+
 1. `ci.yml` runs release failure tests, actionlint, .NET and Python tests, dashboard
    tests, native browser tests, Planet Saver coverage and the documentation build.
 2. `release-build.yml` builds the native RID matrix, smoke-tests the standalone

@@ -9,8 +9,9 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.event_name == 'push' && 'slimfaas-release' || format('ci-{0}', github.event.pull_request.number) }}
-  queue: max
-  cancel-in-progress: false
+  # Main shares the release queue with manual publications. Only PR builds supersede one another.
+  queue: ${{ github.event_name == 'pull_request' && 'single' || 'max' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   PNPM_VERSION: '12.29.0'
   NODE_VERSION: '26.15.0'

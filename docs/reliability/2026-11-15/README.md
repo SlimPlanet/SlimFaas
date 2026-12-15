@@ -291,9 +291,9 @@ probes and measurement traffic. These are scoped diagnostic observations,
 not formal non-regression acceptance or an isolated durability-cost comparison.
 
 The [complete observations](async-offload-screen-15.json),
-[closed raw index](diagnostic-15-raw-file-index.json.gz),
+[closed raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/diagnostic-15-raw-file-index.json.gz),
 [index metadata](diagnostic-15-raw-file-index-summary.json),
-[per-ID ledgers](delivery-ledgers-15.json.gz) and
+[per-ID ledgers](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/delivery-ledgers-15.json.gz) and
 [ledger metadata](delivery-ledgers-15-summary.json) retain the original controls.
 
 ## Local file integrity correction
@@ -326,7 +326,7 @@ CA1068 and was corrected without suppressing the analyzer; its log is retained.
 Native publications and application performance checks for this source remain
 pending. This does not yet make file/metadata publication jointly atomic or
 provide the requested remote durable acknowledgement.
-The [closed regression evidence index](storage-integrity-tests-index.json.gz)
+The [closed regression evidence index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/storage-integrity-tests-index.json.gz)
 and [index metadata](storage-integrity-tests-index-summary.json) retain the
 failing/passing tests, full-suite logs and documentation build. The latter
 checks 23 rendered pages, 1,672 local links/assets and 401 search entries.
@@ -359,7 +359,7 @@ This correction does not provide a durable pending-admission pin, file/directory
 persistence barriers, remote persisted-copy acknowledgement or reference-based
 background catch-up. Their fault tests and isolated costs remain open work.
 
-The [closed regression index](file-revision-tests-index.json.gz) and
+The [closed regression index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-revision-tests-index.json.gz) and
 [index metadata](file-revision-tests-index-summary.json) preserve those controls.
 The remote branch subsequently received a merge of `main` containing Windows
 shutdown/bundle cleanup and MCP parameter fixes. Signed merge `85b628d5`
@@ -380,7 +380,7 @@ The dedicated cluster uses an explicit kubeconfig/context. Runtime source,
 image hashes and actual executable/DLL hashes are checked independently. Original
 state is never cold-bootstrapped or reinterpreted to obtain recovery.
 
-The [delivery ledger export](delivery-ledgers.json.gz) and
+The [delivery ledger export](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/delivery-ledgers.json.gz) and
 [export metadata](delivery-ledgers-summary.json) retain 10,098 per-ID receipt
 records across 32 closed diagnostics 05–12. Complete original JSONL files are
 also archived losslessly, with every original size/SHA-256 checked against the
@@ -390,10 +390,10 @@ arbitrary request/response fields. Unknown outcomes remain distinct. The origina
 formal ten-duplicate observation has no exported per-ID receipts and is not
 reconstructed by these later diagnostics.
 
-A [separate ledger export for diagnostics 13–14](delivery-ledgers-13-14.json.gz)
+A [separate ledger export for diagnostics 13–14](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/delivery-ledgers-13-14.json.gz)
 and its [metadata](delivery-ledgers-13-14-summary.json) preserve the subsequent
 WAL/TCP-screen IDs without rewriting the earlier export. The
-[closed raw index for diagnostics 11–14](diagnostic-11-14-raw-file-index.json.gz)
+[closed raw index for diagnostics 11–14](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/diagnostic-11-14-raw-file-index.json.gz)
 and [index metadata](diagnostic-11-14-raw-file-index-summary.json) cover 625 local
 files and 15 original VM indices, including the available log generations and
 the separate post-stop allocation measurements. Missing previous-process logs
@@ -408,16 +408,18 @@ build source; the metadata-only correction does not change those artifacts.
 
 The [source/publication provenance](followup-provenance.json) records Native AOT
 and managed/trimmed Linux modes separately. The closed
-[raw file index](diagnostic-raw-file-index.json.gz) and
+[raw file index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/diagnostic-raw-file-index.json.gz) and
 [index metadata](diagnostic-raw-file-index-summary.json) retain 1,671 local file
 hashes and 26 original VM state indices from diagnostics 04–10, regressions,
 allocation probes and native controls 04–06. Active monitoring and diagnostic 11
 are explicitly excluded; they require a later closed index. Verify and expand:
 
 ```bash
-shasum -a 256 docs/reliability/2026-11-15/diagnostic-raw-file-index.json.gz
-gzip -dc docs/reliability/2026-11-15/diagnostic-raw-file-index.json.gz > /tmp/slimfaas-followup-index.json
-shasum -a 256 /tmp/slimfaas-followup-index.json
+index_dir=$(mktemp -d)
+git show a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4:docs/reliability/2026-11-15/diagnostic-raw-file-index.json.gz > "$index_dir/index.json.gz"
+shasum -a 256 "$index_dir/index.json.gz"
+gzip -dc "$index_dir/index.json.gz" > "$index_dir/index.json"
+shasum -a 256 "$index_dir/index.json"
 ```
 
 Compressed SHA-256:
@@ -485,7 +487,7 @@ independence, and kind workers share the host VM. Native/container publication,
 the dedicated acceptance-fault matrix and final-source comparisons remain open.
 
 The [component evidence](file-admission-components.json),
-[closed raw index](file-admission-tests-index.json.gz) and
+[closed raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-admission-tests-index.json.gz) and
 [index hashes](file-admission-tests-index-summary.json) preserve exact tested
 sources, full-suite results, compiler failures and successful checks.
 
@@ -528,7 +530,7 @@ with bounded offset continuation; original deadline/disposal controls stay green
 The documentation build checks 23 pages, 1,683 links/assets and 405 search entries.
 Dependencies and lockfiles are unchanged. See the
 [exact tested source and results](file-admission-runtime-evidence.json),
-[closed raw index](file-admission-runtime-tests-index.json.gz) and
+[closed raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-admission-runtime-tests-index.json.gz) and
 [index hashes](file-admission-runtime-tests-index-summary.json).
 
 This remains an opt-in implementation under validation. No current-source native
@@ -592,11 +594,11 @@ Three failing-before reporting tests also separate retries and fanout destinatio
 from successful repeated ID/function deliveries, while keeping legacy fields.
 
 See [application provenance and observations](file-admission-application-evidence-01.json),
-the [closed raw index](file-admission-application-index-01.json.gz) and its
+the [closed raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-admission-application-index-01.json.gz) and its
 [hashes](file-admission-application-index-summary-01.json), plus
 [peer-fallback regression evidence](file-peer-fallback-evidence.json) and its
-[raw index](file-peer-fallback-index.json.gz).
-The [frozen Kubernetes reproducer](file-admission-fault-reproducer-49.tar.gz)
+[raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-peer-fallback-index.json.gz).
+The [frozen Kubernetes reproducer](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-admission-fault-reproducer-49.tar.gz)
 contains the actual source49 profile; follow the [reproduction instructions](file-admission-fault-reproducer.md).
 New-source AOT/image publication, replay of the failed Files fault, remaining
 volume cases, durability-cost brackets and final long campaigns remain pending.
