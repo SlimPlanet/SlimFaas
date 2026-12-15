@@ -1,7 +1,7 @@
 <div align="center">
 
-Python 3.10 or later is supported. The client uses websockets 16.1.1 or a newer
-16.x release; websockets 17 requires Python 3.11. The development dependency
+The client uses websockets 16.1.1 or a newer 16.x release on Python 3.10
+and websockets 17.4 or a newer 17.x release on Python 3.11 and later. The development dependency
 Pygments remains at 2.19.2 pending FOSSA approval of a newer distribution.
 
   <a href="https://slimfaas.dev/">

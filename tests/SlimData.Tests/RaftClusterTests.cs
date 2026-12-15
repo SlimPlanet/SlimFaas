@@ -346,10 +346,11 @@ public class RaftClusterTests(ITestOutputHelper output)
         Phase("incompatible entry handling");
         using (var incompatibleEntryTimeout = new CancellationTokenSource(DefaultTimeout))
         {
-            await GetLocalClusterView(host1).ReplicateAsync(
-                new IncompatibleCommandLogEntry(ListRightPopCommand.Id, [0]),
+            var leader = GetLocalClusterView(host1);
+            await leader.ReplicateAsync(
+                new IncompatibleCommandLogEntry(leader.Term, ListRightPopCommand.Id, [0]),
                 incompatibleEntryTimeout.Token);
-            await GetLocalClusterView(host1).ForceReplicationAsync(incompatibleEntryTimeout.Token);
+            await leader.ForceReplicationAsync(incompatibleEntryTimeout.Token);
 
             var states = new[] { host1, host2, host3 }
                 .Select(host => host.Services.GetRequiredService<SlimPersistentState>())
@@ -700,9 +701,9 @@ public class RaftClusterTests(ITestOutputHelper output)
         }
     }
 
-    private sealed class IncompatibleCommandLogEntry(int commandId, byte[] payload) : IRaftLogEntry
+    private sealed class IncompatibleCommandLogEntry(long term, int commandId, byte[] payload) : IRaftLogEntry
     {
-        public long Term => 1L;
+        public long Term => term;
         public int? CommandId => commandId;
         public bool IsConfiguration => false;
         public bool IsSnapshot => false;

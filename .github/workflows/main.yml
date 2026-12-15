@@ -12,8 +12,8 @@ concurrency:
   queue: max
   cancel-in-progress: false
 env:
-  PNPM_VERSION: '12.21.0'
-  NODE_VERSION: '26.13.1'
+  PNPM_VERSION: '12.29.0'
+  NODE_VERSION: '26.15.0'
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
@@ -69,7 +69,7 @@ jobs:
           New-Item -Path .\.sonar\scanner -ItemType Directory -Force | Out-Null
           dotnet tool update dotnet-sonarscanner --version 12.1.0 --tool-path .\.sonar\scanner
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           check-latest: true
@@ -93,9 +93,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.13.9'
+          version: '0.13.15'
       - name: Test Python client with coverage
         shell: powershell
         run: |
@@ -244,7 +244,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 .bin/install-release-tools.py gh
-      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -252,7 +252,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
         id: release
         with:
           token: ${{ steps.app.outputs.token }}
@@ -332,7 +332,7 @@ jobs:
           from-release: 'true'
           version: ${{ env.RELEASE_VERSION }}
           source_sha: ${{ env.RELEASE_SHA }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: https://registry.npmjs.org

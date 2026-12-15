@@ -330,7 +330,7 @@ responses are checked at their actual canvas positions.
 (cd src/SlimFaas/ClientApp && npm run test:e2e -- --grep 'recursive|async')
 ```
 
-Use Node 26 LTS and .NET SDK 11.0.100. Build the runtime for the host RID (`osx-arm64` below; CI uses `linux-x64`):
+Use Node 26 LTS and .NET SDK 11.0.101. Build the runtime for the host RID (`osx-arm64` below; CI uses `linux-x64`):
 
 ```bash
 (cd src/SlimFaas/ClientApp && npm ci --ignore-scripts && ./node_modules/.bin/playwright install chromium)

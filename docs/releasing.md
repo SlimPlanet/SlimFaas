@@ -209,7 +209,7 @@ python3 .bin/build-release.py native --product SlimFaas --rid osx-arm64 \
 ```
 
 Use the current `version.txt` and host RID. Package building requires Node 26,
-pnpm 12.21.0, .NET 11, Python 3.12+ and uv 0.13.9. Preview stamping changes package
+pnpm 12.29.0, .NET 11, Python 3.12+ and uv 0.13.15. Preview stamping changes package
 metadata only in the build checkout; run preview builds in a disposable checkout.
 The native bundle test runs the runtime, functions and jobs with an empty PATH.
 On a source checkout, also validate `slimfaas.local.yaml`, run `local up`, and call
