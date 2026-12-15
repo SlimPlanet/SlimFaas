@@ -486,15 +486,34 @@ class Campaign:
     def node_state_directory(self, node):
         return self.state_root / "data" / f"slimfaas-{node}"
 
+    def convergence_read(self, port, path, deadline):
+        # A recovering node can shed reads under CPU pressure even after /ready.
+        # Only repeat the GET. All nodes and keys share the original phase deadline.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"Convergence verification exceeded phase deadline at {port}{path}")
+            status, headers, body = request(port, path, timeout=min(5, remaining))
+            if status != 429:
+                return status, headers, body
+            retry_after = next((v for k, v in headers.items() if k.lower() == "retry-after"), "")
+            try:
+                delay = max(.2, int(retry_after))
+            except ValueError:
+                delay = .2
+            self.client.append({"event": "convergence-throttled", "phase": self.phase, "port": port,
+                                "path": path, "status": status, "retry_after": retry_after})
+            if delay >= deadline - time.monotonic():
+                raise AssertionError(f"Convergence failure at {port}{path}: HTTP 429, retry exceeds phase deadline")
+            time.sleep(delay)
+
     def verify(self):
-        # All reads share a deadline; 404 is allowed only while catching up. Wrong
-        # values and server errors fail immediately, never becoming a retry pass.
         deadline = time.monotonic() + self.options.recovery_timeout
         for path, expected in self.expected.items():
             self.verify_value(path, expected, deadline)
         for path in self.deleted:
             for port in self.ports:
-                status, _, _ = request(port, path, timeout=5)
+                status, _, _ = self.convergence_read(port, path, deadline)
                 if status != 404:
                     raise AssertionError(f"Confirmed deletion is visible on {port}{path}: HTTP {status}")
         self.verify_counters(deadline)
@@ -502,10 +521,7 @@ class Campaign:
     def verify_value(self, path, expected, deadline):
         for port in self.ports:
             def check(port=port):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError("Convergence verification exceeded phase deadline")
-                status, _, body = request(port, path, timeout=min(5, remaining))
+                status, _, body = self.convergence_read(port, path, deadline)
                 if status == 404:
                     return False
                 if status != 200 or sha256(body) != expected:
@@ -525,15 +541,8 @@ class Campaign:
         previous = None
         def converged():
             nonlocal previous
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AssertionError("Mixed counter convergence exceeded phase deadline")
-            values = []
-            for port in self.ports:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError("Mixed counter convergence exceeded phase deadline")
-                values.append(request(port, "/data/sets/chaos-mixed-counter", timeout=min(5, remaining)))
+            values = [self.convergence_read(port, "/data/sets/chaos-mixed-counter", deadline)
+                      for port in self.ports]
             if lower == 0 and all(status == 404 for status, _, _ in values):
                 return True
             if any(status != 200 for status, _, _ in values):

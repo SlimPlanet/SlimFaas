@@ -125,10 +125,14 @@ duplicates. A received success proves execution, not that its queue acknowledgem
 was durably committed before a subsequent fault.
 
 After restoration, every confirmed immutable value/file/retained Stream body is
-read from every node through the API and checked by checksum. Wrong values and
-server errors fail immediately; only missing values may wait within a single
-bounded convergence deadline. Confirmed Async/Stream publications and jobs must
-execute. Counter responses must be unique and all nodes must converge to a value
+read from every node through the API and checked by checksum. All convergence
+reads share one deadline. A missing value may wait for replication. If a node
+returns HTTP 429, the harness journals the throttling and repeats only that GET,
+honoring the server's `Retry-After` delay in seconds within the remaining budget.
+Wrong values and server errors fail immediately. A throttled write is never replayed.
+
+Confirmed Async/Stream publications and jobs must execute. Counter responses
+must be unique and all nodes must converge to a value
 between confirmed increments and confirmed plus unknown increments. Sequential
 node reads can overlap a still-running unknown increment. The campaign journals
 each observation and requires convergence within the existing phase deadline;
