@@ -438,15 +438,22 @@ to inspect the layout.
 ### Larger simulations
 
 Run `npm run storybook` from `src/SlimFaas/ClientApp` and open **Dashboard / NetworkMap**.
-Choose either live simulation below. Every 350 ms, four jobs send requests to SlimFaas,
-which forwards them to functions on the opposite side. The simulation cycles through
-every job and function. Use **Pause** to inspect the map or zoom in to follow a marker.
+The two **Live pyramids** stories send four direct calls every 350 ms. To see the
+queue activity, choose either story below. Use **Pause** to inspect the map or
+zoom in to follow a marker.
 
-| [Live pyramids · 50 jobs and 50 functions](images/dashboard/traffic-pyramids-50.png) | [Live pyramids · 100 jobs and 100 functions](images/dashboard/traffic-pyramids-100.png) |
+| [Requests and queues · 50 jobs and 50 functions](images/dashboard/traffic-pyramids-50.png) | [Queue deliveries · 100 jobs and 100 functions](images/dashboard/traffic-pyramids-100.png) |
 |---|---|
-| ![Fifty jobs and fifty functions with their queues](images/dashboard/traffic-pyramids-50.png) | ![One hundred jobs and one hundred functions with their queues](images/dashboard/traffic-pyramids-100.png) |
+| ![Blue direct calls and amber queue messages](images/dashboard/traffic-pyramids-50.png) | ![Job and function queue deliveries across the two pyramids](images/dashboard/traffic-pyramids-100.png) |
 
-[Watch a close-up of the rounded paths at 50 workloads per side](images/dashboard/traffic-rounded-routes.gif).
+Both simulations enqueue one message on each side every 350 ms and cycle through
+all queues. Each item waits five ticks (1.75 seconds) before delivery to the paired
+job execution or function replica. This delay leaves time for the first animation
+to finish even at **Slow** speed. The displayed queue lengths track the pending items.
+
+Watch the close-ups with 15 workloads per side to compare
+[mixed traffic](images/dashboard/traffic-rounded-routes.gif) and
+[queue deliveries alone](images/dashboard/traffic-queue-deliveries.gif).
 
 The geometry tests check each straight segment and the full extent of every curve
 against unrelated boxes, including the margin for moving markers. Browser tests

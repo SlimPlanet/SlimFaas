@@ -1,4 +1,5 @@
-import { fixtureIdentity, makePyramidFixture, pyramidWave } from '../lib/fixtures';
+import { fixtureIdentity, makePyramidFixture } from '../lib/fixtures';
+import PyramidTraffic from './PyramidTraffic';
 import type { Meta, StoryObj } from '@storybook/react';
 import React from 'react';
 import NetworkMap from '../components/NetworkMap';
@@ -421,20 +422,6 @@ export const Pyramids: Story = {
   args: makePyramidFixture(),
 };
 
-function PyramidTraffic({ count }: { count: number }) {
-  const fixture = React.useMemo(() => makePyramidFixture(count), [count]);
-  const [activity, setActivity] = React.useState<NetworkActivityEvent[]>([]);
-  React.useEffect(() => {
-    let wave = 0;
-    const timer = setInterval(() => {
-      const events = pyramidWave(fixture, wave++);
-      setActivity(previous => [...previous, ...events].slice(-count));
-    }, 350);
-    return () => clearInterval(timer);
-  }, [fixture, count]);
-  return <NetworkMap {...fixture} activity={activity} />;
-}
-
 export const FiftyPerSide: Story = {
   name: 'Live pyramids · 50 jobs and 50 functions',
   parameters: { layout: 'fullscreen' },
@@ -445,4 +432,16 @@ export const HundredPerSide: Story = {
   name: 'Live pyramids · 100 jobs and 100 functions',
   parameters: { layout: 'fullscreen' },
   render: () => <PyramidTraffic count={100} />,
+};
+
+export const MixedPyramids: Story = {
+  name: 'Requests and queues · 50 jobs and 50 functions',
+  parameters: { layout: 'fullscreen' },
+  render: () => <PyramidTraffic count={50} mode="mixed" />,
+};
+
+export const QueuePyramids: Story = {
+  name: 'Queue deliveries · 100 jobs and 100 functions',
+  parameters: { layout: 'fullscreen' },
+  render: () => <PyramidTraffic count={100} mode="queues" />,
 };

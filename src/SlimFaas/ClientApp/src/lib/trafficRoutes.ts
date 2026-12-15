@@ -75,20 +75,65 @@ function route(start: Endpoint, end: Endpoint, boxes: Obstacle[]) {
   return path;
 }
 
-function roundCorners(path: Point[], room: number): RoutePoint[] {
+// The deviation of a quadratic from each of N equal-parameter chords is at most
+// |a - 2c + b| / (4 N²). Inflate the obstacle by that bound so even the arcs
+// between samples keep the full marker clearance.
+function turnHits(a: Point, c: Point, b: Point, box: Obstacle) {
+  if (Math.max(a.x, c.x, b.x) <= box.left || Math.min(a.x, c.x, b.x) >= box.right ||
+      Math.max(a.y, c.y, b.y) <= box.top || Math.min(a.y, c.y, b.y) >= box.bottom) return false;
+  const steps = 12;
+  const error = Math.hypot(a.x - 2 * c.x + b.x, a.y - 2 * c.y + b.y) / (4 * steps * steps);
+  const padded = expand(box, error);
+  let prev = a;
+  for (let i = 1; i <= steps; i++) {
+    const point = quadratic(a, c, b, i / steps);
+    if (crosses(prev, point, padded)) return true;
+    prev = point;
+  }
+  return false;
+}
+
+function quadratic(a: Point, c: Point, b: Point, t: number) {
+  return mix(mix(a, c, t), mix(c, b, t), t);
+}
+
+function roundCorners(path: Point[], room: number, boxes: Obstacle[]): RoutePoint[] {
   if (path.length <= 2) return path;
   const rounded: RoutePoint[] = [path[0]];
   for (let i = 1; i < path.length - 1; i++) {
     const a = path[i - 1], corner = path[i], b = path[i + 1];
     const incoming = distance(a, corner), outgoing = distance(corner, b);
+    // Adjacent bends can meet at their shared midpoint. At a route endpoint
+    // the whole leg is available. Limit imbalance to avoid a hook on short exits.
+    const before = i === 1 ? incoming : incoming / 2;
+    const after = i === path.length - 2 ? outgoing : outgoing / 2;
+    const enter = Math.min(before, 2.5 * after), leave = Math.min(after, 2.5 * before);
     const dx = (a.x - corner.x) / incoming + (b.x - corner.x) / outgoing;
     const dy = (a.y - corner.y) / incoming + (b.y - corner.y) / outgoing;
-    // At t = 1/2 the curve cuts furthest inside the bend, by trim * |u + v| / 4.
-    // Stay inside the extra room and leave half of each leg for its other end.
-    const trim = Math.min(140, incoming / 2, outgoing / 2, 4 * room / Math.hypot(dx, dy));
-    rounded.push(mix(corner, a, trim / incoming), { ...corner, control: true }, mix(corner, b, trim / outgoing));
+    // The symmetric trim stays within the guide margin. Try the entire span
+    // first, then narrow only this bend if the extra sweep would hit a box.
+    const safe = Math.min(enter, leave, 4 * room / Math.hypot(dx, dy));
+    const turn = (t: number) => ({
+      start: mix(corner, a, (safe + (enter - safe) * t) / incoming),
+      end: mix(corner, b, (safe + (leave - safe) * t) / outgoing),
+    });
+    const blocked = ({ start, end }: ReturnType<typeof turn>) => boxes.some(box => turnHits(start, corner, end, box));
+    let bend = turn(1);
+    if (blocked(bend)) {
+      let low = 0, high = 1;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const mid = (low + high) / 2;
+        if (blocked(turn(mid))) high = mid;
+        else low = mid;
+      }
+      bend = turn(low);
+    }
+    if (distance(rounded[rounded.length - 1], bend.start) > 1e-8) rounded.push(bend.start);
+    rounded.push({ ...corner, control: true }, bend.end);
   }
-  rounded.push(path[path.length - 1]);
+  const end = path[path.length - 1];
+  if (distance(rounded[rounded.length - 1], end) > 1e-8) rounded.push(end);
+  else rounded[rounded.length - 1] = end;
   return rounded;
 }
 
@@ -117,11 +162,12 @@ export class TrafficRoutes {
   private connect(a: Endpoint, b: Endpoint): RoutePoint[] {
     if (!this.boxes.some(box => box.id !== a.owner && box.id !== b.owner && crosses(a, b, box))) return [a, b];
     // Wider guides leave space for tangent turns. Reduce the radius if they close a narrow exit.
+    const obstacles = this.boxes.filter(box => box.id !== a.owner && box.id !== b.owner);
     const path = route(a, b, this.guides);
-    if (path.length) return roundCorners(path, TURN_ROOM);
+    if (path.length) return roundCorners(path, TURN_ROOM, obstacles);
     for (let room = TURN_ROOM / 2; room >= 1; room /= 2) {
       const narrow = route(a, b, this.boxes.map(box => expand(box, room)));
-      if (narrow.length) return roundCorners(narrow, room);
+      if (narrow.length) return roundCorners(narrow, room, obstacles);
     }
     return route(a, b, this.boxes);
   }
@@ -158,7 +204,7 @@ interface Step { index: number; t: number; length: number }
 const lengths = new WeakMap<RoutePoint[], Step[]>();
 function onSegment(path: RoutePoint[], index: number, t: number) {
   const a = path[index - 1], b = path[index];
-  return b.control ? mix(mix(a, b, t), mix(b, path[index + 1], t), t) : mix(a, b, t);
+  return b.control ? quadratic(a, b, path[index + 1], t) : mix(a, b, t);
 }
 
 function measure(path: RoutePoint[]) {

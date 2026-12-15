@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { makeFixtures, makePyramidFixture, pyramidWave } from '../src/lib/fixtures.ts';
-import { buildTopology, eventPath, jobQueues, pyramidColumns, type MapGroup } from '../src/lib/topology.ts';
+import { makeFixtures, makePyramidFixture, pyramidFrame, pyramidWave, PYRAMID_INTERVAL } from '../src/lib/fixtures.ts';
+import { buildTopology, eventPath, jobQueues, observedFunctions, pyramidColumns, type MapGroup } from '../src/lib/topology.ts';
+import { messageKind, SPEEDS } from '../src/lib/traffic.ts';
 import { CLEARANCE, pointAlong, TrafficRoutes, type RoutePoint } from '../src/lib/trafficRoutes.ts';
 
 test('columns grow from a three-box tip, including the small and incomplete cases', () => {
@@ -161,6 +162,24 @@ test('a rounded detour is cached across status changes and invalidated by a new 
   assert.deepEqual(routes.between(start, end), [start, end]);
 });
 
+test('turns extend along open legs and tighten when the same sweep would cut through a box', () => {
+  const start = { x: 0, y: 0, owner: 'a' }, end = { x: 2000, y: 0, owner: 'b' };
+  const routes = new TrafficRoutes();
+  const wide = { ...map(0).groups[0], x: 400, y: -50, width: 1200, height: 100 };
+  routes.update([wide]);
+  const path = routes.between(start, end);
+  assert.ok(path[1].control && path.at(-2)?.control, 'both curves reach the endpoints');
+  assert.ok(path[2].x - path[1].x > 500, 'the former 140-unit cap no longer limits a gentle turn');
+  assert.ok(routeClear(path, wide));
+
+  const tall = { ...wide, y: -300, height: 600 };
+  routes.update([tall]);
+  const tight = routes.between(start, end);
+  assert.ok(!tight[1].control && tight[2].control);
+  assert.ok(routeClear(tight, tall));
+  assert.deepEqual(routes.between(end, start), [...tight].reverse());
+});
+
 test('motion follows distance, regardless of the number and length of segments', () => {
   const path = [{ x: 0, y: 0 }, { x: 3, y: 4 }, { x: 3, y: 19 }];
   assert.deepEqual(pointAlong(path, 0), path[0]);
@@ -218,8 +237,8 @@ test('both live simulations traverse all jobs and functions with clear rounded r
     assert.equal(calls.size, count);
     assert.equal(targets.size, count);
     const hub = model.byId.get('slimfaas:slimfaas') as MapGroup;
-    const groups = model.groups.filter(g => g.kind === 'function' || g.kind === 'job');
-    assert.equal(groups.at(-1)!.label, 'worker-' + count);
+    const groups = model.groups.filter(g => ['function', 'job', 'queue'].includes(g.kind));
+    assert.equal(groups.filter(g => g.kind === 'function').at(-1)!.label, 'worker-' + count);
     for (const group of groups) {
       const path = routes.between(center(hub), center(group));
       assert.ok(path.length >= 2);
@@ -227,5 +246,46 @@ test('both live simulations traverse all jobs and functions with clear rounded r
         assert.ok(routeClear(path, box), group.id + ' hits ' + box.id);
       }
     }
+  }
+});
+
+test('simulated messages wait in each job and function queue before reaching the matching instance', () => {
+  for (const count of [15, 50, 100]) {
+    const fixture = makePyramidFixture(count);
+    const topology = map(count);
+    const waiting = new Map<string, { tick: number; queue: string }>();
+    const delivered = new Set<string>();
+    for (let tick = 0; tick < count + 5; tick++) {
+      const { activity, jobs, queues } = pyramidFrame(fixture, tick, 'queues');
+      assert.deepEqual(observedFunctions(fixture.functions, activity), []);
+      for (const event of activity) {
+        assert.equal(messageKind(event), 'queue');
+        const queue = 'queue:' + event.QueueName;
+        const [from, to] = eventPath(topology, event);
+        assert.ok(event.ElementId);
+        if (event.Type === 'enqueue') {
+          assert.deepEqual([from, to], ['node:slimfaas-0', queue]);
+          waiting.set(event.ElementId, { tick, queue });
+        } else {
+          assert.equal(event.Type, 'dequeue');
+          const entry = waiting.get(event.ElementId);
+          assert.ok(entry && entry.queue === queue);
+          assert.ok((tick - entry.tick) * PYRAMID_INTERVAL > SPEEDS.Slow);
+          waiting.delete(event.ElementId);
+          assert.equal(from, queue);
+          const parent = topology.byId.get(to)!.parent;
+          assert.equal(parent, (queue.startsWith('queue:job:') ? 'job:' : 'function:') + event.Target);
+          delivered.add(from);
+        }
+      }
+      for (const q of [...queues, ...jobQueues(jobs)]) {
+        const elements = [...waiting.values()].filter(item => item.queue === 'queue:' + q.Name);
+        assert.equal(q.Length, elements.length);
+      }
+    }
+    assert.equal(delivered.size, count * 2);
+    const mixed = pyramidFrame(fixture, 5, 'mixed').activity;
+    assert.deepEqual(new Set(mixed.map(e => e.Type)), new Set(['request_in', 'request_out', 'enqueue', 'dequeue']));
+    assert.equal(new Set(mixed.map(e => e.Id)).size, mixed.length);
   }
 });
