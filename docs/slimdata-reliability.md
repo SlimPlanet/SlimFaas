@@ -217,6 +217,10 @@ other campaigns alongside a performance comparison.
 
 ## Evidence to retain
 
+The [retention policy](benchmarking.md#benchmark-and-evidence-retention) gives
+quick CI runs 14 days and endurance runs 30 days. Download the required evidence
+before expiry. Local benchmark cleanup excludes chaos campaigns and their volumes.
+
 - `parameters.json`: commit, platform, exact arguments and start time.
 - `manifest.yaml`, `state/`: actual configuration, original WAL/snapshots and files.
 - `client.jsonl`: intents, accepted/rejected/unknown responses, fault times and
