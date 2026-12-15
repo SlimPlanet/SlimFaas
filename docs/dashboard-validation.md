@@ -435,7 +435,20 @@ to inspect the layout.
 |---|---|
 | ![Tall columns with hidden names](images/dashboard/traffic-columns-before.png) | ![Mirrored pyramids with visible names and clear routes](images/dashboard/traffic-pyramids.png) |
 
-The geometry tests check the full length of each segment against unrelated boxes,
-including the margin for moving markers. The browser tests compare a WebSocket delivery
-and its acknowledgement with the links drawn around the Files box, then exercise zoom,
-full names and keyboard focus on a dense map.
+### Larger simulations
+
+Run `npm run storybook` from `src/SlimFaas/ClientApp` and open **Dashboard / NetworkMap**.
+Choose either live simulation below. Every 350 ms, four jobs send requests to SlimFaas,
+which forwards them to functions on the opposite side. The simulation cycles through
+every job and function. Use **Pause** to inspect the map or zoom in to follow a marker.
+
+| [Live pyramids · 50 jobs and 50 functions](images/dashboard/traffic-pyramids-50.png) | [Live pyramids · 100 jobs and 100 functions](images/dashboard/traffic-pyramids-100.png) |
+|---|---|
+| ![Fifty jobs and fifty functions with their queues](images/dashboard/traffic-pyramids-50.png) | ![One hundred jobs and one hundred functions with their queues](images/dashboard/traffic-pyramids-100.png) |
+
+[Watch a close-up of the rounded paths at 50 workloads per side](images/dashboard/traffic-rounded-routes.gif).
+
+The geometry tests check each straight segment and the full extent of every curve
+against unrelated boxes, including the margin for moving markers. Browser tests
+compare WebSocket delivery and acknowledgement markers with the curved strokes
+around the Files box, then exercise zoom, full names and keyboard focus on a dense map.

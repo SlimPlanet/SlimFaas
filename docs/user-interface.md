@@ -126,7 +126,7 @@ Queues, Streams and logical stores are smaller than workload boxes, whose replic
 
 ![Compact queues beside workloads and Data stores beneath SlimFaas](images/dashboard/traffic-data-topology.png)
 
-Messages follow the shortest clear path around other boxes. A bend in a line adds no extra event or delay. Only the actors in the event journal participate in the exchange.
+Messages travel in a straight line when the path is clear. Otherwise, the line curves around intervening boxes, with tighter turns in narrow gaps. The marker follows the same line at a steady speed. A turn adds no extra event or delay. [Watch a close-up of requests passing through SlimFaas](images/dashboard/traffic-rounded-routes.gif).
 
 As you zoom out, box names shrink and secondary details disappear. Long names keep their beginning and end with an ellipsis in the middle. Hover over a box or select it to read the full name. On a small screen, use **Actors** to find a name that is too small to read.
 

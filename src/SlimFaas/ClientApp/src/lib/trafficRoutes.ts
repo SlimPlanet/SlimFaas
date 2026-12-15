@@ -1,12 +1,16 @@
 import type { MapGroup } from './topology.ts';
 
 interface Point { x: number; y: number }
+/** A control point sits between the two tangencies of a quadratic turn, even on a reversed route. */
+export interface RoutePoint extends Point { control?: true }
 interface Endpoint extends Point { owner: string }
 interface Obstacle { id: string; left: number; right: number; top: number; bottom: number }
 
 // Less than half the narrowest gap (28 between a queue and its workload).
 export const CLEARANCE = 13;
+const TURN_ROOM = 26;
 const MAX_PATHS = 4096;
+const mix = (a: Point, b: Point, t: number) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 
 /** Intersect the open rectangle. Tangents and travel along its padded edges are safe. */
@@ -20,7 +24,7 @@ function crosses(a: Point, b: Point, box: Obstacle) {
   return Math.max(Math.min(x1, x2), Math.min(y1, y2)) < Math.min(Math.max(x1, x2), Math.max(y1, y2));
 }
 
-/** A* on the visible corners of disjoint padded rectangles, with Euclidean distance as the lower bound. */
+/** A* on the visible corners of padded rectangles, with Euclidean distance as the lower bound. */
 function shortestPath(start: Point, end: Point, obstacles: Obstacle[]): Point[] {
   const vertices = [start, end];
   for (const { left, right, top, bottom } of obstacles) {
@@ -71,10 +75,32 @@ function route(start: Endpoint, end: Endpoint, boxes: Obstacle[]) {
   return path;
 }
 
+function roundCorners(path: Point[], room: number): RoutePoint[] {
+  if (path.length <= 2) return path;
+  const rounded: RoutePoint[] = [path[0]];
+  for (let i = 1; i < path.length - 1; i++) {
+    const a = path[i - 1], corner = path[i], b = path[i + 1];
+    const incoming = distance(a, corner), outgoing = distance(corner, b);
+    const dx = (a.x - corner.x) / incoming + (b.x - corner.x) / outgoing;
+    const dy = (a.y - corner.y) / incoming + (b.y - corner.y) / outgoing;
+    // At t = 1/2 the curve cuts furthest inside the bend, by trim * |u + v| / 4.
+    // Stay inside the extra room and leave half of each leg for its other end.
+    const trim = Math.min(140, incoming / 2, outgoing / 2, 4 * room / Math.hypot(dx, dy));
+    rounded.push(mix(corner, a, trim / incoming), { ...corner, control: true }, mix(corner, b, trim / outgoing));
+  }
+  rounded.push(path[path.length - 1]);
+  return rounded;
+}
+
+function expand(box: Obstacle, room: number): Obstacle {
+  return { id: box.id, left: box.left - room, right: box.right + room, top: box.top - room, bottom: box.bottom + room };
+}
+
 /** Reuse geometry across status-only snapshots. Coordinates also distinguish replica and overview routes. */
 export class TrafficRoutes {
   private boxes: Obstacle[] = [];
-  private paths = new Map<string, Point[]>();
+  private guides: Obstacle[] = [];
+  private paths = new Map<string, RoutePoint[]>();
 
   update(groups: MapGroup[]) {
     const boxes = groups.map(g => ({ id: g.id, left: g.x - CLEARANCE, right: g.x + g.width + CLEARANCE,
@@ -84,24 +110,37 @@ export class TrafficRoutes {
       return box.id === old.id && box.left === old.left && box.top === old.top && box.right === old.right && box.bottom === old.bottom;
     })) return;
     this.boxes = boxes;
+    this.guides = boxes.map(box => expand(box, TURN_ROOM));
     this.paths.clear();
   }
 
-  between(a: Endpoint, b: Endpoint): Point[] {
+  private connect(a: Endpoint, b: Endpoint): RoutePoint[] {
+    if (!this.boxes.some(box => box.id !== a.owner && box.id !== b.owner && crosses(a, b, box))) return [a, b];
+    // Wider guides leave space for tangent turns. Reduce the radius if they close a narrow exit.
+    const path = route(a, b, this.guides);
+    if (path.length) return roundCorners(path, TURN_ROOM);
+    for (let room = TURN_ROOM / 2; room >= 1; room /= 2) {
+      const narrow = route(a, b, this.boxes.map(box => expand(box, room)));
+      if (narrow.length) return roundCorners(narrow, room);
+    }
+    return route(a, b, this.boxes);
+  }
+
+  between(a: Endpoint, b: Endpoint): RoutePoint[] {
     const key = (from: Point, to: Point) => `${from.x},${from.y}/${to.x},${to.y}`;
     const forward = key(a, b);
     const cached = this.paths.get(forward);
     if (cached) return cached;
     // Reuse the same detour for replies, including ties above and below a box.
     const reverse = this.paths.get(key(b, a));
-    const path = reverse ? [...reverse].reverse() : route(a, b, this.boxes);
+    const path = reverse ? [...reverse].reverse() : this.connect(a, b);
     if (this.paths.size >= MAX_PATHS) this.paths.delete(this.paths.keys().next().value!);
     this.paths.set(forward, path);
     return path;
   }
 
-  through(positions: Endpoint[]): Point[] {
-    const path: Point[] = [];
+  through(positions: Endpoint[]): RoutePoint[] {
+    const path: RoutePoint[] = [];
     for (let i = 1; i < positions.length; i++) {
       const a = positions[i - 1], b = positions[i];
       if (a.x === b.x && a.y === b.y) continue;
@@ -114,18 +153,42 @@ export class TrafficRoutes {
   }
 }
 
-/** Bends do not introduce extra animation steps or change the duration of a trip. */
-export function pointAlong(path: Point[], progress: number): Point {
-  let total = 0;
-  for (let i = 1; i < path.length; i++) total += distance(path[i - 1], path[i]);
-  let remaining = progress * total;
+// Cache arc lengths with the route, so the duration and speed are independent of its bends.
+interface Step { index: number; t: number; length: number }
+const lengths = new WeakMap<RoutePoint[], Step[]>();
+function onSegment(path: RoutePoint[], index: number, t: number) {
+  const a = path[index - 1], b = path[index];
+  return b.control ? mix(mix(a, b, t), mix(b, path[index + 1], t), t) : mix(a, b, t);
+}
+
+function measure(path: RoutePoint[]) {
+  const steps: Step[] = [];
+  let length = 0, previous = path[0];
   for (let i = 1; i < path.length; i++) {
-    const a = path[i - 1], b = path[i], length = distance(a, b);
-    if (length && remaining <= length) {
-      const t = remaining / length;
-      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
+    const samples = path[i].control ? 24 : 1;
+    for (let j = 1; j <= samples; j++) {
+      const t = j / samples;
+      const point = onSegment(path, i, t);
+      length += distance(previous, point);
+      steps.push({ index: i, t, length });
+      previous = point;
     }
-    remaining -= length;
+    if (path[i].control) i++;
   }
-  return path[path.length - 1];
+  lengths.set(path, steps);
+  return steps;
+}
+
+export function pointAlong(path: RoutePoint[], progress: number): Point {
+  if (path.length <= 1 || progress <= 0) return path[0];
+  if (progress >= 1) return path[path.length - 1];
+  if (path.length === 2) return mix(path[0], path[1], progress);
+  const steps = lengths.get(path) ?? measure(path);
+  const target = progress * steps[steps.length - 1].length;
+  const i = steps.findIndex(step => step.length >= target);
+  const step = steps[i], previous = steps[i - 1];
+  const start = previous?.length ?? 0;
+  const t = previous?.index === step.index ? previous.t : 0;
+  const fraction = step.length === start ? 0 : (target - start) / (step.length - start);
+  return onSegment(path, step.index, t + (step.t - t) * fraction);
 }

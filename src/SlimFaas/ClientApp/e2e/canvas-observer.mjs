@@ -32,6 +32,7 @@ export function observeCanvas() {
   wrap('rect', function(x, y, width, height) { path.push({ rect: true, x, y, width, height }); });
   wrap('moveTo', function(x, y) { path.push({ x, y }); });
   wrap('lineTo', function(x, y) { path.push({ x, y }); });
+  wrap('quadraticCurveTo', function(cx, cy, x, y) { path.push({ cx, cy, x, y }); });
   wrap('fillText', function(text) {
     if (frame && text === 'Waiting for a ready replica') frame.waiting = true;
     if (frame?.markers.length && /^×\d+$/.test(text)) frame.markers.at(-1).count = Number(text.slice(1));

@@ -86,7 +86,8 @@ export function makeObservationFixture(replicas = 4, executions = 5) {
 /** One replica and one execution per workload, with independently addressable queue pairs. */
 export function makePyramidFixture(count = 15) {
   const { functions: [fn], jobs: [job], slimFaasNodes } = makeFixtures(1, 1);
-  const number = (i: number) => String(i + 1).padStart(2, '0');
+  const digits = Math.max(2, String(count).length);
+  const number = (i: number) => String(i + 1).padStart(digits, '0');
   const functions = Array.from({ length: count }, (_, i) => {
     const Name = 'worker-' + number(i);
     return { ...fn, Name, Pods: [{ ...fn.Pods![0], Name: Name + '-0', Identity: fixtureIdentity(i + 1) }] };
@@ -107,4 +108,24 @@ export function makePyramidFixture(count = 15) {
     );
   }
   return { functions, jobs, queues, queuesWithActivity: new Set(queues.map(q => q.Name)), slimFaasNodes, slimFaasReplicas: 3, activity };
+}
+
+/** Spread each wave over both pyramids. The outgoing request follows its matching job call. */
+export function pyramidWave(fixture: ReturnType<typeof makePyramidFixture>, wave: number): NetworkActivityEvent[] {
+  const count = fixture.functions.length;
+  const events: NetworkActivityEvent[] = [];
+  const base = { TimestampMs: Date.now(), ReceivedAt: performance.now(), NodeId: 'slimfaas-0', QueueName: null };
+  const lanes = Math.min(4, count);
+  for (let lane = 0; lane < lanes; lane++) {
+    const index = (wave * 7 + Math.floor(lane * count / lanes)) % count;
+    const job = fixture.jobs[index], fn = fixture.functions[count - 1 - index];
+    const id = `wave-${wave}-${lane}`;
+    events.push(
+      { ...base, Id: id, Type: 'request_in', Source: job.Name, SourcePod: job.RunningJobs[0].Name,
+        Target: 'slimfaas', TargetPod: null },
+      { ...base, Id: id + '-out', Type: 'request_out', CorrelationId: id, Source: 'slimfaas', SourcePod: null,
+        Target: fn.Name, TargetPod: fn.Pods[0].Identity },
+    );
+  }
+  return events;
 }

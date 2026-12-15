@@ -128,15 +128,23 @@ test('a live WebSocket Stream delivery still moves to its connection when metada
   ]) {
     const link = links.find(path => path[0].x === start.x && path[0].y === start.y &&
       path.at(-1).x === end.x && path.at(-1).y === end.y);
-    expect(link.length).toBeGreaterThan(2); // The direct line would cross Files.
+    expect(link.some(point => point.cx !== undefined)).toBe(true); // The direct line would cross Files.
     const samples = frames.flatMap(frame => frame.markers.filter(predicate));
     expect(samples.length).toBeGreaterThan(5);
     const length = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
     expect(length(samples[0], start)).toBeLessThan(length(start, end) / 4);
     expect(length(samples.at(-1), end)).toBeLessThan(length(start, end) / 4);
-    for (const marker of samples) {
-      expect(link.some((b, i) => i && length(link[i - 1], marker) + length(marker, b) - length(link[i - 1], b) < 0.001)).toBe(true);
-    }
+    // Check actual marker centers against the browser's own curved stroke.
+    const onRoute = await page.evaluate(({ link, samples }) => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.moveTo(link[0].x, link[0].y);
+      for (const { cx, cy, x, y } of link.slice(1)) {
+        if (cx === undefined) ctx.lineTo(x, y);
+        else ctx.quadraticCurveTo(cx, cy, x, y);
+      }
+      return samples.every(p => ctx.isPointInStroke(p.x, p.y));
+    }, { link, samples });
+    expect(onRoute).toBe(true);
   }
 });
 

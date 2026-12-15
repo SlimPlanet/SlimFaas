@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { makeFixtures, makePyramidFixture } from '../src/lib/fixtures.ts';
-import { buildTopology, jobQueues, pyramidColumns, type MapGroup } from '../src/lib/topology.ts';
-import { CLEARANCE, pointAlong, TrafficRoutes } from '../src/lib/trafficRoutes.ts';
+import { makeFixtures, makePyramidFixture, pyramidWave } from '../src/lib/fixtures.ts';
+import { buildTopology, eventPath, jobQueues, pyramidColumns, type MapGroup } from '../src/lib/topology.ts';
+import { CLEARANCE, pointAlong, TrafficRoutes, type RoutePoint } from '../src/lib/trafficRoutes.ts';
 
 test('columns grow from a three-box tip, including the small and incomplete cases', () => {
   for (const [count, expected] of new Map([
@@ -99,6 +99,27 @@ function clear(a: { x: number; y: number }, b: { x: number; y: number }, box: Ma
   return Math.abs(dx * (a.y - y) - dy * (a.x - x)) >= Math.abs(dx) * h + Math.abs(dy) * w - 1e-8;
 }
 
+// Bound the entire curve independently of the animation's length lookup. Subdivide until
+// the bounds of each subcurve's control points clear the expanded box.
+function curveClear(a: RoutePoint, c: RoutePoint, b: RoutePoint, box: MapGroup, depth = 0): boolean {
+  if (Math.max(a.x, c.x, b.x) <= box.x - CLEARANCE || Math.min(a.x, c.x, b.x) >= box.x + box.width + CLEARANCE ||
+      Math.max(a.y, c.y, b.y) <= box.y - CLEARANCE || Math.min(a.y, c.y, b.y) >= box.y + box.height + CLEARANCE) return true;
+  if (depth >= 12) return false;
+  const mid = (p: RoutePoint, q: RoutePoint) => ({ x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 });
+  const left = mid(a, c), right = mid(c, b), center = mid(left, right);
+  return curveClear(a, left, center, box, depth + 1) && curveClear(center, right, b, box, depth + 1);
+}
+
+function routeClear(path: RoutePoint[], box: MapGroup) {
+  for (let i = 1; i < path.length; i++) {
+    if (path[i].control) {
+      if (!curveClear(path[i - 1], path[i], path[i + 1], box)) return false;
+      i++;
+    } else if (!clear(path[i - 1], path[i], box)) return false;
+  }
+  return true;
+}
+
 test('routes to groups and replicas clear every intervening workload, queue and store in both directions', () => {
   const { groups, byId } = map(50, 25);
   const hub = byId.get('slimfaas:slimfaas') as MapGroup;
@@ -112,28 +133,30 @@ test('routes to groups and replicas clear every intervening workload, queue and 
       assert.deepEqual(path[0], start);
       assert.deepEqual(path.at(-1), end);
       assert.deepEqual(routes.between(end, start), [...path].reverse());
-      for (let j = 1; j < path.length; j++) for (const box of groups) {
-        if (box !== group && box !== hub) assert.ok(clear(path[j - 1], path[j], box), group.id + ' hits ' + box.id);
+      for (const box of groups) {
+        if (box !== group && box !== hub) assert.ok(routeClear(path, box), group.id + ' hits ' + box.id);
       }
     }
   }
 });
 
-test('the shortest clear detour is cached across status changes and invalidated by a new obstruction', () => {
+test('a rounded detour is cached across status changes and invalidated by a new obstruction', () => {
   const start = { x: 0, y: 0, owner: 'a' }, end = { x: 200, y: 0, owner: 'b' };
   const routes = new TrafficRoutes();
   const obstacle = { ...map(0).groups[0], x: 60, y: -20, width: 40, height: 50 };
   assert.deepEqual(routes.between(start, end), [start, end]);
   routes.update([obstacle]);
   const path = routes.between(start, end);
-  assert.deepEqual(path, [start, { x: 47, y: -33 }, { x: 113, y: -33 }, end]);
+  assert.equal(path.filter(p => p.control).length, 2);
+  assert.ok(path.every(p => p.y <= 0), 'take the shorter detour above the box');
+  assert.ok(routeClear(path, obstacle));
   routes.update([{ ...obstacle, status: 'changed' }]);
   assert.equal(routes.between(start, end), path);
   const secondary = { ...obstacle, id: 'additional', x: 125, y: -65, height: 49 };
   routes.update([obstacle, secondary]);
   const other = routes.between(start, end);
-  assert.ok(other.length > 2);
-  assert.ok(other.slice(1).every((p, i) => clear(other[i], p, obstacle) && clear(other[i], p, secondary)));
+  assert.ok(other.some(p => p.control), 'a tight exit still permits a smaller bend');
+  assert.ok(routeClear(other, obstacle) && routeClear(other, secondary));
   routes.update([]);
   assert.deepEqual(routes.between(start, end), [start, end]);
 });
@@ -157,4 +180,52 @@ test('multi-hop routes keep the hub once and collapse duplicate positions', () =
   assert.deepEqual(whole, [...routes.between(a, hub), ...routes.between(hub, b).slice(1)]);
   assert.deepEqual(routes.through([a, a]), []);
   assert.equal(routes.through([a, b]), routes.between(a, b));
+});
+
+test('a moving marker stays on the quadratic curve and covers equal distances in both directions', () => {
+  const path: RoutePoint[] = [{ x: 0, y: 0 }, { x: 0, y: 100, control: true }, { x: 100, y: 100 }];
+  const reverse = [...path].reverse();
+  const samples = Array.from({ length: 21 }, (_, i) => pointAlong(path, i / 20));
+  assert.deepEqual(samples[0], path[0]);
+  assert.deepEqual(samples.at(-1), path[2]);
+  for (const [i, p] of samples.entries()) {
+    const back = pointAlong(reverse, 1 - i / 20);
+    assert.ok(Math.hypot(back.x - p.x, back.y - p.y) < 1e-8);
+    assert.ok(Math.abs(Math.sqrt(p.x) + Math.sqrt(100 - p.y) - 10) < 1e-8);
+    if (i) {
+      const d = Math.hypot(p.x - samples[i - 1].x, p.y - samples[i - 1].y);
+      assert.ok(d > 8 && d < 8.25);
+    }
+  }
+});
+
+test('both live simulations traverse all jobs and functions with clear rounded routes', () => {
+  for (const count of [50, 100]) {
+    const fixture = makePyramidFixture(count);
+    const model = map(count);
+    const routes = new TrafficRoutes();
+    routes.update(model.groups);
+    const calls = new Set<string>(), targets = new Set<string>();
+    for (let i = 0; i < count; i++) {
+      const events = pyramidWave(fixture, i);
+      for (const event of events) {
+        const ids = eventPath(model, event);
+        assert.equal(ids.length, 2);
+        if (event.Type === 'request_in') calls.add(ids[0]);
+        else targets.add(ids[1]);
+      }
+    }
+    assert.equal(calls.size, count);
+    assert.equal(targets.size, count);
+    const hub = model.byId.get('slimfaas:slimfaas') as MapGroup;
+    const groups = model.groups.filter(g => g.kind === 'function' || g.kind === 'job');
+    assert.equal(groups.at(-1)!.label, 'worker-' + count);
+    for (const group of groups) {
+      const path = routes.between(center(hub), center(group));
+      assert.ok(path.length >= 2);
+      for (const box of model.groups) if (box !== group && box !== hub) {
+        assert.ok(routeClear(path, box), group.id + ' hits ' + box.id);
+      }
+    }
+  }
 });

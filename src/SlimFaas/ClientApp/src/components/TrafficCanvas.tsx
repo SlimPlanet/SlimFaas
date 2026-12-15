@@ -6,7 +6,7 @@ import { selectedEvent, type MapNode, type MapGroup, type Topology } from '../li
 import { TrafficPlayback, displayPath, markerProgress, type Speed } from '../lib/traffic.ts';
 import { lifecycleColor } from '../lib/podObservation';
 import { compactLabel } from '../lib/dashboard';
-import { CLEARANCE, pointAlong, TrafficRoutes } from '../lib/trafficRoutes.ts';
+import { CLEARANCE, pointAlong, TrafficRoutes, type RoutePoint } from '../lib/trafficRoutes.ts';
 import { drawSymbol } from '../lib/canvasSymbols.ts';
 
 interface Props {
@@ -91,8 +91,9 @@ export default function TrafficCanvas(props: Props) {
     const setTransform = (x: number, y: number, k: number) => selection.call(zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
     const fit = () => {
       const model = current.current.topology;
-      const k = Math.min((width - 64) / model.width, (height - 64) / model.height, 1);
-      setTransform((width - model.width * k) / 2, (height - model.height * k) / 2, Math.max(0.001, k));
+      // Leave space for the bottom controls even when the last column fills the viewport.
+      const k = Math.max(0.001, Math.min((width - 64) / model.width, (height - 112) / model.height, 1));
+      setTransform((width - model.width * k) / 2, (height - model.height * k) / 2, k);
     };
     camera.current = {
       fit, zoom: factor => selection.call(zoom.scaleBy, factor),
@@ -205,9 +206,17 @@ export default function TrafficCanvas(props: Props) {
       const [left, top] = transform.invert([0, 0]), [right, bottom] = transform.invert([width, height]);
       const visible = (x: number, y: number, w = 0, h = 0) => x + w >= left && y + h >= top && x <= right && y <= bottom;
 
-      const strokePath = (path: { x: number; y: number }[]) => {
+      const strokePath = (path: RoutePoint[]) => {
+        if (path.length < 2) return;
         context.beginPath();
-        path.forEach((point, index) => index === 0 ? context.moveTo(point.x, point.y) : context.lineTo(point.x, point.y));
+        context.moveTo(path[0].x, path[0].y);
+        for (let i = 1; i < path.length; i++) {
+          const point = path[i];
+          if (point.control) {
+            const end = path[++i];
+            context.quadraticCurveTo(point.x, point.y, end.x, end.y);
+          } else context.lineTo(point.x, point.y);
+        }
         context.stroke();
       };
       context.lineJoin = 'round';
