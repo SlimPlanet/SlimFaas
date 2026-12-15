@@ -68,17 +68,17 @@ internal callback/retry cause.
 
 ## Evidence and remaining limits
 
-The [structured evidence and complete original-tree index](kind-leader-189.json.gz)
+The [structured evidence and complete original-tree index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-leader-189.json.gz)
 has SHA-256 `ba139a5abb369f3b97531a57cbe94ee69dfdf9f6a3ae28163d9736c599d289cc`
 and covers **9,529 original files**, including state, WALs, snapshots and
-journals, hashed after all campaign writers stop. The [raw archive](kind-leader-189-raw.tar.gz),
+journals, hashed after all campaign writers stop. The [raw archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-leader-189-raw.tar.gz),
 SHA-256 `5c62b68ae1f7a61a3c62c99c4d6ccc778b39b525987f84b8d866c83b6a59aebd`,
 contains 184 independently verified files: campaign reports, configuration,
 captured logs/metrics, two receipt journals and the repair sentinel. Original
 state remains in the VM and is indexed separately from the compact archive.
 
 The [runtime resource summary](kind-leader-runtime-resources-189.json) and
-[711 raw observations](kind-leader-runtime-resources-189.jsonl.gz) cover nine
+[711 raw observations](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-leader-runtime-resources-189.jsonl.gz) cover nine
 observed container lifetimes and six pod UIDs. The maximum observed kernel
 `memory.peak` is 682.23 MiB under a 1 GiB limit; observed per-lifetime memory-limit,
 OOM/kill and socket-throttling event counters remain zero. These are cgroup

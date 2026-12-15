@@ -39,7 +39,7 @@ attempt02; the subsequent verified imports do not erase that refusal.
 
 The [manifest](ownership-publications-f2.json) includes each native executable's
 hash, full image IDs, DLL hashes, archive hashes, exact build commands and log
-hashes. Resolve the [complete publication ledger](ownership-publication-file-index.jsonl.gz)
+hashes. Resolve the [complete publication ledger](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/ownership-publication-file-index.jsonl.gz)
 relative to `artifacts/pr506`. Build contexts used only for packaging can be
 regenerated from the retained canonical publications; their duplicate files
 were subsequently reclaimed without deleting those publications.

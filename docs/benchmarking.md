@@ -218,8 +218,20 @@ Keep the reviewed report, verdicts, failed attempts, source and binary hashes,
 parameters and links to retained evidence with the publication. Store new raw
 archives, request journals and database state under `artifacts/`. Git ignores
 common raw formats under `docs/benchmark-results/` and `docs/reliability/` as
-a precaution. Already published archives stay tracked. Removing a Git LFS
-pointer [does not reclaim hosted storage](https://docs.github.com/en/repositories/working-with-files/managing-large-files/removing-files-from-git-large-file-storage).
+a precaution. Removing a Git LFS pointer
+[does not reclaim hosted storage](https://docs.github.com/en/repositories/working-with-files/managing-large-files/removing-files-from-git-large-file-storage).
+
+Historical reports link to the original [benchmark archives](https://github.com/SlimPlanet/SlimFaas/tree/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/benchmark-results)
+and [reliability evidence](https://github.com/SlimPlanet/SlimFaas/tree/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability)
+at commit `a57ae96c`. Resolve filenames and hashes in the original JSON manifests
+against that snapshot. Use **Download raw file** on GitHub or extract one archive
+from a clone containing that commit.
+
+```bash
+mkdir -p artifacts
+git show a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4:docs/benchmark-results/pr504-windows-evidence.zip > artifacts/pr504-windows-evidence.zip
+shasum -a 256 artifacts/pr504-windows-evidence.zip
+```
 
 | GitHub Actions artifact | Retention |
 |---|---:|
@@ -231,8 +243,9 @@ Download and verify any [reliability evidence](slimdata-reliability.md#evidence-
 needed for publication, investigation or replay before the CI artifact expires.
 Keep an independent copy of the raw data and its SHA-256 if a report relies on it.
 
-Local cleanup is manual. Between measurements, preview the exact paths and byte
-count from the repository root. The default minimum age is 30 days. Change
+The SlimFaas benchmark skill runs local cleanup after every campaign once the
+host is idle and the evidence has been verified. To run it independently, preview
+the exact paths and byte count from the repository root. The default minimum age is 30 days. Change
 `--days` in both commands to use a different positive number of days.
 
 ```bash

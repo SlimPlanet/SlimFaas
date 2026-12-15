@@ -1,6 +1,6 @@
 # Contributing
 
-Install [Git LFS](https://git-lfs.com/) for documentation media, recordings and compressed evidence. To set it up for this checkout only, run
+Install [Git LFS](https://git-lfs.com/) for documentation media and recordings. To set it up for this checkout only, run
 
 ```sh
 GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/SlimPlanet/SlimFaas.git
@@ -10,8 +10,12 @@ git lfs pull
 ```
 
 For an existing checkout, run the last two commands from the repository root.
-To build the site without downloading the benchmark archives, replace the last command with
+To download only the media for the site, replace the last command with
 `git lfs pull --include="docs/images/**,docs/media/**,docs/*.gif"`.
+
+Follow the [benchmark retention policy](docs/benchmarking.md#benchmark-and-evidence-retention)
+for local cleanup and access to historical archives. Keep new raw evidence in
+`artifacts/` and publish compact reports with their hashes.
 
 Keep dashboard screenshots under `docs/images/dashboard/` and reference each one from a public
 guide or [dashboard validation](docs/dashboard-validation.md). Keep temporary captures in

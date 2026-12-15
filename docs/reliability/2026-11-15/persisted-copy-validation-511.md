@@ -150,14 +150,14 @@ comparison before acceptance.
 
 The [full observations](persisted-copy-application-evidence-02.json) include exact
 sources, executable/image hashes, configurations, guard checks and limits.
-The [closed raw index](persisted-copy-application-index-02.json.gz) and
+The [closed raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/persisted-copy-application-index-02.json.gz) and
 [index hashes](persisted-copy-application-index-summary-02.json) cover 1,051 local
-files and twenty VM roots. The [per-ID client/receipt export](persisted-copy-per-id-ledgers-02.json.gz)
+files and twenty VM roots. The [per-ID client/receipt export](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/persisted-copy-per-id-ledgers-02.json.gz)
 contains 11,108 original rows from 35 journals with writer/pod identities and
 source paths; its [hashes](persisted-copy-per-id-ledgers-summary-02.json) permit
 independent verification. Missing historical identifiers are not reconstructed.
 
-The [source511 fault profile archive](persisted-copy-fault-reproducer-511.tar.gz)
+The [source511 fault profile archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/persisted-copy-fault-reproducer-511.tar.gz)
 contains profile38 and the no-remote profile36. Follow the
 [build/reproduction method](file-admission-fault-reproducer.md), substituting the
 recorded source511 image and actual rebuilt hashes, then use fresh `fa38-*` or

@@ -50,5 +50,5 @@ Reproduce each case with `.bin/run-kubernetes-routing.py`, a fresh
 --retire-delay 600`. The C# load Job has no application-level request retry.
 Stop owned writers and preserve their volumes before exporting/reconciling.
 [Parameters, source/image/executable hashes, exact controller commands and results](kubernetes-service-pool-lifetime.json)
-and the [SHA-256 index of the original raw files](kubernetes-service-pool-raw-index.jsonl.gz)
+and the [SHA-256 index of the original raw files](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kubernetes-service-pool-raw-index.jsonl.gz)
 retain all four observations; runtime volumes and originals also remain on the VM.

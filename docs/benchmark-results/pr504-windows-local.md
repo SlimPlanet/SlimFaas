@@ -2,7 +2,7 @@
 
 Every fixed planned attempt is included. Runtime-node CPU/RSS exclude the driver, target and supervisor. GC and I/O deltas cover the first-to-last sampled window. Windows process I/O includes cached and network transfers; it is not physical disk traffic. Failed file attempts have invalid rates because workers stop on their first error. Two repetitions give limited timing precision.
 
-[Full summaries and manifests](pr504-windows-local.json) · [Original evidence, receipts, logs and sources](pr504-windows-evidence.zip)
+[Full summaries and manifests](pr504-windows-local.json) · [Original evidence, receipts, logs and sources](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/benchmark-results/pr504-windows-evidence.zip)
 
 [Error-to-delivery analysis with source](pr504-windows-async-errors.json) joins all 23 in-window body/metadata error lines to 22 distinct queue IDs, all observed at the target. The five file-not-found warnings in the final fixed variants occur after their target receipts. These warnings do not explain the 52 unobserved deliveries. All 8,859 broad quorum/leadership matches are Debug uncommitted-index messages; no explicit leader-change/consensus-failure line occurs in the observation windows. This does not prove continuous quorum or reproduce the original M4 interruption.
 

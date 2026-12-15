@@ -427,12 +427,12 @@ candidate failure remain attached to the original runs.
 
 ## Frozen performance evidence and current CI
 
-The [performance file index](performance-raw-file-index-net11-03.json.gz)
+The [performance file index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-13/performance-raw-file-index-net11-03.json.gz)
 covers nine local roots and 65 VM originals, including incomplete/invalid
 attempts. It is generated after all campaign writers stop. The compressed SHA-256
 is `ff47769bd14c3b1f2ea7e337242ab0dfef8a4893838e88d3ab415c4cffc8f1ae`;
 the [metadata](performance-raw-file-index-metadata-net11-03.json) also records the
-expanded hash and the separate [monitoring index](monitoring-raw-file-index-net11-03.json.gz).
+expanded hash and the separate [monitoring index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-13/monitoring-raw-file-index-net11-03.json.gz).
 The latter identifies 243 closed monitoring files or immutable end-of-campaign
 snapshots. Private process commands are not published. Original raw contents
 remain on the campaign host; the public indices publish their paths, sizes and
@@ -472,7 +472,7 @@ Kernel evidence covers 18 initial/restarted pod identities with a maximum
 events**, and zero observed OOM/kill events. This is measured memory pressure;
 the sampled maximum is not a bound on every instantaneous peak.
 
-The [complete correctness file index](correctness-raw-file-index-net11-03.json.gz)
+The [complete correctness file index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-13/correctness-raw-file-index-net11-03.json.gz)
 and its [size/hash metadata](correctness-raw-file-index-net11-03-metadata.json)
 cover the frozen Native and VM originals, including failed setup attempts.
 This is an index of retained local evidence; it does not provide a download of
@@ -772,7 +772,7 @@ resources. Their recovery observations are correctness evidence; isolated
 comparative timing runs follow separately. All campaign controllers are now
 stopped and original persisted files were hashed after shutdown. The
 [correctness evidence manifest](correctness-evidence.json) identifies retained
-runs and hashes the [complete raw-result index](correctness-raw-index.json.gz).
+runs and hashes the [complete raw-result index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-13/correctness-raw-index.json.gz).
 The index is lossless gzip-compressed JSON listing original files and their
 SHA-256 values; original data volumes remain local.
 

@@ -56,7 +56,7 @@ kubelet timestamps.
 
 [Structured evidence](native-leader-189.json) preserves the original report,
 parameters, independent reconciliation and hashes for **3,287 closed files**.
-The [raw archive](native-leader-189-raw.tar.gz), SHA-256
+The [raw archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/native-leader-189-raw.tar.gz), SHA-256
 `ea9574200f2a8e47d37de3662bc7feba4f29321be828569957de461857ccfa79`,
 contains all top-level reports/logs/metrics/configuration and **3,252 per-ID
 journals**. Original WALs/snapshots/state remain retained, with full-tree hashing
