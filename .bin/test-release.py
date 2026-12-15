@@ -210,6 +210,25 @@ class Inventory(unittest.TestCase):
         self.assertIn("--deny-self-hosted-runners", invocation)
 
 
+class WorkflowConcurrency(unittest.TestCase):
+    def test_only_pull_requests_can_replace_queued_and_running_builds(self):
+        # actionlint does not yet validate concurrency.queue. Guard the two
+        # workflows that share the release group against dropping a release.
+        workflows = lib.ROOT / ".github/workflows"
+        main = (workflows / "main.yml").read_text(encoding="utf-8").splitlines()
+        release = (workflows / "release.yml").read_text(encoding="utf-8").splitlines()
+        reliability = (workflows / "slimdata-local-chaos.yml").read_text(encoding="utf-8").splitlines()
+        for workflow in (main, release):
+            self.assertTrue(any(line.startswith("  group:") and "'slimfaas-release'" in line for line in workflow))
+        self.assertIn("  queue: max", release)
+        self.assertIn("  cancel-in-progress: false", release)
+        self.assertIn("  queue: ${{ github.event_name == 'pull_request' && 'single' || 'max' }}", main)
+        for workflow in (main, reliability):
+            self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}", workflow)
+            self.assertTrue(any(line.startswith("  group:") and "github.event.pull_request.number" in line
+                                for line in workflow))
+
+
 class ReleaseCi(unittest.TestCase):
     def setUp(self):
         head = "b" * 40
