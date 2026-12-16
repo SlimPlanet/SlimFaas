@@ -58,7 +58,7 @@ public sealed class LocalSupervisor(LoadedLocalManifest loaded, bool clean)
         control.MapGet("/v1/topology", (string? @namespace) =>
         {
             string namespaceName = string.IsNullOrWhiteSpace(@namespace) ? loaded.Manifest.Name : @namespace;
-            IList<DeploymentInformation> functionSnapshot = functions.Snapshot(namespaceName);
+            IList<DeploymentInformation> functionSnapshot = functions.Snapshot(namespaceName, out var present);
             IList<PodInformation> nodeSnapshot = nodes?.Snapshot() ?? CreateInitialNodeSnapshot();
             var topology = new DeploymentsInformations(
                 Functions: functionSnapshot,
@@ -67,7 +67,7 @@ public sealed class LocalSupervisor(LoadedLocalManifest loaded, bool clean)
                 LocalProcesses: processes.Snapshot().AsValueEnumerable().ToDictionary(
                     static status => status.Name,
                     static status => status.Running,
-                    StringComparer.OrdinalIgnoreCase));
+                    StringComparer.OrdinalIgnoreCase)) { PresentReplicaIds = present };
             return Results.Json(topology, ProcessControlJsonContext.Default.DeploymentsInformations);
         });
 

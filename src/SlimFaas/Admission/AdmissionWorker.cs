@@ -33,7 +33,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         if (context.Request.ContentLength is null or > 262144) return Results.BadRequest();
         var report = await context.Request.ReadFromJsonAsync(AdmissionJson.Default.AdmissionReport, context.RequestAborted);
         if (report?.Demand is null || report.Demand.Count > AdmissionReport.Limit || !replicas.Deployments.SlimFaas.Pods.Any(
-                p => !p.IsTerminating && p.Name == report.Node && p.Uid == report.GatewayUid) ||
+                p => p.Name == report.Node && p.Uid == report.GatewayUid) ||
             report.Demand.Values.Any(v => v is null || v.Waiting < 0 || v.Executing < 0 || v.RecentTicks < 0))
             return Results.BadRequest();
         return Results.Json(state.Exchange(report, cluster.AuditTrail.Term), AdmissionJson.Default.AdmissionSnapshot);

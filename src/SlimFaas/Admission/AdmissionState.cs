@@ -53,6 +53,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
 
     private readonly ConcurrentDictionary<string, Peer> _peers = new(StringComparer.Ordinal);
     private string[] _expected = [];
+    private bool _draining;
     private readonly HashSet<(string Name, string? Uid)> _membership = [];
     private long _term;
     internal const int LifetimeMs = 3000;
@@ -85,8 +86,9 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         {
             long now = Now;
             bool changed = inventory is not null && !ReferenceEquals(inventory, _retained) &&
-                !_membership.SetEquals(inventory.SlimFaas.Pods.Where(p => !p.IsTerminating).Select(p => (p.Name, p.Uid)));
-            bool incomplete = changed || _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
+                (inventory.SlimFaas.Pods.Any(p => p.IsTerminating) ||
+                 !_membership.SetEquals(inventory.SlimFaas.Pods.Select(p => (p.Name, p.Uid))));
+            bool incomplete = changed || _draining || _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
                 peer.Term != _term || !peer.Complete || now - peer.ScanStarted >= LifetimeMs);
             return new(incomplete, _peers.Values.Where(p => p.Term == _term && now - p.Seen < LifetimeMs)
                 .Select(p => p.Values).ToArray());
@@ -209,9 +211,12 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             if (term < _term || (term == _term && ReferenceEquals(snapshot, _retained))) return;
             _retained = snapshot;
             _term = term;
+            // A terminating gateway can keep streaming after traffic stops.
+            // No amount of silence proves that the last stream has ended.
+            _draining = snapshot.SlimFaas.Pods.Any(p => p.IsTerminating);
             _membership.Clear();
             foreach (var pod in snapshot.SlimFaas.Pods)
-                if (!pod.IsTerminating) _membership.Add((pod.Name, pod.Uid));
+                _membership.Add((pod.Name, pod.Uid));
             _expected = _membership.Where(p => p.Name != self).Select(p => p.Name).ToArray();
             if (!_samples.IsEmpty)
             {

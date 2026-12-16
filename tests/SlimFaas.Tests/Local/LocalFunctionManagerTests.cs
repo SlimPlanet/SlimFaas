@@ -129,6 +129,21 @@ public sealed class LocalFunctionManagerTests
             using LocalStateStore state = LocalStateStore.Open(loaded, clean: false);
             var allocator = new LocalPortAllocator(loaded, state);
             await using var manager = new LocalFunctionManager(loaded, allocator, state);
+            // Hold reconciliation between desired changes. The same process
+            // remains present even when it is hidden from the routable list.
+            await manager.ReconcileOnceAsync(CancellationToken.None);
+            var uid = Assert.Single(Assert.Single(manager.Snapshot("function-test")).Pods).Uid!;
+            var scale = new ReplicaRequest("test-function", "function-test", 0, PodType.Deployment);
+            await manager.ScaleAsync(scale, CancellationToken.None);
+            Assert.Empty(Assert.Single(manager.Snapshot("function-test", out var present)).Pods);
+            Assert.Contains(uid, present);
+            await manager.ScaleAsync(scale with { Replicas = 1 }, CancellationToken.None);
+            Assert.Equal(uid, Assert.Single(Assert.Single(manager.Snapshot("function-test")).Pods).Uid);
+            await manager.ScaleAsync(scale, CancellationToken.None);
+            await manager.ReconcileOnceAsync(CancellationToken.None);
+            _ = manager.Snapshot("function-test", out var stopped);
+            Assert.DoesNotContain(uid, stopped);
+            await manager.ScaleAsync(scale with { Replicas = 1 }, CancellationToken.None);
             using var external = new TcpListener(IPAddress.Loopback, port);
             external.Start();
             await manager.StartAsync(CancellationToken.None);

@@ -117,9 +117,26 @@ public class ReplicasService(
         }
         // A provider can take longer than the peer lifetime. Capture local activity
         // and peer demand together after all asynchronous evaluations.
-        // The providers evaluated this exact inventory. A discovery refresh
-        // while they were running invalidates the plan, including peer membership.
-        if (!ReferenceEquals(currentDeployments, Deployments)) return;
+        // Native Local and LIST can publish a fresh object on every pass.
+        // Rebase demand on that inventory, discarding stale provider results.
+        var evaluated = currentDeployments;
+        currentDeployments = Deployments;
+        HashSet<string>? missingEvaluation = null;
+        if (!ReferenceEquals(evaluated, currentDeployments))
+        {
+            missingEvaluation = new(StringComparer.Ordinal);
+            var prior = evaluated.Functions.ToDictionary(f => f.Deployment, StringComparer.Ordinal);
+            foreach (var function in currentDeployments.Functions)
+            {
+                var old = prior.GetValueOrDefault(function.Deployment);
+                if (old is not null && old.Replicas == function.Replicas && old.Namespace == function.Namespace &&
+                    old.PodType == function.PodType && old.ResourceVersion == function.ResourceVersion &&
+                    (old.Scale?.Triggers ?? []).SequenceEqual(function.Scale?.Triggers ?? []) &&
+                    (old.Scale?.Sources ?? []).SequenceEqual(function.Scale?.Sources ?? [])) continue;
+                evaluations.Remove(function.Deployment);
+                missingEvaluation.Add(function.Deployment);
+            }
+        }
         nowUtc = _nowProvider();
         nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
         var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)
@@ -189,7 +206,8 @@ public class ReplicasService(
             int desiredReplicas = decision.Target;
             diagnostics?.Record(decision, deploymentInformation.Scale, diagnosticSession);
 
-            if (desiredReplicas == currentScale)
+            if (desiredReplicas == currentScale ||
+                desiredReplicas < currentScale && missingEvaluation?.Contains(deploymentInformation.Deployment) == true)
             {
                 continue;
             }

@@ -12,7 +12,7 @@ public record DeploymentsInformations(
     Dictionary<string, bool>? LocalProcesses = null)
 {
     // Complete inventory, including unready instances that could not be mapped to a routing endpoint.
-    [JsonIgnore]
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     internal HashSet<string>? PresentReplicaIds { get; init; }
     [JsonIgnore]
     internal long ObservedAtTicks { get; init; } = DateTime.UtcNow.Ticks;

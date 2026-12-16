@@ -345,6 +345,8 @@ namespace SlimFaas.Tests.Workers
         }
 
         [Theory]
+        [InlineData("slots{worker=\"a\",worker=\"b\"} 10", 0, 0)]
+        [InlineData("depth{x=\"a\",worker=\"a\", worker = \"b\"} 10", 0, 7)]
         [InlineData("latency NaN", 7, 7)]
         [InlineData("depth{worker=b} 9", 0, 7)]
         [InlineData("depth{worker=\"b\" other=\"a\"} 9", 0, 7)]

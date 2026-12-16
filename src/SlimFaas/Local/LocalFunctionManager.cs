@@ -82,13 +82,19 @@ public sealed class LocalFunctionManager : IAsyncDisposable
             });
     }
 
-    public IList<DeploymentInformation> Snapshot(string namespaceName)
+    public IList<DeploymentInformation> Snapshot(string namespaceName) => Snapshot(namespaceName, out _);
+
+    internal IList<DeploymentInformation> Snapshot(string namespaceName, out HashSet<string> present)
     {
+        present = new(StringComparer.Ordinal);
         var result = new List<DeploymentInformation>(_functions.Count);
         foreach (FunctionRuntime function in _functions.Values.OrderBy(item => item.Name, StringComparer.Ordinal))
         {
             lock (function.Gate)
             {
+                // Routing follows desired state. Retirement follows confirmed
+                // process exit, including processes currently being stopped.
+                present.UnionWith(function.Present);
                 IList<PodInformation> pods = function.Replicas
                     .Where(item => item.Key < function.Desired)
                     .OrderBy(item => item.Key)
@@ -138,13 +144,18 @@ public sealed class LocalFunctionManager : IAsyncDisposable
         {
             do
             {
-                foreach (FunctionRuntime function in _functions.Values)
-                    await ReconcileAsync(function, cancellationToken);
+                await ReconcileOnceAsync(cancellationToken);
             } while (await timer.WaitForNextTickAsync(cancellationToken));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
+    }
+
+    internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
+    {
+        foreach (FunctionRuntime function in _functions.Values)
+            await ReconcileAsync(function, cancellationToken);
     }
 
     private async Task ReconcileAsync(FunctionRuntime function, CancellationToken cancellationToken)
@@ -177,6 +188,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                     {
                         replica.Port = function.DebugUri.Port;
                         replica.StartedAt = DateTimeOffset.UtcNow;
+                        function.Present.Add(Identity(function, replica));
                     }
                     function.Replicas.Add(index, replica);
                     Interlocked.Increment(ref _resourceVersion);
@@ -194,6 +206,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                     ManagedLocalProcess exitedProcess = replica.Process;
                     int? exitCode = exitedProcess.ExitCode;
                     exitedProcesses.Add(exitedProcess);
+                    function.Present.Remove(Identity(function, replica));
                     replica.Process = null;
                     replica.Ready = false;
                     if (replica.Port.HasValue &&
@@ -296,6 +309,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                     $"function/{function.Name}/{replica.Index}",
                     logPath);
                 replica.StartedAt = DateTimeOffset.UtcNow;
+                function.Present.Add(Identity(function, replica));
                 replica.StartFailureReason = null;
                 replica.StartFailureMessage = null;
                 replica.AppFailureReason = null;
@@ -384,6 +398,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
         {
             await unhealthyProcess.StopAsync(null, TimeSpan.FromSeconds(5), cancellationToken);
             await unhealthyProcess.DisposeAsync();
+            lock (function.Gate) function.Present.Remove(Identity(function, replica));
         }
     }
 
@@ -416,6 +431,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
 
             await process.StopAsync(shutdownUri, timeout, (function.Metadata.Configuration.HttpTransport, function.Name, _healthClient), cancellationToken);
             await process.DisposeAsync();
+            lock (function.Gate) function.Present.Remove(Identity(function, replica));
             Interlocked.Increment(ref _resourceVersion);
         }
         finally
@@ -424,6 +440,12 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 await gateway.DisposeAsync();
         }
     }
+
+    private static string PodName(FunctionRuntime function, ReplicaRuntime replica) =>
+        function.DebugUri is null ? $"{function.Name}-{replica.Index}" : $"{function.Name}-debug";
+
+    private static string Identity(FunctionRuntime function, ReplicaRuntime replica) =>
+        PodName(function, replica) + "-" + replica.StartedAt.UtcTicks.ToString(CultureInfo.InvariantCulture);
 
     private static PodInformation ToPod(FunctionRuntime function, ReplicaRuntime replica)
     {
@@ -434,9 +456,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
                 : item.Value,
             StringComparer.Ordinal);
 
-        string podName = function.DebugUri is null
-            ? $"{function.Name}-{replica.Index}"
-            : $"{function.Name}-debug";
+        string podName = PodName(function, replica);
 
         return new PodInformation(
             Name: podName,
@@ -449,7 +469,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
             ServiceName: function.Name)
         {
             Annotations = annotations,
-            Uid = podName + "-" + replica.StartedAt.UtcTicks.ToString(CultureInfo.InvariantCulture),
+            Uid = Identity(function, replica),
             RoutingKey = podName,
             EndpointUrl = function.DebugUri?.AbsoluteUri.TrimEnd('/'),
             StartFailureReason = replica.StartFailureReason,
@@ -502,6 +522,7 @@ public sealed class LocalFunctionManager : IAsyncDisposable
         public Uri? DebugUri { get; } = debugUri;
         public object Gate { get; } = new();
         public SortedDictionary<int, ReplicaRuntime> Replicas { get; } = [];
+        public HashSet<string> Present { get; } = new(StringComparer.Ordinal);
         public int Desired { get; set; }
     }
 

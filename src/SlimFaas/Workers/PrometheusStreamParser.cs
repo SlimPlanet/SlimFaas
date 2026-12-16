@@ -226,11 +226,18 @@ internal static class PrometheusStreamParser
     private static int FindLabelSetEnd(ReadOnlySpan<byte> line, int openingBrace)
     {
         int index = SkipWhitespace(line, openingBrace + 1);
+        HashSet<string>? names = null;
+        ReadOnlySpan<byte> first = default;
         while (index < line.Length)
         {
             if (line[index] == (byte)'}') return index + 1;
+            int start = index;
             if (!IsLabelStart(line[index++])) return -1;
             while (index < line.Length && (IsLabelStart(line[index]) || char.IsAsciiDigit((char)line[index]))) index++;
+            var name = line[start..index];
+            if (first.IsEmpty) first = name;
+            else if (name.SequenceEqual(first) ||
+                !(names ??= new(StringComparer.Ordinal)).Add(Encoding.ASCII.GetString(name))) return -1;
             index = SkipWhitespace(line, index);
             if (index >= line.Length || line[index++] != (byte)'=') return -1;
             index = SkipWhitespace(line, index);

@@ -59,6 +59,26 @@ public sealed class AdmissionScalingTests
             streaming ? Times.Never() : Times.Once());
     }
 
+    [Fact]
+    public async Task Repeated_equivalent_discovery_during_a_slow_evaluation_still_wakes_a_waiting_function()
+    {
+        var provider = new PausedProvider();
+        var fixture = new ScalingTestFixture(provider: provider);
+        Task Refresh() => fixture.SetFunctions(functions: [
+            new("slow", "default", [], new(), 1, Scale: fixture.Config),
+            new("worker", "default", [], new(), 0, Admission: Policy)
+        ]);
+        await Refresh();
+        var cycle = fixture.Replicas.CheckScaleAsync("default");
+        await provider.Paused.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.True(fixture.Admission.Load("worker").TryWait(1));
+        for (int i = 0; i < 4; i++) await Refresh();
+        provider.Resume.SetResult();
+        await cycle.WaitAsync(TimeSpan.FromSeconds(3));
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r =>
+            r.Deployment == "worker" && r.Replicas > 0)), Times.Once);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

@@ -25,6 +25,14 @@ public sealed class AdmissionTests
         });
 
     [Fact]
+    public void Instant_policy_uses_parsed_selectors_after_escaped_quotes()
+    {
+        static AdmissionPolicy Policy(string query) => new() { Shared = new() { MaxConcurrencyQuery = query } };
+        Assert.Throws<FormatException>(() => Policy("""max_over_time(depth{tenant="a\"b"}[30s])""").Validate());
+        Policy("""max(depth{tenant="a\"[b"})""").Validate();
+    }
+
+    [Fact]
     public void Configuration_is_optional_and_static_limits_do_not_enable_scrapes()
     {
         var annotations = new Dictionary<string, string>();
@@ -206,7 +214,16 @@ public sealed class AdmissionTests
         Assert.Equal(1, state.Exchange(current, 1).Ack);
         Assert.False(state.Incomplete);
         Assert.Equal(0, state.Exchange(idle with { Sequence = 3 }, 1).Ack);
+        var draining = next with { SlimFaas = new(2, [old with { Uid = "uid2", IsTerminating = true }]) };
+        Assert.True(state.CapturePeers(draining).Incomplete);
+        state.Retain(draining, 1, "leader");
+        Assert.True(state.Incomplete);
         Assert.Equal(1, state.Demand("worker").Executing);
+        clock.Now += AdmissionState.LifetimeMs;
+        Assert.True(state.Incomplete);
+        state.Retain(next with { SlimFaas = new(1, []) }, 1, "leader");
+        Assert.False(state.Incomplete);
+        Assert.Equal(0, state.Demand("worker").Executing);
     }
 
     [Fact]
