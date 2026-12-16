@@ -49,6 +49,51 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  admission-comparison:
+    if: github.event.pull_request.number == 614
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: reference
+          ref: d94c107f962ab1cfc98332f28f11f421ca3cbf57
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: candidate/global.json
+      - name: Freeze both runtimes and the common workload
+        run: |
+          cd candidate
+          out="$PWD/artifacts/comparison"
+          opts=(-c Release -p:PublishTrimmed=false -p:PublishAot=false -p:SelfContained=false -p:SkipClientAppBuild=true)
+          dotnet --info
+          (cd ../reference && dotnet publish src/SlimFaas "${opts[@]}" -o "$out/old/app")
+          dotnet publish src/SlimFaas "${opts[@]}" -o "$out/new/app"
+          dotnet publish samples/Fibonacci "${opts[@]}" -o "$out/worker2"
+          dotnet publish benchmarks/SlimFaas.Benchmarks "${opts[@]}" -o "$out/driver"
+          sha256sum "$out"/*/app/Slim{Faas,Data}.dll "$out/worker2/Fibonacci.dll" "$out/driver/SlimFaas.Benchmarks.dll"
+          df -h .
+      - name: Verify serial matched three-node runs and independent receipts
+        run: |
+          cd candidate
+          python3 .bin/comparison614.py Default Local Strict StrictBatched
+      - if: always()
+        run: |
+          cd candidate
+          tail -25 "$(ls -t artifacts/comparison/mixed*/cluster.log | head -1)" || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: admission-comparison
+          path: candidate/artifacts/comparison/mixed*
+          retention-days: 14
+
   quick:
     name: Three-node Local (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
