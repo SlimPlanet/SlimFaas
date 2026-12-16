@@ -122,9 +122,11 @@ done
 for expired in 1000 2000
 do
   dotnet "$driver" peer-probe --expired "$expired" --rounds 8
+  dotnet "$driver" peer-probe --siblings "$expired" --rounds 8
 done
 for pods in 100 200
 do
+  dotnet "$driver" peer-probe --leader-pods "$pods" --rounds 64
   for workers in 1 8
   do
     dotnet "$driver" peer-probe --saturated "$pods" --workers "$workers" --rounds 64
@@ -132,7 +134,11 @@ do
 done
 ```
 
-The expiration probe checks a full pass over 1,000 or 2,000 expired last attempts with outstanding strict returns. It compares a linear slot search per item with building one proof index and resuming in pages of 32. Both paths must protect every attempt. Each block reports slot inspections, indexed lookups, pages, elapsed microseconds and allocated bytes per full scan. The fixture and serialized state setup are outside the timed block.
+The expiration probe checks a full pass over 1,000 or 2,000 expired last attempts with outstanding strict returns. It compares a linear slot search per item with looking up committed return contracts directly and resuming in pages of 32. Both paths must protect every attempt. Each block reports slot inspections, indexed lookups, pages, elapsed microseconds and allocated bytes per full scan. The fixture and serialized state setup are outside the timed block.
+
+The sibling probe applies an ordered run of 1,000 or 2,000 strict HTTP successes while one protected attempt remains expired on a queue with a disabled DLQ policy. It times the interpreter including budget decode, mutation and publication. After each run it verifies the individual replies, queue, remaining slot and pending contract. The fixture, command encoding, verification, replication and network are outside the measurement.
+
+The leader probe runs the budget read and configuration comparison for 100 and 200 pods with ten slots per pod. It compares fresh decoding, repeated reads of a shared view and alternating committed values with different owners at the same policy revision. Every pass checks the owner and requires zero configuration proposals. The output includes allocations and elapsed microseconds per pass.
 
 The saturated follower probe holds ten claims per pod on peers. All selections must reject before consensus. It runs the original per-pod lookup (`legacy`), a fresh decode per selection (`decode`) and repeated polls of the same committed value (`shared`). A single-reader control (`changed`) alternates two slot owners at the same policy revision and checks each decoded owner. After warmup, the blocks run in forward and reverse order. One and eight callers report p50 and p99 microseconds including contention and allocated bytes per selection.
 

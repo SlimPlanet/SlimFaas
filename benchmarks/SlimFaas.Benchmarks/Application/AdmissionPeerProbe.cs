@@ -18,6 +18,10 @@ internal static class AdmissionPeerProbe
 {
     internal static async Task<int> RunAsync(CommandArguments args)
     {
+        if (args.GetOptional("siblings") is not null)
+            return MeasureCompletions(args.GetInt("siblings", 1000, 1, 2000), args.GetInt("rounds", 8, 1, 100));
+        if (args.GetOptional("leader-pods") is not null)
+            return MeasureLeader(args.GetInt("leader-pods", 100, 1, 200), args.GetInt("rounds", 64, 4, 1000));
         if (args.GetOptional("expired") is not null)
             return MeasureExpiration(args.GetInt("expired", 1000, 1, 2000), args.GetInt("rounds", 8, 1, 100));
         if (args.GetOptional("saturated") is not null)
@@ -213,6 +217,120 @@ internal static class AdmissionPeerProbe
             AgeP95Ms = Statistics.Percentile(ages.ToArray(), .95), AgeP99Ms = Statistics.Percentile(ages.ToArray(), .99),
             PublishP99Ms = Statistics.Percentile(publication.ToArray(), .99)
         }));
+        return 0;
+    }
+
+    // Exercise one real, ordered state-machine run. Only the protected timeout
+    // survives. Fixture construction, command encoding and verification are untimed.
+    private static int MeasureCompletions(int count, int rounds)
+    {
+        const long now = 639000000000000000;
+        var budget = new HttpBudget { Maximum = count + 1 };
+        var fixture = new SlimDataState(ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
+            ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty, ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
+        var queue = IndexedQueue.Empty;
+        var operations = new SlimDataBatchOperation[count];
+        for (int i = 0; i <= count; i++)
+        {
+            string id = $"job-{i}";
+            long start = i == 0 ? now - 2 * TimeSpan.TicksPerSecond : now;
+            var item = new QueueElement(default, id, start, 1, [], [new(start, "pop", reservedIp: "pod")], []);
+            queue = queue.Set(item);
+            string proof = HttpAdmissionStore.Proof("worker", item);
+            budget.Awaiting.Add(id, "pending:" + proof);
+            budget.Slots.Add(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
+            if (i == 0) continue;
+            operations[i - 1] = new()
+            {
+                Kind = SlimDataBatchOperationKind.HttpAdmission, Key = "Queue:worker", RequestId = id,
+                NowTicks = now + i, Value = MemoryPackPayload.Serialize(new HttpAdmissionMutation
+                {
+                    Action = HttpAdmissionAction.Response, Id = id, Function = "worker", Status = 200, ProofHash = proof
+                })
+            };
+        }
+        fixture.SetQueue("Queue:worker", queue);
+        HttpAdmissionStore.Save(fixture, "worker", budget);
+        DeadLetterStateMachine.Apply(new()
+        {
+            Action = DeadLetterAction.Policy, Function = "worker", NowTicks = now,
+            Policy = new() { Enabled = false, MaxLength = 100, MaxAgeSeconds = 600 }
+        }, fixture);
+        long bytes = 0;
+        double us = 0;
+        for (int i = -2; i < rounds; i++)
+        {
+            var state = fixture.Fork();
+            var results = new SlimDataBatchOperationResult[count];
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            long begin = Stopwatch.GetTimestamp();
+            int applied = HttpAdmissionStore.ApplyRun(operations, 0, results, state);
+            if (i >= 0)
+            {
+                us += Stopwatch.GetElapsedTime(begin).TotalMicroseconds;
+                bytes += GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            var saved = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
+            if (applied != count || results.Any(r => !r.Applied || r.ElementId != r.RequestId) ||
+                state.Queue("Queue:worker").Count != 1 || state.Queue("Queue:worker").Find("job-0")?.IsTimeout(now) != true ||
+                saved.Slots.Count != 1 || saved.Slots[0].Id != budget.Slots[0].Id ||
+                saved.Awaiting.Count != 1 || !HttpAdmissionStore.PendingReturn(saved, "job-0"))
+                throw new InvalidOperationException("Unexpected sibling completion or lost pending return");
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            siblings = count, rounds, protectedAttempts = 1, microsecondsPerRun = us / rounds,
+            allocatedBytesPerRun = bytes / rounds, allocatedBytesPerSuccess = bytes / (rounds * count)
+        }));
+        return 0;
+    }
+
+    private static int MeasureLeader(int pods, int rounds)
+    {
+        const string name = "worker";
+        var replicas = Enumerable.Range(1, pods).Select(i =>
+            new PodInformation($"pod-{i}", true, true, $"10.0.0.{i}", name, [80]) { Uid = $"uid-{i}" }).ToArray();
+        var function = new DeploymentInformation(name, "default", replicas, new(), pods, EndpointReady: true,
+            NumberParallelRequest: pods * 10, Admission: new() { Sync = new(AdmissionMode.Strict) });
+        var snapshot = new DeploymentsInformations([function], new(1, []), [])
+            { PresentReplicaIds = replicas.Select(p => p.Uid!).ToHashSet(StringComparer.Ordinal) };
+        var state = new AdmissionState();
+        var policy = AdmissionWorker.Configuration(state, snapshot, function, null, 1)!;
+        var budget = new HttpBudget { Term = 1, Revision = 1, Maximum = policy.Maximum, Pods = policy.Pods };
+        foreach (var pod in policy.Pods)
+            for (int i = 0; i < 10; i++)
+                budget.Slots.Add(new("peer", pod.Incarnation, pod.Target, $"{pod.Incarnation}-{i}", CountFromTicks: 1));
+        var first = new SlimDataPayload
+        {
+            KeyValues = ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty.Add(HttpAdmissionStore.Prefix + name,
+                MemoryPackPayload.Serialize(budget))
+        };
+        budget.Slots[0] = budget.Slots[0] with { Owner = "replacement" };
+        var second = first with { KeyValues = first.KeyValues.SetItem(HttpAdmissionStore.Prefix + name,
+            MemoryPackPayload.Serialize(budget)) };
+        void Pass(string mode, int i)
+        {
+            bool replaced = mode == "changed" && i % 2 == 0;
+            var payload = replaced ? second : first;
+            var view = mode == "decode" ? HttpAdmissionStore.Read(payload, name)! :
+                AdmissionWorker.CurrentBudget(state, payload, name)!;
+            if (view.Slots[0].Owner != (replaced ? "replacement" : "peer") ||
+                AdmissionWorker.Configuration(state, snapshot, function, view, 1) is not null)
+                throw new InvalidOperationException("Stale budget or unexpected configuration proposal");
+        }
+        foreach (string mode in new[] { "decode", "shared", "changed", "changed", "shared", "decode" })
+        {
+            for (int i = 0; i < 16; i++) Pass(mode, i);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            long begin = Stopwatch.GetTimestamp();
+            for (int i = 0; i < rounds; i++) Pass(mode, i);
+            double us = Stopwatch.GetElapsedTime(begin).TotalMicroseconds / rounds;
+            long bytes = (GC.GetAllocatedBytesForCurrentThread() - before) / rounds;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                leaderPods = pods, slots = budget.Maximum, mode, rounds, microsecondsPerPass = us, allocatedBytesPerPass = bytes
+            }));
+        }
         return 0;
     }
 
