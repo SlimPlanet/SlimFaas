@@ -1,0 +1,120 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+
+namespace SlimFaasBenchmark;
+
+internal static class AdmissionRunner
+{
+    private sealed record Observation(int Id, string Route, int Status, double Latency, double? FirstByte, string? Error);
+
+    internal static async Task<int> RunAsync(CommandArguments args)
+    {
+        string scenario = args.Get("scenario", "mixed");
+        if (scenario is not ("mixed" or "warm")) throw new ArgumentException("Expected warm or mixed.");
+        var nodes = args.GetUriList("node-urls", "http://127.0.0.1:30121,http://127.0.0.1:30122,http://127.0.0.1:30123");
+        string function = Uri.EscapeDataString(args.Get("function", "fibonacci1"));
+        int count = args.GetInt("messages", 200, 1, 100000);
+        int concurrency = args.GetInt("concurrency", 16, 1, 1024);
+        string output = Path.GetFullPath(args.Get("output", "artifacts/admission"));
+        Directory.CreateDirectory(output);
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        var samples = new ConcurrentQueue<Observation>();
+        await using var monitor = await ClusterResourceMonitor.StartAsync(client, nodes);
+        var before = await ReadCountersAsync(client, nodes, deadline.Token);
+        long started = Stopwatch.GetTimestamp();
+        await Parallel.ForEachAsync(Enumerable.Range(0, count),
+            new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = deadline.Token },
+            async (index, token) =>
+            {
+                string route = (scenario == "warm" ? 0 : index % 4) switch
+                {
+                    1 => $"function/{function}/tour/events?delay=50",
+                    2 => $"function/{function}/v1/chat/completions?delay=50",
+                    3 => $"async-function/{function}/compute",
+                    _ => $"function/{function}/hello/admission"
+                };
+                long start = Stopwatch.GetTimestamp();
+                double? first = null;
+                string? error = null;
+                int status = 0;
+                try
+                {
+                    bool queued = route.StartsWith("async-", StringComparison.Ordinal);
+                    bool chat = route.Contains("chat/completions", StringComparison.Ordinal);
+                    using var request = new HttpRequestMessage(queued || chat ? HttpMethod.Post : HttpMethod.Get,
+                        new Uri(nodes[index % nodes.Count], route));
+                    if (queued || chat) request.Content = JsonContent.Create(new { input = 10, stream = true });
+                    using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                    status = (int)response.StatusCode;
+                    if (response.StatusCode != (queued ? HttpStatusCode.Accepted : HttpStatusCode.OK))
+                        throw new InvalidDataException("Unexpected HTTP status.");
+                    await using var body = await response.Content.ReadAsStreamAsync(token);
+                    byte[] buffer = new byte[4096];
+                    if (await body.ReadAsync(buffer, token) > 0) first = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    await body.CopyToAsync(Stream.Null, token);
+                    if (!queued && first is null) throw new InvalidDataException("Missing response body.");
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested) { error = ex.Message; }
+                samples.Enqueue(new(index, route, status, Stopwatch.GetElapsedTime(start).TotalMilliseconds, first, error));
+            });
+        double seconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
+        if (scenario == "mixed")
+        {
+            // Require a diagnostics refresh before treating a zero queue as drained.
+            await FeatureRunner.WaitForWebSocketQueueToDrainAsync(client, nodes, deadline.Token);
+        }
+        var after = await ReadCountersAsync(client, nodes, deadline.Token);
+        var successful = samples.Where(s => s.Error is null).ToArray();
+        var resources = await monitor.CompleteAsync(successful.Length);
+        var delta = after.ToDictionary(p => p.Key, p => p.Value - before.GetValueOrDefault(p.Key));
+        var latency = successful.Select(s => s.Latency).Order().ToArray();
+        var firstBytes = successful.Where(s => s.FirstByte.HasValue).Select(s => s.FirstByte!.Value).Order().ToArray();
+        var result = new
+        {
+            Scenario = scenario, Count = count, Concurrency = concurrency, Nodes = nodes, Seconds = seconds,
+            Failures = count - successful.Length, RequestsPerSecond = successful.Length / seconds,
+            P99Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .99),
+            TtfbP99Ms = firstBytes.Length == 0 ? (double?)null : Statistics.Percentile(firstBytes, .99),
+            WaitP95UpperMs = Bucket(delta, .95), WaitP99UpperMs = Bucket(delta, .99),
+            Counters = delta, Resources = resources, Samples = samples
+        };
+        await File.WriteAllTextAsync(Path.Combine(output, "admission.json"), JsonSerializer.Serialize(result), deadline.Token);
+        return result.Failures == 0 ? 0 : 1;
+    }
+
+    private static double? Bucket(Dictionary<string, double> counters, double percentile)
+    {
+        double count = counters.GetValueOrDefault("slimfaas_admission_wait_count");
+        if (count <= 0) return null;
+        return counters.Where(p => p.Key.StartsWith("slimfaas_admission_wait_bucket{le=\"", StringComparison.Ordinal) &&
+                p.Value >= count * percentile && !p.Key.Contains("+Inf", StringComparison.Ordinal))
+            .Select(p => (double?)double.Parse(p.Key.Split('"')[1], CultureInfo.InvariantCulture)).Min();
+    }
+
+    private static async Task<Dictionary<string, double>> ReadCountersAsync(HttpClient client,
+        IReadOnlyList<Uri> nodes, CancellationToken token)
+    {
+        var result = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            string metrics = await client.GetStringAsync(new Uri(node, "metrics"), token);
+            foreach (var line in metrics.Split('\n'))
+            {
+                if (!line.StartsWith("slimfaas_admission_", StringComparison.Ordinal) &&
+                    !line.StartsWith("system_runtime_dotnet_gc_heap_total_allocated ", StringComparison.Ordinal) &&
+                    !line.StartsWith("slimdata_command_batch_operations_total ", StringComparison.Ordinal)) continue;
+                int boundary = line.LastIndexOf(' ', StringComparison.Ordinal);
+                if (boundary < 0 || !double.TryParse(line.AsSpan(boundary + 1), CultureInfo.InvariantCulture, out double value))
+                    continue;
+                string key = line[..boundary];
+                result[key] = result.GetValueOrDefault(key) + value;
+            }
+        }
+        return result;
+    }
+}

@@ -12,6 +12,7 @@ public static class FunctionAnnotationNames
     public const string ReplicasMin = "SlimFaas/ReplicasMin";
     public const string ReplicasAtStart = "SlimFaas/ReplicasAtStart";
     public const string TimeoutSecondBeforeSetReplicasMin = "SlimFaas/TimeoutSecondBeforeSetReplicasMin";
+    public const string Admission = "SlimFaas/Admission";
     public const string NumberParallelRequest = "SlimFaas/NumberParallelRequest";
     public const string NumberParallelRequestPerPod = "SlimFaas/NumberParallelRequestPerPod";
     public const string ReplicasStartAsSoonAsOneFunctionRetrieveARequest =
@@ -46,7 +47,8 @@ public sealed record FunctionMetadata(
     int NumberParallelRequestPerPod,
     IList<SubscribeStream>? SubscribeStreams = null,
     int StreamMaxAgeSeconds = 86400,
-    int StreamMaxLength = 100000)
+    int StreamMaxLength = 100000,
+    AdmissionPolicy? Admission = null)
 {
     internal int LargestReplicaMinimum()
     {
@@ -129,7 +131,11 @@ public static class FunctionMetadataParser
             ParseInt(annotations, FunctionAnnotationNames.NumberParallelRequestPerPod, 10, minimum: 1),
             ParseStreams(annotations, visibility),
             ParseStreamMaxAge(annotations),
-            ParseInt(annotations, FunctionAnnotationNames.StreamMaxLength, 100000, minimum: 1));
+            ParseInt(annotations, FunctionAnnotationNames.StreamMaxLength, 100000, minimum: 1),
+            annotations.ContainsKey(FunctionAnnotationNames.Admission)
+                ? (ParseOptionalJson(annotations, FunctionAnnotationNames.Admission, AdmissionPolicyJson.Default.AdmissionPolicy)
+                    ?? throw new FormatException("SlimFaas/Admission requires a JSON object.")).Validate()
+                : null);
     }
 
     private static List<SubscribeStream> ParseStreams(

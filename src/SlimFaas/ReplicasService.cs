@@ -28,7 +28,8 @@ public class ReplicasService(
     ScalingDiagnosticsStore? diagnostics = null,
     ExternalMetricsSourceStore? externalSources = null,
     StreamDemandStore? streamDemand = null,
-    FunctionProtocolDiscovery? protocols = null)
+    FunctionProtocolDiscovery? protocols = null,
+    AdmissionState? admission = null)
     : IReplicasService
 {
     private readonly bool _isTurnOnByDefault = slimFaasOptions.Value.PodScaledUpByDefaultWhenInfrastructureHasNeverCalled;
@@ -56,6 +57,15 @@ public class ReplicasService(
         // 🔍 Enregistrer les métriques utilisées par les triggers
         foreach (var f in deployments.Functions)
         {
+            if (f.Admission is { SelectPod: true } admission)
+            {
+                if (!slimFaasOptions.Value.BaseFunctionUrl.Contains("{pod_ip}", StringComparison.Ordinal))
+                    throw new FormatException("SlimFaas/Admission requires individual pod routing via {pod_ip}.");
+                if (admission.Shared.MaxConcurrencyQuery is { } query)
+                    metricsRegistry.RegisterFromQuery(query);
+                foreach (var rule in admission.Shared.Rules)
+                    metricsRegistry.RegisterFromQuery(rule.Query);
+            }
             if (f.Scale?.Triggers is null)
                 continue;
 
@@ -101,7 +111,13 @@ public class ReplicasService(
                     externalOnly: function.Replicas == 0);
         }
         var streamWork = streamDemand?.Capture();
-        var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, streamWork);
+        var http = currentDeployments.Functions.Where(f => f.Admission?.SelectPod == true && admission is not null)
+            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment), StringComparer.Ordinal);
+        var allWork = streamWork is null ? new Dictionary<string, long>(StringComparer.Ordinal)
+            : new Dictionary<string, long>(streamWork, StringComparer.Ordinal);
+        foreach (var (function, demand) in http)
+            allWork[function] = allWork.GetValueOrDefault(function) + demand.Total;
+        var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, allWork);
         diagnostics?.Retain(currentDeployments.Functions.AsValueEnumerable()
             .Select(static f => f.Deployment).ToHashSet(StringComparer.Ordinal));
 
@@ -118,6 +134,16 @@ public class ReplicasService(
             int currentScale = deploymentInformation.Replicas;
             evaluations.TryGetValue(deploymentInformation.Deployment, out var evaluation);
             var combined = StreamScaling.Include(context.Function, evaluation, streamWork);
+            if (http.TryGetValue(deploymentInformation.Deployment, out var demand))
+            {
+                context = context with { HttpDemand = demand.Total, ActiveHttp = demand.Executing };
+                var trigger = new ScaleTrigger(ScaleMetricType.Value, "http_demand", "",
+                    deploymentInformation.NumberParallelRequestPerPod);
+                var config = combined.Function.Scale ?? new ScaleConfig();
+                combined = (combined.Function with { Scale = config with { Triggers = config.Triggers.Append(trigger).ToArray() } },
+                    new ScalerEvaluation((combined.Evaluation?.Triggers ?? []).Append(new ScalerTriggerResult(trigger,
+                        new ScalerResult(ScalerState.Valid, demand.Total, demand.Total > 0), config.Triggers.Count)).ToArray()));
+            }
             context = context with { Function = combined.Function };
             evaluation = combined.Evaluation;
             MetricsScalingDecision? metrics = null;

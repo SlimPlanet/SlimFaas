@@ -269,7 +269,7 @@ public static partial class DurableStreamStore
         return counts;
     }
 
-    private static (int Total, int Replica) ReservationRunning(SlimDataPayload payload, string function, string replica, long now)
+    internal static (int Total, int Replica) ReservationRunning(SlimDataPayload payload, string function, string replica, long now)
     {
         int total = 0, perReplica = 0;
         foreach (var bytes in Hash(payload, ActiveAttemptKey).Values)

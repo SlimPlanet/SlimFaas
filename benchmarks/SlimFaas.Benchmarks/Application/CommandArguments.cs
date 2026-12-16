@@ -97,6 +97,8 @@ internal static class BenchmarkCli
     public static void PrintUsage() => Console.WriteLine(
         """
         SlimFaas.Benchmarks:
+          admission --scenario warm|mixed [--node-urls <urls>] [--function fibonacci1]
+                    [--messages 200] [--concurrency 16] [--output artifacts/admission]
           features --scenario streams|jobs|ws-sync|ws-async|ws-events --receipts <directory>
                    [--node-urls <urls>] [--functions <names>] [--messages 200]
                    [--payload-bytes 4096] [--concurrency 1] [--output artifacts/features]

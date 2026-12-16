@@ -336,6 +336,13 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
         _ = await EnqueueMutationAsync(mutation, latencySensitive: true).ConfigureAwait(false);
     }
 
+    public Task<SlimDataBatchOperationResult> ExecuteHttpAdmissionAsync(HttpAdmissionMutation mutation)
+    {
+        var operation = NewOperation(SlimDataBatchOperationKind.HttpAdmission, "Queue:" + mutation.Function);
+        operation.Value = MemoryPackPayload.Serialize(mutation);
+        return EnqueueMutationAsync(operation, latencySensitive: true);
+    }
+
     public async Task<FileAdmissionResult> ExecuteFileAdmissionAsync(FileAdmissionMutation mutation)
     {
         var operation = NewOperation(SlimDataBatchOperationKind.FileAdmission, FileAdmissionStore.IndexKey);

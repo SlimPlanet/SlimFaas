@@ -122,6 +122,7 @@ serviceCollectionStarter.AddSingleton<INamespaceProvider, NamespaceProvider>();
 serviceCollectionStarter.AddSingleton<FunctionProtocolDiscovery>();
 serviceCollectionStarter.AddSingleton<IReplicasService, ReplicasService>();
 serviceCollectionStarter.AddSingleton<StreamDemandStore>();
+serviceCollectionStarter.AddSingleton<AdmissionState>();
 serviceCollectionStarter.AddSingleton<HistoryHttpMemoryService, HistoryHttpMemoryService>();
 serviceCollectionStarter.AddSingleton<ISlimFaasPorts, SlimFaasPorts>();
 serviceCollectionStarter.AddSingleton<FunctionStatusCache>();
@@ -287,6 +288,9 @@ serviceCollectionSlimFaas.AddSingleton<ScalingDiagnosticsStore>(sp =>
     serviceProviderStarter.GetRequiredService<ScalingDiagnosticsStore>());
 serviceCollectionSlimFaas.AddSingleton<AutoScaler>(sp =>
     serviceProviderStarter.GetRequiredService<AutoScaler>());
+serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<AdmissionState>());
+serviceCollectionSlimFaas.AddHostedService<AdmissionWorker>();
+serviceCollectionSlimFaas.AddSingleton<HttpAdmission>();
 serviceCollectionSlimFaas.AddHostedService<SlimQueuesWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimScheduleJobsWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimJobsWorker>();
@@ -721,6 +725,7 @@ app.MapDeadLetterEndpoints();
 app.MapStreamEndpoints();
 app.MapDebugRoutes();
 app.MapScalingEndpoints();
+AdmissionWorker.Map(app);
 
 // Map SlimFaas endpoints (remplace SlimProxyMiddleware)
 app.MapSlimFaasEndpoints();

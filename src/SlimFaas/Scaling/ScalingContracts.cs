@@ -43,13 +43,14 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
     bool TurnOnByDefault, DateTime NowUtc, IReadOnlyDictionary<string, long>? StreamDemand = null);
 internal sealed record ScalingFunctionContext(DeploymentInformation Function, DateTime NowUtc,
     long LastHttpTicks, long? LastScheduleTicks, long EffectiveActivityTicks, double TimeoutSeconds,
-    bool DependencyDemand, bool DependenciesReady, string? InfrastructureFailure, long StreamDemand = 0)
+    bool DependencyDemand, bool DependenciesReady, string? InfrastructureFailure, long StreamDemand = 0,
+    long HttpDemand = 0, int ActiveHttp = 0)
 {
     public long NowSeconds => new DateTimeOffset(NowUtc).ToUnixTimeSeconds();
     public double InactivityRemainingSeconds =>
         (EffectiveActivityTicks - NowUtc.Ticks) / (double)TimeSpan.TicksPerSecond + TimeoutSeconds;
     public bool Inactive => (TimeSpan.FromTicks(EffectiveActivityTicks) + TimeSpan.FromSeconds(TimeoutSeconds))
-        < TimeSpan.FromTicks(NowUtc.Ticks) && !DependencyDemand && StreamDemand == 0;
+        < TimeSpan.FromTicks(NowUtc.Ticks) && !DependencyDemand && StreamDemand == 0 && HttpDemand == 0;
 }
 
 [JsonSerializable(typeof(ScalingState))]

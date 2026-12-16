@@ -92,6 +92,7 @@ public static class OpenTelemetryExtensions
     {
         meterProviderBuilder
             .AddMeter(StreamTelemetry.Name)
+            .AddMeter(AdmissionTelemetry.Name)
             .AddAspNetCoreInstrumentation()
             .AddHttpClientInstrumentation()
             .SetResourceBuilder(resourceBuilder);

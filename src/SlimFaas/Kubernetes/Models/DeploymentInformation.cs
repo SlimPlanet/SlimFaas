@@ -77,7 +77,8 @@ public record DeploymentInformation(
     ResourcesConfiguration? Resources = null,
     IList<SubscribeStream>? SubscribeStreams = null,
     int StreamMaxAgeSeconds = 86400,
-    int StreamMaxLength = 100000
+    int StreamMaxLength = 100000,
+    AdmissionPolicy? Admission = null
 );
 
 public record PodInformation(

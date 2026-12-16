@@ -57,6 +57,7 @@ serviceCollection.Configure<JsonOptions>(options =>
 
 WebApplication app = builder.Build();
 app.MapTourEndpoints(slimFaasBaseUrl);
+app.MapAdmissionTour();
 app.MapAgentTour(builder.Configuration["AgentTourRole"]);
 app.UseCors(builder => builder
     .AllowAnyOrigin()
@@ -282,6 +283,7 @@ app.MapPost("/computeWithCallback", async (
         Console.WriteLine($"Completed: {counter.Completed}");
         Console.WriteLine($"Total: {counter.Completed + counter.InProgress}");
 
+        string producerToken = ctx.Request.Headers["SlimFaas-Producer-Token"].ToString();
         // 2) Lancer ton travail asynchrone (ex: appel interne) en arrière-plan
         _ = Task.Run(async () =>
         {
@@ -299,7 +301,8 @@ app.MapPost("/computeWithCallback", async (
             {
                 Content = JsonContent.Create(new { })
             };
-            await client.SendAsync(req);
+            if (producerToken.Length > 0) req.Headers.Add("SlimFaas-Producer-Token", producerToken);
+            using var response = await client.SendAsync(req);
 
         });
         var statusUrl = $"/operations/{elementId}/status";

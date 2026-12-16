@@ -18,7 +18,8 @@ public enum SlimDataBatchOperationKind : byte
     DeadLetter = 8,
     Stream = 9,
     WebSocketDirectory = 10,
-    FileAdmission = 11
+    FileAdmission = 11,
+    HttpAdmission = 12
 }
 
 [MemoryPackable]
@@ -138,6 +139,8 @@ internal static class SlimDataCommandBatchValidator
         ValidateIdentifier(operation.Key, nameof(operation.Key));
         if (operation.Key.StartsWith(ProducerSessionKeyPrefix, StringComparison.Ordinal))
             throw new InvalidDataException("The key uses a reserved SlimData prefix.");
+        if (operation.Key.StartsWith(HttpAdmissionStore.Prefix, StringComparison.Ordinal))
+            throw new InvalidDataException("Reserved HTTP admission key.");
         if (operation.Kind != SlimDataBatchOperationKind.FileAdmission && FileAdmissionStore.IsReservedKey(operation.Key))
             throw new InvalidDataException("The key belongs to the file admission state machine.");
         if (operation.Value is { Length: > SlimDataCommandCodec.MaxValueBytes })
@@ -145,6 +148,13 @@ internal static class SlimDataCommandBatchValidator
 
         switch (operation.Kind)
         {
+            case SlimDataBatchOperationKind.HttpAdmission:
+                var http = MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operation.Value)
+                    ?? throw new InvalidDataException("Missing HTTP admission command.");
+                HttpAdmissionStore.Validate(http);
+                if (operation.Key != "Queue:" + http.Function || operation.NowTicks <= 0)
+                    throw new InvalidDataException("Invalid HTTP admission key or timestamp.");
+                break;
             case SlimDataBatchOperationKind.FileAdmission:
                 var admission = MemoryPackPayload.Deserialize<FileAdmissionMutation>(operation.Value)
                     ?? throw new InvalidDataException("Missing file admission mutation.");

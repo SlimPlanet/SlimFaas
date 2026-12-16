@@ -49,6 +49,7 @@ public class SlimDataState(
     ImmutableDictionary<string, ImmutableArray<QueueElement>> queues)
 {
     private SlimDataStateSnapshot _snapshot = new(hashsets, keyValues, queues);
+    internal long ApplyingTerm { get; set; }
 
     public ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> Hashsets
     {
@@ -908,6 +909,10 @@ public static class SlimDataInterpreter
 
         switch (operation.Kind)
         {
+            case SlimDataBatchOperationKind.HttpAdmission:
+                HttpAdmissionStore.Apply(MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operation.Value)!,
+                    state, operation.NowTicks, result);
+                break;
             case SlimDataBatchOperationKind.FileAdmission:
                 var admissionResult = FileAdmissionStore.Apply(
                     MemoryPackPayload.Deserialize<FileAdmissionMutation>(operation.Value)!, state, operation.NowTicks);
@@ -1011,17 +1016,7 @@ public static class SlimDataInterpreter
                 break;
 
             case SlimDataBatchOperationKind.ListRightPop:
-                Apply(DoListRightPopAsync(
-                    new ListRightPopCommand
-                    {
-                        Key = operation.Key,
-                        Count = operation.Count,
-                        NowTicks = operation.NowTicks,
-                        IdTransaction = operation.TransactionId,
-                        ReservedIps = operation.ReservedIps.ToList()
-                    },
-                    state));
-                result.QueueItems = GetPoppedQueueItems(operation, state);
+                Pop(operation, state, result);
                 break;
 
             case SlimDataBatchOperationKind.ListCallback:
@@ -1042,6 +1037,21 @@ public static class SlimDataInterpreter
         }
 
         return result;
+    }
+
+    internal static void Pop(SlimDataBatchOperation operation, SlimDataState state, SlimDataBatchOperationResult result)
+    {
+        Apply(DoListRightPopAsync(
+            new ListRightPopCommand
+            {
+                Key = operation.Key,
+                Count = operation.Count,
+                NowTicks = operation.NowTicks,
+                IdTransaction = operation.TransactionId,
+                ReservedIps = operation.ReservedIps.ToList()
+            },
+            state));
+        result.QueueItems = GetPoppedQueueItems(operation, state);
     }
 
     private static QueueData[] GetPoppedQueueItems(

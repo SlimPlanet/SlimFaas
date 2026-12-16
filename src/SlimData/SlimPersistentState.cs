@@ -262,6 +262,7 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
 
         try
         {
+            _state.ApplyingTerm = entry.Term;
             await Interpreter.InterpretAsync(applicationEntry, entry.Context, token).ConfigureAwait(false);
         }
         catch (SlimDataCommandFormatException ex)

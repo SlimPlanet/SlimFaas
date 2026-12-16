@@ -574,7 +574,8 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
             Resources: resources,
             SubscribeStreams: metadata.SubscribeStreams,
             StreamMaxAgeSeconds: metadata.StreamMaxAgeSeconds,
-            StreamMaxLength: metadata.StreamMaxLength
+            StreamMaxLength: metadata.StreamMaxLength,
+            Admission: metadata.Admission
         );
 
         deployments.Add(di);

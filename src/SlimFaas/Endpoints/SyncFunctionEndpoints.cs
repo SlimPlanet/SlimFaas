@@ -100,6 +100,9 @@ public static class SyncFunctionEndpoints
             FunctionEndpointsHelpers.HasLocalWorkloadIdentity(context)
                 ? FunctionEndpointsHelpers.GetLocalWorkloadToken(context)
                 : string.Empty, replicasService);
+        HttpAdmission? admission = null;
+        DispatchLease? lease = null;
+        bool sent = false, consumed = false;
         var requestInId = activityTracker.Record(
             NetworkActivityTracker.EventTypes.RequestIn,
             activityCaller.Actor,
@@ -135,7 +138,13 @@ public static class SyncFunctionEndpoints
                     sourcePod: activityCaller.SourcePod, correlationId: requestInId);
             }
 
-            if (!functionWasReady)
+            if (function.Admission is not null)
+            {
+                admission = context.RequestServices.GetRequiredService<HttpAdmission>();
+                lease = await admission.EnterAsync(function, ct);
+                if (lease.Error != 0) return Results.StatusCode(lease.Error);
+            }
+            else if (!functionWasReady)
             {
                 function = await WaitForAnyPodStartedAsync(
                     logger,
@@ -154,14 +163,16 @@ public static class SyncFunctionEndpoints
                     sourcePod: activityCaller.SourcePod, correlationId: requestInId);
             }
 
-            var proxy = new Proxy(replicasService, functionName, function);
+            var proxy = lease?.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
+            ct.ThrowIfCancellationRequested();
+            sent = true;
             using var responseMessage = await sendClient.SendHttpRequestSync(
                 context,
                 functionName,
                 functionPath,
                 context.Request.QueryString.ToUriComponent(),
                 syncConfiguration,
-                null,
+                lease?.BaseUrl,
                 proxy,
                 NetworkActivityTracker.Actors.SlimFaas,
                 activityCaller.SourcePod, requestInId).ConfigureAwait(false);
@@ -172,6 +183,7 @@ public static class SyncFunctionEndpoints
             await context.Response.StartAsync(ct).ConfigureAwait(false);
             var stream = await responseMessage.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await stream.CopyToAsync(context.Response.Body, ct).ConfigureAwait(false);
+            consumed = true;
 
             return Results.Empty;
         }
@@ -187,6 +199,8 @@ public static class SyncFunctionEndpoints
         }
         finally
         {
+            if (lease is not null && admission is not null)
+                await admission.FinishAsync(functionName, lease, sent && !consumed);
             if (function?.Namespace != "websocket-virtual")
             {
                 historyHttpService.EndActiveCall(functionName);

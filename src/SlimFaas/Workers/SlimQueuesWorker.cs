@@ -23,7 +23,8 @@ internal sealed record TrackedHttpRequest(
     string ActivityId,
     Stream? OffloadedStream,
     CancellationTokenSource Cancellation,
-    IReadOnlySet<int> HttpStatusRetries);
+    IReadOnlySet<int> HttpStatusRetries,
+    string? StrictToken = null);
 
 internal readonly record struct CompletedHttpRequest(
     TrackedHttpRequest Request,
@@ -50,7 +51,8 @@ public class SlimQueuesWorker(
     IOptions<WorkersOptions> workersOptions,
     NetworkActivityTracker activityTracker,
     SlimDataQueueSignal? queueSignal = null,
-    SlimFaas.DeadLetters.DeadLetterService? deadLetters = null)
+    SlimFaas.DeadLetters.DeadLetterService? deadLetters = null,
+    HttpAdmission? admission = null)
     : BackgroundService
 {
     public const string SlimfaasElementId = "SlimFaas-Element-Id";
@@ -145,6 +147,7 @@ public class SlimQueuesWorker(
                         .GetDispatchStateAsync(functionName)
                         .ConfigureAwait(false);
                 }
+                if (function.Admission?.SelectPod == true) admission?.UpdateQueue(functionName, queueState);
                 CompleteAwaiting202(functionName, awaiting202, queueState.RunningReservations);
 
                 int locallyReserved = 0;
@@ -169,14 +172,14 @@ public class SlimQueuesWorker(
                 int maximumParallelism = Math.Min(
                     function.NumberParallelRequest,
                     readyPods * function.NumberParallelRequestPerPod);
-                int inFlight = deadLetters?.IsManaged(functionName) == true ? Math.Max(active.Count, queueState.Running) : active.Count;
+                int inFlight = deadLetters?.IsManaged(functionName) == true || UsesAdmission(function) ? Math.Max(active.Count, queueState.Running) : active.Count;
                 int availableSlots = Math.Max(0, maximumParallelism - inFlight);
                 UpdateLastCallIfWorkRemains(
                     function.Replicas,
                     lastCallCounters,
                     functionName,
                     active.Count,
-                    queueState.TotalPending);
+                    function.Admission?.SelectPod == true ? queueState.Available + queueState.Running : queueState.TotalPending);
 
                 if (_supersedingReservations.TryGetValue(functionName, out var held) && held.Count > 0)
                     continue;
@@ -201,6 +204,9 @@ public class SlimQueuesWorker(
         }
     }
 
+    private static bool UsesAdmission(DeploymentInformation function) =>
+        function.Admission is { } policy && (policy.Strict || policy.Async.UseMetrics);
+
     private async Task DispatchRequestsAsync(
         Dictionary<string, TrackedHttpRequest> active,
         int maximumMessages,
@@ -210,6 +216,13 @@ public class SlimQueuesWorker(
     {
         string functionName = function.Deployment;
         var proxy = new Proxy(replicasService, functionName);
+        if (UsesAdmission(function))
+        {
+            var admitted = await admission!.DequeueAsync(function, slimFaasQueue, runningReservations, maximumMessages);
+            if (admitted.Count > 0)
+                await DispatchReservedMessagesAsync(active, admitted, [], function, stoppingToken);
+            return;
+        }
         string[] alreadyUsedIps = runningReservations
             .Select(reservation => reservation.ReservedIp)
             .Where(ip => !string.IsNullOrWhiteSpace(ip))
@@ -289,6 +302,17 @@ public class SlimQueuesWorker(
             string reservedIp = !string.IsNullOrWhiteSpace(message.ReservedIp)
                 ? message.ReservedIp
                 : index < reservedIps.Count ? reservedIps[index] : string.Empty;
+            string? pinned = null;
+            if (UsesAdmission(function))
+            {
+                pinned = admission!.AsyncAddress(function, reservedIp);
+                if (pinned is null)
+                {
+                    if (offloadedStream is not null) await offloadedStream.DisposeAsync();
+                    await admission.ReturnUnsentAsync(functionName, message);
+                    continue;
+                }
+            }
 #pragma warning disable CA2000 // owned by the in-flight request bookkeeping, disposed on completion
             var requestCancellation = new CancellationTokenSource();
 #pragma warning restore CA2000
@@ -304,9 +328,9 @@ public class SlimQueuesWorker(
                 responseTask = sendClient.SendHttpRequestAsync(
                     customRequest,
                     configuration,
-                    null,
+                    pinned,
                     requestCancellation,
-                    proxy,
+                    pinned is null ? proxy : null,
                     reservedIp,
                     NetworkActivityTracker.Actors.SlimFaas,
                     null,
@@ -332,7 +356,8 @@ public class SlimQueuesWorker(
                 activityId,
                 offloadedStream,
                 requestCancellation,
-                function.Configuration.DefaultAsync.HttpStatusRetries.ToHashSet());
+                function.Configuration.DefaultAsync.HttpStatusRetries.ToHashSet(),
+                function.Admission?.Strict == true ? message.ProducerToken : null);
             active[message.Id] = tracked;
             _ = ObserveCompletionAsync(responseTask, tracked);
         }
@@ -529,6 +554,27 @@ public class SlimQueuesWorker(
             while (_completedRequests.TryPeek(out CompletedHttpRequest completed))
             {
                 TrackedHttpRequest request = completed.Request;
+                if (request.StrictToken is not null)
+                {
+                    bool accepted = await admission!.CompleteAsync(request.FunctionName, request.Id,
+                        completed.StatusCode, request.StrictToken, completed.Error is OperationCanceledException
+                            ? "DeliveryTimeout" : completed.Error is not null ? "Transport" : "Http");
+                    _completedRequests.TryDequeue(out _);
+                    if (processingRequests.TryGetValue(request.FunctionName, out var owned) &&
+                        owned.TryGetValue(request.Id, out var current) && ReferenceEquals(request, current))
+                        owned.Remove(request.Id);
+                    if (accepted && completed.StatusCode == 202)
+                        GetOrAdd(awaiting202Requests, request.FunctionName).Add(new(request.Id, request.TargetIp, request.ActivityId));
+                    else
+                    {
+                        RecordCompletion(request.FunctionName, request.TargetIp, request.ActivityId);
+                        if (accepted && deadLetters?.IsManaged(request.FunctionName) != true &&
+                            !request.HttpStatusRetries.Contains(completed.StatusCode) &&
+                            request.CustomRequest.OffloadedFileId is { Length: > 0 } fileId)
+                            terminalOffloads.Add(fileId);
+                    }
+                    continue;
+                }
                 if (request.Generation != generation)
                 {
                     logger.LogAsyncDeliveryStage("stale-generation-completion", request.FunctionName, request.Id,

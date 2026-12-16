@@ -151,6 +151,12 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
 
         try
         {
+            // The leader timestamps admission decisions immediately before replication.
+            // A delayed producer retry cannot revive a sample or an expired callback.
+            foreach (var request in envelope.Requests)
+                foreach (var operation in request.Operations)
+                    if (operation.Kind == SlimDataBatchOperationKind.HttpAdmission)
+                        operation.NowTicks = DateTime.UtcNow.Ticks;
             var responses = await Endpoints.ExecuteCommandBatchCommandAsync(
                     envelope,
                     _cluster,
@@ -190,6 +196,9 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
             operation.Kind is SlimDataBatchOperationKind.ListLeftPush or
                 SlimDataBatchOperationKind.ListRightPop or
                 SlimDataBatchOperationKind.ListCallback ||
+            (operation.Kind == SlimDataBatchOperationKind.HttpAdmission &&
+             MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operation.Value)?.Action is
+                HttpAdmissionAction.Release or HttpAdmissionAction.Response or HttpAdmissionAction.Callback or HttpAdmissionAction.ReturnUnsent or HttpAdmissionAction.Configure) ||
             (operation.Kind == SlimDataBatchOperationKind.FileAdmission &&
              MemoryPackPayload.Deserialize<FileAdmissionMutation>(operation.Value)?.Action == FileAdmissionAction.CommitQueue)));
 

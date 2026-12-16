@@ -264,6 +264,15 @@ public static class AsyncFunctionEndpoints
             !string.Equals(status, "error", StringComparison.OrdinalIgnoreCase))
             return Results.BadRequest("Status must be success or error.");
 
+        if (function.Admission?.Strict == true)
+        {
+            string? token = context.Request.Headers.TryGetValue("SlimFaas-Producer-Token", out var value)
+                ? value.ToString() : null;
+            bool applied = await context.RequestServices.GetRequiredService<HttpAdmission>()
+                .CompleteAsync(function.Deployment, elementId, statusCode, token, "Callback");
+            return applied ? Results.Ok() : Results.Conflict();
+        }
+
         var deadLetters = context.RequestServices.GetService<SlimFaas.DeadLetters.DeadLetterService>();
         if (deadLetters is not null)
         {

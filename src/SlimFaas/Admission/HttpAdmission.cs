@@ -1,0 +1,250 @@
+using SlimFaas.Database;
+using DotNext;
+using DotNext.Net.Cluster.Consensus.Raft;
+using Microsoft.Extensions.Options;
+using SlimData;
+using SlimData.Commands;
+using SlimFaas.Kubernetes;
+using SlimFaas.Options;
+
+namespace SlimFaas;
+
+internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmissionMutation? Reservation, int Error = 0);
+
+public sealed class HttpAdmission(AdmissionState state, IReplicasService replicas, IDatabaseService db,
+    ISupplier<SlimDataPayload> data, IRaftCluster cluster, IOptions<SlimFaasOptions> options, ILogger<HttpAdmission> logger)
+{
+    private long _nextWarning;
+    private static readonly DispatchLease Default = new(null, null, null);
+
+    internal string Address(PodInformation pod) => pod.EndpointUrl ??
+        SendClient.BuildPodTargetUrl(options.Value.BaseFunctionUrl, "", pod.Ip, pod.Ports!);
+
+    internal async Task<DispatchLease> EnterAsync(DeploymentInformation initial, CancellationToken token)
+    {
+        string name = initial.Deployment;
+        var sync = initial.Admission!.Sync;
+        var timeout = TimeSpan.FromSeconds(sync.MaxWaitSeconds ?? initial.Configuration.DefaultSync.HttpTimeout);
+        var load = state.Load(name);
+        long started = state.Clock.GetTimestamp();
+        bool waiting = false;
+        try
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                long version = state.Changed.Version;
+                var f = replicas.Deployments.FindFunction(name);
+                if (f?.Admission is null) return Reject(503);
+                if (f.EndpointReady)
+                {
+                    if (f.Admission.Sync.Mode == AdmissionMode.Default && f.Pods.Any(p => p.Ready == true)) return Default;
+                    if (f.Admission.Sync.Mode != AdmissionMode.Default)
+                    {
+                        var remaining = timeout - state.Clock.GetElapsedTime(started);
+                        if (remaining <= TimeSpan.Zero) return Reject(503);
+                        var lease = await TryStartAsync(f, load, remaining, waiting, token);
+                        if (lease is not null) return lease;
+                    }
+                }
+                if (!waiting)
+                {
+                    if (!load.TryWait(sync.MaxPendingPerGateway)) return Reject(429);
+                    waiting = true;
+                }
+                var left = timeout - state.Clock.GetElapsedTime(started);
+                if (left <= TimeSpan.Zero) return Reject(503);
+                await state.Changed.WaitForChangeAsync(version, TimeSpan.FromMilliseconds(Math.Min(100, left.TotalMilliseconds)), token);
+            }
+        }
+        finally
+        {
+            if (waiting)
+            {
+                load.StopWaiting();
+                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
+            }
+        }
+    }
+
+    private static DispatchLease Reject(int status)
+    {
+        AdmissionTelemetry.Rejections.Add(1, new KeyValuePair<string, object?>("status", status));
+        return new(null, null, null, status);
+    }
+
+    private async Task<DispatchLease?> TryStartAsync(DeploymentInformation f, FunctionLoad load,
+        TimeSpan remaining, bool waiting, CancellationToken token)
+    {
+        string name = f.Deployment;
+        var strict = f.Admission!.Strict;
+        var payload = strict ? data.Invoke() : default;
+        var budget = strict ? HttpAdmissionStore.Read(payload, name) : null;
+        if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.ConsensusToken.IsCancellationRequested))
+            return null;
+        var pod = load.TryStart(f, state, strict ? p => CanUse(payload, budget!, f, p, false) : null, waiting);
+        if (pod is null) return null;
+        string uid = AdmissionState.Identity(pod);
+        bool acquired = false;
+        HttpAdmissionMutation? claim = null;
+        try
+        {
+            if (state.Limit(f, pod, false, out var sample) == 0) return null;
+            if (strict)
+            {
+                claim = Request(f, pod, budget!, sample, HttpAdmissionAction.Acquire);
+                var operation = db.ExecuteHttpAdmissionAsync(claim);
+                try
+                {
+                    if (!(await operation.WaitAsync(remaining, state.Clock, token)).Applied) return null;
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+                {
+                    // Ordered SlimData delivery can commit after the caller has gone away.
+                    _ = ReleaseLateAsync(operation, claim);
+                    token.ThrowIfCancellationRequested();
+                    return Reject(503);
+                }
+            }
+            var latest = replicas.Deployments.FindFunction(name);
+            if (latest?.Pods.Any(p => AdmissionState.Ready(p) && AdmissionState.Identity(p) == uid) != true ||
+                state.Limit(latest, pod, false, out var current) == 0 ||
+                strict && (claim!.Term != cluster.AuditTrail.Term || cluster.ConsensusToken.IsCancellationRequested ||
+                    HttpAdmissionStore.Read(data.Invoke(), name)?.Revision != claim.Revision))
+            {
+                if (claim is not null) await ReleaseAsync(claim, false);
+                return null;
+            }
+            if (current is not null) AdmissionTelemetry.Age.Record(state.Now - current.TimestampMs);
+            var lease = new DispatchLease(Address(pod), uid, claim);
+            acquired = true;
+            return lease;
+        }
+        finally
+        {
+            if (!acquired) load.Finish(uid, waiting);
+            else if (waiting) load.Confirm();
+        }
+    }
+
+    private async Task ReleaseLateAsync(Task<SlimDataBatchOperationResult> operation, HttpAdmissionMutation claim)
+    {
+        try
+        {
+            if ((await operation).Applied) await ReleaseAsync(claim, false);
+        }
+        catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); }
+    }
+
+    internal async Task FinishAsync(string name, DispatchLease lease, bool uncertain)
+    {
+        if (lease.Uid is null) return;
+        state.Load(name).Finish(lease.Uid);
+        state.Changed.Pulse();
+        if (lease.Reservation is not null) await ReleaseAsync(lease.Reservation, uncertain);
+    }
+
+    private async Task ReleaseAsync(HttpAdmissionMutation claim, bool uncertain)
+    {
+        if (uncertain)
+        {
+            AdmissionTelemetry.Unexpected.Add(1);
+            logger.LogUncertainReservation(claim.Function, claim.Incarnation);
+        }
+        try
+        {
+            await db.ExecuteHttpAdmissionAsync(claim with
+            {
+                Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release
+            }).WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); }
+        state.Changed.Pulse();
+    }
+
+    private bool CanUse(SlimDataPayload payload, HttpBudget budget, DeploymentInformation f, PodInformation p, bool asyncPath)
+    {
+        var policy = budget.Pods.FirstOrDefault(b => b.Incarnation == AdmissionState.Identity(p));
+        return policy is not null && policy.Target == Proxy.RoutingTarget(p) && (asyncPath ? policy.Async : policy.Sync) &&
+            HttpAdmissionStore.Available(payload, f.Deployment, budget, policy, state.Clock.GetUtcNow().Ticks) > 0;
+    }
+
+    private HttpAdmissionMutation Request(DeploymentInformation f, PodInformation pod, HttpBudget budget,
+        PodSample? sample, HttpAdmissionAction action) => new()
+    {
+        Function = f.Deployment, Incarnation = AdmissionState.Identity(pod), Owner = state.Owner,
+        Id = Guid.NewGuid().ToString("N"), Term = budget.Term, Revision = budget.Revision, Action = action,
+        ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
+    };
+
+    internal void UpdateQueue(string function, QueueDispatchState snapshot) => state.UpdateQueue(function, snapshot);
+
+    internal async Task<IList<QueueData>> DequeueAsync(DeploymentInformation f, ISlimFaasQueue queue,
+        IReadOnlyList<QueueRunningReservation> running, int count)
+    {
+        bool strict = f.Admission!.Strict;
+        var payload = strict ? data.Invoke() : default;
+        var budget = strict ? HttpAdmissionStore.Read(payload, f.Deployment) : null;
+        if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.LeadershipToken.IsCancellationRequested)) return [];
+        foreach (var pod in f.Pods.Where(AdmissionState.Ready)
+                     .OrderBy(p => running.Count(r => r.ReservedIp == Proxy.RoutingTarget(p))))
+        {
+            string target = Proxy.RoutingTarget(pod);
+            int limit = state.Limit(f, pod, true, out var sample);
+            int available = Math.Min(Math.Min(count, 1024), limit - running.Count(r => r.ReservedIp == target));
+            if (available <= 0) continue;
+            if (sample is not null) AdmissionTelemetry.Age.Record(state.Now - sample.TimestampMs);
+            if (!strict)
+                return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
+            if (!CanUse(payload, budget!, f, pod, true)) continue;
+            var request = Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available };
+            var result = await db.ExecuteHttpAdmissionAsync(request);
+            if (!result.Applied || result.QueueItems is null) return [];
+            foreach (var item in result.QueueItems)
+                item.ProducerToken = StreamPublication.Token(f.Deployment, item.Id, item.TryNumber, request.Id);
+            return result.QueueItems;
+        }
+        return [];
+    }
+
+    internal async Task ReturnUnsentAsync(string function, QueueData item)
+    {
+        if (item.ProducerToken is null) return;
+        await db.ExecuteHttpAdmissionAsync(new()
+        {
+            Function = function, Id = item.Id, Action = HttpAdmissionAction.ReturnUnsent,
+            ProofHash = StreamPublication.HashText(item.ProducerToken)
+        });
+    }
+
+    internal string? AsyncAddress(DeploymentInformation original, string target)
+    {
+        var latest = replicas.Deployments.FindFunction(original.Deployment);
+        var selected = original.Pods.FirstOrDefault(p => Proxy.RoutingTarget(p) == target);
+        if (latest is null || selected is null || !latest.Pods.Any(p => AdmissionState.Ready(p) &&
+            AdmissionState.Identity(p) == AdmissionState.Identity(selected)) ||
+            latest.Admission?.Strict != original.Admission?.Strict ||
+            state.Limit(latest, selected, true, out _) == 0 ||
+            original.Admission!.Strict && cluster.LeadershipToken.IsCancellationRequested) return null;
+        return Address(selected);
+    }
+
+    internal async Task<bool> CompleteAsync(string function, string id, int status, string? token, string source)
+    {
+        var result = await db.ExecuteHttpAdmissionAsync(new()
+        {
+            Function = function, Id = id, Status = status, Source = source,
+            Action = source == "Callback" ? HttpAdmissionAction.Callback : HttpAdmissionAction.Response,
+            ProofHash = token is null ? null : StreamPublication.HashText(token)
+        });
+        if (result.Applied && token is null && source == "Callback")
+        {
+            long now = state.Now;
+            long next = Volatile.Read(ref _nextWarning);
+            if (now >= next && Interlocked.CompareExchange(ref _nextWarning, now + 60000, next) == next)
+                logger.LogLegacyCallback(function);
+        }
+        if (result.Applied) state.Changed.Pulse();
+        return result.Applied;
+    }
+}

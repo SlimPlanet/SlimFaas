@@ -1,0 +1,146 @@
+using System.Collections.Immutable;
+using SlimData.Commands;
+
+namespace SlimData.Tests;
+
+public sealed class HttpAdmissionTests
+{
+    private const long Now = 639000000000000000;
+    private static readonly HttpAdmissionMutation Policy = new()
+    {
+        Action = HttpAdmissionAction.Configure, Function = "worker", Term = 1, Revision = 1,
+        Maximum = 10, Pods = [new("10.0.0.1", "pod1", 7, true, true)]
+    };
+
+    private static SlimDataState Create() => new(
+        ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
+        ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty,
+        ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
+
+    private static SlimDataBatchOperationResult Apply(SlimDataState state, HttpAdmissionMutation m, long now = Now)
+    {
+        var command = MemoryPackPayload.Deserialize<HttpAdmissionMutation>(MemoryPackPayload.Serialize(m))!;
+        HttpAdmissionStore.Validate(command);
+        var result = new SlimDataBatchOperationResult();
+        HttpAdmissionStore.Apply(command, state, now, result);
+        return result;
+    }
+
+    private static HttpAdmissionMutation Claim(int i) => new()
+    {
+        Action = HttpAdmissionAction.Acquire, Function = "worker", Term = 1, Revision = 1,
+        Owner = $"gateway-{i % 3}", Id = $"request-{i}", Incarnation = "pod1"
+    };
+
+    private static async Task EnqueueAsync(SlimDataState state, string id = "job")
+    {
+        await SlimDataInterpreter.DoListLeftPushBatchAsync(new()
+        {
+            Items = [new() { Key = "Queue:worker", Identifier = id, NowTicks = Now, Value = new byte[] { 42 },
+                RetryTimeout = 10, Retries = [1], HttpStatusCodesWorthRetrying = [500, 504] }]
+        }, state);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Shared_budget_blocks_dequeue_without_consuming_an_attempt(bool batched, bool useRules)
+    {
+        var state = Create();
+        var policy = Policy with { Batched = batched };
+        Assert.True(Apply(state, policy).Applied);
+        await EnqueueAsync(state);
+        await EnqueueAsync(state, "job2");
+        for (int i = 0; i < 7; i++) Assert.True(Apply(state, Claim(i)).Applied);
+        Assert.False(Apply(state, Claim(7)).Applied);
+        var dequeue = Claim(8) with { Action = HttpAdmissionAction.Dequeue, Count = 2 };
+        Assert.False(Apply(state, dequeue).Applied);
+        Assert.All(state.Queues["Queue:worker"], e => Assert.Empty(e.RetryQueueElements));
+        Assert.True(Apply(state, policy with { Revision = 2, Pods = [new("10.0.0.1", "pod1", 7, false, !useRules)] }).Applied);
+        Assert.True(Apply(state, Claim(1) with { Action = HttpAdmissionAction.Release }).Applied);
+        Assert.False(Apply(state, Claim(1) with { Action = HttpAdmissionAction.Release }).Applied);
+        Assert.False(Apply(state, Claim(9) with { Revision = 2 }).Applied);
+        var result = Apply(state, dequeue with { Revision = 2 });
+        Assert.Equal(!useRules, result.Applied);
+        if (!useRules) Assert.Single(result.QueueItems!);
+        Assert.False(Apply(state, dequeue with { Revision = 2, Id = "next" }).Applied);
+        Assert.True(Apply(state, policy with { Revision = 3, Pods = [new("10.0.0.1", "pod1", 0, true, true)] }).Applied);
+        Assert.False(Apply(state, dequeue with { Revision = 3 }).Applied);
+        Assert.True(Apply(state, policy with { Revision = 4 }).Applied);
+        Assert.False(Apply(state, dequeue with { Revision = 4, ValidUntilTicks = Now }).Applied);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Lower_capacity_and_failover_fence_idle_and_uncertain_grants(bool batched)
+    {
+        var state = Create();
+        var policy = Policy with { Batched = batched };
+        Apply(state, policy);
+        Assert.True(Apply(state, Claim(0)).Applied);
+        Assert.True(Apply(state, Claim(0) with { Action = HttpAdmissionAction.Uncertain }).Applied);
+        Assert.Equal(batched ? 4 : 1, HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Slots.Count);
+        var snapshot = state.Capture();
+        state = new(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        Assert.True(Apply(state, policy with { Term = 2, Maximum = 1 }).Applied);
+        Assert.False(Apply(state, Claim(1)).Applied);
+        Assert.False(Apply(state, Claim(1) with { Term = 2 }).Applied);
+        Assert.False(Apply(state, Claim(0) with { Owner = "new", Action = HttpAdmissionAction.Release }).Applied);
+        Assert.True(Apply(state, policy with { Term = 2, Revision = 2, Maximum = 1, Retired = ["pod1"],
+            Pods = [new("10.0.0.1", "pod2", 7, true, true)] }).Applied);
+        Assert.True(Apply(state, Claim(2) with { Term = 2, Revision = 2, Incarnation = "pod2" }).Applied);
+        Assert.False(Apply(state, Claim(0) with { Action = HttpAdmissionAction.Release }).Applied);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Conditional_callback_survives_restart_and_rejects_stale_proofs(bool dlq, bool retry)
+    {
+        var state = Create();
+        if (dlq)
+            DeadLetterStateMachine.Apply(new()
+            {
+                Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now,
+                Policy = new() { Enabled = true, MaxLength = 100, MaxAgeSeconds = 600 }
+            }, state);
+        Apply(state, Policy);
+        await EnqueueAsync(state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Assert.True(Apply(state, pop).Applied);
+        var response = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 202,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        };
+        var callback = response with { Action = HttpAdmissionAction.Callback, Source = "Callback", Status = 200 };
+        Assert.False(Apply(state, callback with { ProofHash = null }).Applied);
+        Assert.True(Apply(state, response).Applied);
+        Assert.False(Apply(state, callback with { ProofHash = "" }).Applied);
+        long now = Now + TimeSpan.TicksPerSecond;
+        if (retry)
+        {
+            now += TimeSpan.FromSeconds(11).Ticks;
+            Assert.False(Apply(state, callback, now).Applied);
+            Assert.True(Apply(state, pop with { Id = "second" }, now).Applied);
+            response = response with { ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 1, "second")) };
+            Assert.True(Apply(state, response, now).Applied);
+        }
+        var snapshot = state.Capture();
+        state = new(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        Apply(state, Policy with { Term = 2 }, now);
+        if (retry)
+        {
+            Assert.False(Apply(state, callback, now).Applied);
+            Assert.False(Apply(state, callback with { ProofHash = null }, now).Applied);
+        }
+        Assert.True(Apply(state, callback with { ProofHash = retry ? response.ProofHash : null }, now).Applied);
+        Assert.False(Apply(state, callback with { ProofHash = response.ProofHash }, now).Applied);
+        Assert.Empty(state.Queues["Queue:worker"]);
+    }
+}

@@ -453,7 +453,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
         return builder.ToString();
     }
 
-    private static string BuildPodTargetUrl(string functionUrl, string pathAndQuery, string ip, IList<int> ports)
+    internal static string BuildPodTargetUrl(string functionUrl, string pathAndQuery, string ip, IList<int> ports)
     {
         string url = CombinePaths(functionUrl.Replace("{pod_ip}", ip, StringComparison.Ordinal), pathAndQuery);
         if (ports is { Count: > 0 })
