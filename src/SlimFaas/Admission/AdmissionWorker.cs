@@ -18,9 +18,10 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
 {
     internal const string ClientName = "AdmissionPeer";
 
-    internal static HttpMessageHandler CreateHandler()
+    internal static HttpMessageHandler CreateHandler(TimeSpan? poolLifetime = null)
     {
         var sockets = InternalHttpClientHandler.CreateForClusterPeers(allowUnsecureSsl: false);
+        if (poolLifetime is { } lifetime) sockets.PooledConnectionLifetime = lifetime;
         sockets.AllowAutoRedirect = false;
         sockets.UseCookies = false;
         return new H2cNegotiationHandler(new H2cProtocolCache()) { InnerHandler = sockets };
@@ -41,6 +42,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
     }
 
     private readonly AdmissionReporter _reporter = new();
+    private readonly AdmissionPeerRoute _route = new(state.Clock);
     private long _term;
     private long? _leaderSince;
     private DeploymentsInformations? _inventory;
@@ -140,7 +142,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         var peers = snapshot.SlimFaas.Pods;
         var name = leader.FindLeader(peers);
         var pod = peers.FirstOrDefault(p => p.Name == name);
-        if (pod is null || SlimFaasPeerEndpoint.Resolve(pod, options.Value, ns.CurrentNamespace, preferH2c: true) is not { } endpoint) return 250;
+        if (pod is null || _route.Resolve(pod, options.Value, ns.CurrentNamespace) is not { } endpoint) return 250;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(1000);
         using var client = clients.CreateClient(ClientName);
@@ -149,7 +151,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(report, AdmissionJson.Default.AdmissionReport);
         AdmissionTelemetry.PeerRequests.Add(1);
         AdmissionTelemetry.PeerBytes.Add(body.Length);
-        var bytes = await PostAsync(client, endpoint, body, timeout.Token);
+        var bytes = await _route.PostAsync(client, endpoint, body, timeout.Token);
         AdmissionTelemetry.PeerBytes.Add(bytes.Length);
         var result = JsonSerializer.Deserialize(bytes, AdmissionJson.Default.AdmissionSnapshot);
         if (result?.Term != term || term != cluster.AuditTrail.Term || result.Ack != report.Sequence ||

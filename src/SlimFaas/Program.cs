@@ -362,7 +362,7 @@ serviceCollectionSlimFaas.AddSingleton<ScalingSimulationService>();
 serviceCollectionSlimFaas.AddSingleton<ScalingLeaderClient>();
 serviceCollectionSlimFaas.AddSingleton<IScalingLeaderClient>(sp => sp.GetRequiredService<ScalingLeaderClient>());
 serviceCollectionSlimFaas.AddHttpClient(AdmissionWorker.ClientName)
-    .ConfigurePrimaryHttpMessageHandler(AdmissionWorker.CreateHandler);
+    .ConfigurePrimaryHttpMessageHandler(static () => AdmissionWorker.CreateHandler());
 serviceCollectionSlimFaas.AddHttpClient(ScalingLeaderClient.HttpClientName)
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
 serviceCollectionSlimFaas.AddHttpClient("ActivitySync")

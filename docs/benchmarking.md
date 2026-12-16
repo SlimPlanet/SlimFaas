@@ -141,6 +141,8 @@ The blocked-pod probe polls 100 or 200 pods from 128 Local waiters for ten round
 
 The sibling probe applies an ordered run of 1,000 or 2,000 strict HTTP successes with an equal number of protected timeouts on a queue with a disabled DLQ policy. It compares one contiguous run with groups of at most 128. It sums visits, elapsed time and allocations over the complete drain and requires zero visits to unchanged protected deadlines in both layouts. It times the interpreter including budget decode, mutation and publication. After each run it verifies the individual replies, queue, remaining slots and pending contracts. The fixture, command encoding, verification, replication and network are outside the measurement.
 
+The same command reports a separate `reservations` row for each quarantine size. It submits 32 filtered proposals to one pod with one available slot. The first must reserve the ready item and the other 31 must be refused. A control scan verifies the expiry counter against every quarantined item before timing. Each measured round includes budget decoding and the accepted commit. It must visit zero expired items. Serialized budget size still affects time and allocation.
+
 The leader probe runs the budget read and configuration comparison for 100 and 200 pods with ten slots per pod. It compares fresh decoding, repeated reads of a shared view and alternating committed values with different owners at the same policy revision. Every pass checks the owner and requires zero configuration proposals. The output includes allocations and elapsed microseconds per pass.
 
 The saturated follower probe holds ten claims per pod on peers. All selections must reject before consensus. It runs the original per-pod lookup (`legacy`), a fresh decode per selection (`decode`) and repeated polls of the same committed value (`shared`). A single-reader control (`changed`) alternates two slot owners at the same policy revision and checks each decoded owner. After warmup, the blocks run in forward and reverse order. One and eight callers report p50 and p99 microseconds including contention and allocated bytes per selection.
@@ -152,6 +154,8 @@ stream per reporter with the same deltas and adaptive delays. The example
 divides only those delays by ten. Each reporter measures connection setup
 through its first valid ACK separately. Warm percentiles exclude these
 first pages. The probe checks the server protocol and connection reuse.
+It reports `poolLifetime` as `infinite` to keep one connection per reporter
+even for long runs. Production keeps its two-minute pool lifetime.
 Wire bytes count Kestrel transport reads and writes including discovery,
 headers and framing. They exclude TCP/IP overhead. CPU and allocations
 cover both ends in the same process. The sample probe runs in memory and checks cursor progress and

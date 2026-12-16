@@ -99,7 +99,7 @@ internal static class AdmissionPeerProbe
             requests != (duplex ? 2 : 2 * rounds)) throw new InvalidDataException("Unexpected protocol or pool reuse.");
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            transport, negotiated, pooledConnections = connections.Count, rounds, divisor, requests,
+            transport, negotiated, pooledConnections = connections.Count, poolLifetime = "infinite", rounds, divisor, requests,
             messages = rounds * 2, payload = observations.Sum(x => x.Bytes), wireBytes = wire.Read + wire.Written,
             elapsed, cpuMs, allocated, rss = process.WorkingSet64,
             coldMs = observations.Select(x => x.Latency[0]).ToArray(),
@@ -111,7 +111,7 @@ internal static class AdmissionPeerProbe
 
         async Task<(long Bytes, List<double> Latency)> FollowerAsync(string node)
         {
-            using var handler = AdmissionWorker.CreateHandler();
+            using var handler = AdmissionWorker.CreateHandler(Timeout.InfiniteTimeSpan);
             using var client = new HttpClient(handler, disposeHandler: false);
             var follower = new AdmissionState();
             var history = new HistoryHttpMemoryService();
@@ -384,7 +384,65 @@ internal static class AdmissionPeerProbe
                 allocatedBytesPerSuccess = bytes / (rounds * count)
             }));
         }
+        MeasureReservations(count, rounds);
         return 0;
+    }
+
+    private static void MeasureReservations(int count, int rounds)
+    {
+        const long now = 639000000000000000;
+        const long start = now - TimeSpan.TicksPerSecond;
+        const string key = "Queue:worker";
+        var fixture = new SlimDataState(ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
+            ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty, ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
+        var budget = new HttpBudget();
+        var queue = IndexedQueue.Empty;
+        for (int i = 0; i < count; i++)
+        {
+            var item = new QueueElement(default, $"job-{i}", start, 1, [], [new(start, "old", reservedIp: "pod")], []);
+            queue = queue.Set(item).Protect(item.Id);
+            budget.Awaiting.Add(item.Id, "filtered:" + HttpAdmissionStore.Proof("worker", item));
+        }
+        int visits = 0;
+        queue = queue.Set(new QueueElement(default, "ready", now, 1, [], [], [])).ObserveExpiryVisits(() => visits++);
+        if (queue.Expired(now).Count() != count || visits != count)
+            throw new InvalidOperationException("Expiry observer missed the protected fixture.");
+        fixture.SetQueue(key, queue);
+        HttpAdmissionStore.Save(fixture, "worker", budget);
+        var proposals = Enumerable.Range(0, 32).Select(i => new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.DequeueFiltered, Function = "worker", Term = 1, Id = $"new-{i}",
+            Maximum = 2, Pods = [new("pod", "uid", 1, false, true)]
+        }).ToArray();
+        long bytes = 0;
+        double us = 0;
+        int accepted = 0;
+        for (int round = -2; round < rounds; round++)
+        {
+            var state = fixture.Fork();
+            visits = accepted = 0;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            long begin = Stopwatch.GetTimestamp();
+            foreach (var proposal in proposals)
+            {
+                var result = new SlimDataBatchOperationResult();
+                HttpAdmissionStore.Apply(proposal, state, now, result);
+                if (result.Applied) accepted++;
+            }
+            if (round >= 0)
+            {
+                us += Stopwatch.GetElapsedTime(begin).TotalMicroseconds;
+                bytes += GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            if (accepted != 1 || Volatile.Read(ref visits) != 0 || state.Queue(key).QuarantinedCount(now) != count ||
+                state.Queue(key).Transaction(proposals[0].Id).Single().Id != "ready")
+                throw new InvalidOperationException("Unexpected filtered reservation or protected expiry scan.");
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            reservations = count, rounds, proposals = proposals.Length, accepted, refused = proposals.Length - accepted,
+            expiryVisits = visits, microsecondsPerRound = us / rounds, allocatedBytesPerRound = bytes / rounds
+        }));
     }
 
     private static int MeasureBlocked(int pods, int rounds)

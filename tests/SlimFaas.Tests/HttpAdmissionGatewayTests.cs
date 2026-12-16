@@ -482,10 +482,12 @@ public sealed class HttpAdmissionGatewayTests
         var follower = new AdmissionState();
         var history = new HistoryHttpMemoryService();
         long term = 1;
+        var clock = new ManualClock();
+        var route = new AdmissionPeerRoute(clock);
         async Task Post(Uri endpoint)
         {
             var report = reporter.Next(follower, history, self.Name, term, self.Uid);
-            byte[] bytes = await AdmissionWorker.PostAsync(client, endpoint,
+            byte[] bytes = await route.PostAsync(client, endpoint,
                 JsonSerializer.SerializeToUtf8Bytes(report, AdmissionJson.Default.AdmissionReport), limit.Token);
             var ack = JsonSerializer.Deserialize(bytes, AdmissionJson.Default.AdmissionSnapshot)!;
             Assert.Equal(term, ack.Term);
@@ -502,9 +504,29 @@ public sealed class HttpAdmissionGatewayTests
             await Post(endpoint);
             term++;
         }
+        using var closed = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+        closed.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        int unavailable = ((IPEndPoint)closed.LocalEndPoint!).Port;
+        var advertised = self with { Ports = [3262, legacy.Port, unavailable] };
+        options.H2cPorts = [unavailable];
+        var preferred = route.Resolve(advertised, options, "default")!;
+        Assert.Equal(unavailable, preferred.Port);
+        await Assert.ThrowsAsync<HttpRequestException>(() => Post(preferred));
+        Assert.Equal(7, requests.Count);
+        options.PrivatePort = unavailable;
+        Assert.Equal(preferred, route.Resolve(advertised, options, "default"));
+        options.PrivatePort = null;
+        Assert.Equal(h2, route.Resolve(self, new SlimFaasOptions { H2cPorts = [h2.Port], BaseSlimDataUrl = options.BaseSlimDataUrl }, "default"));
+        reporter.Reset();
+        gateway.Cluster.SetupGet(c => c.AuditTrail.Term).Returns(term);
+        var fallback = route.Resolve(advertised, options, "default")!;
+        Assert.Equal(legacy, fallback);
+        await Post(fallback);
+        clock.Elapsed += 30 * clock.TimestampFrequency;
+        Assert.Equal(preferred, route.Resolve(advertised, options, "default"));
         master.SetupGet(m => m.IsMaster).Returns(false);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await Assert.ThrowsAsync<HttpRequestException>(() => Post(h2))).StatusCode);
-        Assert.Equal(8, requests.Count);
+        Assert.Equal(9, requests.Count);
         foreach (var group in requests.GroupBy(x => x.Port))
         {
             Assert.Single(group.Select(x => x.Connection).Distinct());

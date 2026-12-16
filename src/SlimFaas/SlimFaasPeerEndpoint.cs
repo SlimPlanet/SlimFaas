@@ -29,3 +29,34 @@ internal static class SlimFaasPeerEndpoint
             ? endpoint : null;
     }
 }
+
+// Owned by the serial admission reporter. A failed POST is never retried here.
+// Only the next report can use a different advertised application listener.
+internal sealed class AdmissionPeerRoute(TimeProvider clock)
+{
+    private Uri? _failed;
+    private long _failedAt;
+
+    internal Uri? Resolve(PodInformation pod, SlimFaasOptions options, string ns)
+    {
+        var preferred = SlimFaasPeerEndpoint.Resolve(pod, options, ns, preferH2c: true);
+        return preferred is not null && preferred == _failed && clock.GetElapsedTime(_failedAt) < TimeSpan.FromSeconds(30)
+            ? SlimFaasPeerEndpoint.Resolve(pod, options, ns)
+            : preferred;
+    }
+
+    internal async Task<byte[]> PostAsync(HttpClient client, Uri endpoint, byte[] body, CancellationToken token)
+    {
+        try
+        {
+            return await AdmissionWorker.PostAsync(client, endpoint, body, token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError }
+            or OperationCanceledException)
+        {
+            _failed = endpoint;
+            _failedAt = clock.GetTimestamp();
+            throw;
+        }
+    }
+}
