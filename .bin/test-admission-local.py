@@ -92,6 +92,9 @@ class AdmissionCluster(Campaign):
         for status in (401, 429):
             body = read(30122, PATH + f"/tour/events?status={status}", "-i")
             assert f"HTTP/1.1 {status}".encode() in body and b"retry-after: 3" in body.lower(), body
+        # Bring every follower up to date before applying a one-waiter limit.
+        for port in range(30121, 30124):
+            assert read(port, PATH + "/tour/events?delay=1") == EVENTS
         streams = []
         try:
             for index in range(9):

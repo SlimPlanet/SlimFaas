@@ -97,6 +97,8 @@ internal static class BenchmarkCli
     public static void PrintUsage() => Console.WriteLine(
         """
         SlimFaas.Benchmarks:
+          queue-drain --mode Default|Strict|StrictBatched [--messages 1000] [--concurrency 32]
+                      [--dlq false] [--deferred false] [--timeout 60]
           admission --scenario warm|mixed [--node-urls <urls>] [--function fibonacci2]
                     [--messages 200] [--concurrency 16] [--output artifacts/admission]
           features --scenario streams|jobs|ws-sync|ws-async|ws-events --receipts <directory>
