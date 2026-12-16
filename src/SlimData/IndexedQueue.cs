@@ -19,8 +19,19 @@ internal sealed class IndexedQueue
         Comparer<(long At, string Id)>.Create(static (x, y) => x.At == y.At
             ? string.CompareOrdinal(x.Id, y.Id) : x.At.CompareTo(y.At)));
     private ImmutableSortedSet<(long At, long Ordinal)> _retries = [];
-    private ImmutableDictionary<string, int> _transactions = ImmutableDictionary<string, int>.Empty;
-    private ImmutableDictionary<string, int> _pods = ImmutableDictionary<string, int>.Empty;
+    private ImmutableDictionary<string, ImmutableSortedSet<long>> _transactions =
+        ImmutableDictionary<string, ImmutableSortedSet<long>>.Empty;
+    private ImmutableDictionary<string, ImmutableSortedSet<(long At, long Ordinal)>> _podTimeouts =
+        ImmutableDictionary<string, ImmutableSortedSet<(long At, long Ordinal)>>.Empty;
+    private Action? _onExpiryVisit;
+
+    // Instrument only the isolated probe's snapshot and its descendants.
+    internal IndexedQueue ObserveExpiryVisits(Action observer)
+    {
+        var copy = (IndexedQueue)MemberwiseClone();
+        copy._onExpiryVisit = observer;
+        return copy;
+    }
     private long _next;
     private long _promotedThrough = long.MinValue;
     internal long Bytes { get; private set; }
@@ -34,6 +45,7 @@ internal sealed class IndexedQueue
         foreach (var (at, i) in includeProtected ? _timeouts : _sweepable ?? _timeouts)
         {
             if (at > now) yield break;
+            _onExpiryVisit?.Invoke();
             yield return _items[i];
         }
     }
@@ -96,12 +108,27 @@ internal sealed class IndexedQueue
 
     internal QueueElement? Find(string id) => _ids.TryGetValue(id, out long i) ? _items[i] : null;
     internal bool HasTransaction(string id) => _transactions.ContainsKey(id);
+    internal IEnumerable<QueueElement> Transaction(string id) =>
+        _transactions.TryGetValue(id, out var positions) ? positions.Select(i => _items[i]) : [];
+
+    internal IEnumerable<QueueElement> RunningItems(long now)
+    {
+        if (!HasExpired(now)) return Active;
+        int count = Running(now);
+        // Keep reservation order identical to FIFO even for different timeouts.
+        return Enumerable.Range(_timeouts.Count - count, count).Select(i => _timeouts[i].Ordinal)
+            .Order().Select(i => _items[i]);
+    }
+
     internal int Running(long now, string? pod = null)
     {
-        int count = pod is null ? _active.Count : _pods.GetValueOrDefault(pod);
-        foreach (var item in Expired(now))
-            if (pod is null || item.GetLastReservedIp() == pod) count--;
-        return count;
+        // The upper bound includes all ties at now. A backwards clock is a
+        // new rank lookup, without promoting or removing any deadlines.
+        var deadlines = pod is null ? _timeouts : _podTimeouts.GetValueOrDefault(pod);
+        if (deadlines is null || deadlines.IsEmpty || deadlines.Max.At <= now) return 0;
+        if (deadlines.Min.At > now) return deadlines.Count;
+        int index = deadlines.IndexOf((now, long.MaxValue));
+        return deadlines.Count - (index < 0 ? ~index : index + 1);
     }
 
     internal (int Available, int Waiting) Counts(long now, HttpBudget? protectedBudget = null)
@@ -115,7 +142,7 @@ internal sealed class IndexedQueue
         if (now < _promotedThrough)
             foreach (long i in _ready)
                 if (_items[i].IsWaitingForRetry(now)) { available--; waiting++; }
-        foreach (var item in Expired(now))
+        foreach (var item in Expired(now, includeProtected: protectedBudget is null))
         {
             if (HttpAdmissionStore.PendingReturn(protectedBudget, item.Id)) continue;
             var state = item.GetState(now);
@@ -176,12 +203,6 @@ internal sealed class IndexedQueue
         return copy;
     }
 
-    private static void CountKey(ref ImmutableDictionary<string, int> index, string key, bool add)
-    {
-        int count = index.GetValueOrDefault(key) + (add ? 1 : -1);
-        index = count == 0 ? index.Remove(key) : index.SetItem(key, count);
-    }
-
     private void Index(long i, QueueElement item, bool add)
     {
         Bytes += add ? item.Value.Length : -item.Value.Length;
@@ -192,13 +213,19 @@ internal sealed class IndexedQueue
             return;
         }
         var last = item.RetryQueueElements[^1];
-        CountKey(ref _transactions, last.IdTransaction, add);
+        var positions = _transactions.GetValueOrDefault(last.IdTransaction) ?? [];
+        positions = add ? positions.Add(i) : positions.Remove(i);
+        _transactions = positions.IsEmpty ? _transactions.Remove(last.IdTransaction) :
+            _transactions.SetItem(last.IdTransaction, positions);
         if (last.EndTimeStamp == 0)
         {
-            CountKey(ref _pods, item.GetLastReservedIp(), add);
             _active = add ? _active.Add(i) : _active.Remove(i);
             var timeout = (last.StartTimeStamp + item.HttpTimeoutTicks, i);
             _timeouts = add ? _timeouts.Add(timeout) : _timeouts.Remove(timeout);
+            string target = item.GetLastReservedIp();
+            var deadlines = _podTimeouts.GetValueOrDefault(target) ?? [];
+            deadlines = add ? deadlines.Add(timeout) : deadlines.Remove(timeout);
+            _podTimeouts = deadlines.IsEmpty ? _podTimeouts.Remove(target) : _podTimeouts.SetItem(target, deadlines);
             if (_sweepable is not null)
             {
                 if (!add) _protected = _protected.Remove((timeout.Item1, item.Id));

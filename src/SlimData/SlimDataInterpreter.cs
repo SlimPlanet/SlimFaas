@@ -944,10 +944,8 @@ public static class SlimDataInterpreter
         SlimDataBatchOperation operation,
         SlimDataState state)
     {
-        return state.Queue(operation.Key).Active.AsValueEnumerable()
-            .Where(item =>
-                item.IsRunning(operation.NowTicks) &&
-                item.RetryQueueElements[^1].IdTransaction == operation.TransactionId)
+        return state.Queue(operation.Key).Transaction(operation.TransactionId).AsValueEnumerable()
+            .Where(item => item.IsRunning(operation.NowTicks))
             .Select(static item => new QueueData(
                 item.Id,
                 GetQueueValueBuffer(item.Value),

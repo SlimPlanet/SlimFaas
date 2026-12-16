@@ -60,7 +60,7 @@ the run. Producer replay still returns the individual cached results.
 
 Within a completion run, the interpreter indexes transport proofs once, applies each response against the staged budget and compacts released slots once at the end. Managed sweeps use that same budget and prune proofs only for the attempts that transition. A protected timeout remains outside the dispatchable count. Ordinary pops remove the callback proof when a timeout closes the job without a retry.
 
-The queue indexes protected returns by deadline and element ID. With DLQ capture disabled, sweeps use a separate set of unprotected deadlines across producer batches. A filtered 202 or late transport settlement immediately restores the deadline to that set. Quarantine pages seek past the last deadline and ID. The gauge uses the index count without computing delivery proofs. Snapshot restore rebuilds both sets from existing queue attempts and admission contracts.
+The queue indexes protected returns by deadline and element ID. With DLQ capture disabled, sweeps use a separate set of unprotected deadlines across producer batches. A filtered 202 or late transport settlement immediately restores the deadline to that set. Quarantine pages seek past the last deadline and ID. The gauge uses the index count without computing delivery proofs. Running capacity uses the rank of the last elapsed deadline across the queue and per target, including ties. An index of queue positions by transaction returns the selected batch in FIFO order. Snapshot restore rebuilds these indexes from existing queue attempts and admission contracts.
 
 Each queue has a persistent ordered map of FIFO positions, an ID index,
 ordered ready positions, retry and timeout deadlines, current transaction

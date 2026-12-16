@@ -75,6 +75,49 @@ public sealed class HttpAdmissionTests
         Assert.True(Apply(state, callback, late + 1).Applied);
     }
 
+    [Theory]
+    [InlineData(1000)]
+    [InlineData(2000)]
+    public void Filtered_capacity_skips_quarantined_deadlines_on_success_and_refusal(int count)
+    {
+        var state = Create();
+        var queue = IndexedQueue.Empty;
+        var budget = new HttpBudget();
+        const long start = Now - TimeSpan.TicksPerSecond;
+        for (int i = 0; i < count; i++)
+        {
+            var item = new QueueElement(default, $"old-{i}", start, 1, [], [new(start, "old", reservedIp: "pod")], []);
+            queue = queue.Set(item).Protect(item.Id);
+            budget.Awaiting.Add(item.Id, "filtered:" + HttpAdmissionStore.Proof("worker", item));
+        }
+        int visits = 0;
+        queue = queue.Set(new QueueElement(default, "first", Now, 3, [], [], []))
+            .Set(new QueueElement(default, "second", Now, 1, [], [], [])).ObserveExpiryVisits(() => visits++);
+        Assert.Equal(count, queue.Expired(Now).Count());
+        Assert.Equal(count, visits);
+        visits = 0;
+        state.SetQueue("Queue:worker", queue);
+        HttpAdmissionStore.Save(state, "worker", budget);
+        var proposal = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.DequeueFiltered, Function = "worker", Term = 1, Maximum = 2,
+            Pods = [new("pod", "uid", 1, false, true)]
+        };
+        for (int i = 0; i < 32; i++)
+            Assert.Equal(i == 0, Apply(state, proposal with { Id = $"pop-{i}" }).Applied);
+        Assert.True(Apply(state, proposal with { Id = "other", Pods = [new("other", "B", 1, false, true)] }).Applied);
+        queue = state.Queue("Queue:worker");
+        Assert.Equal(2, queue.Running(Now));
+        Assert.Equal(1, queue.Running(Now, "pod"));
+        Assert.Equal(0, queue.Running(Now + TimeSpan.TicksPerSecond, "other"));
+        Assert.Equal(1, queue.Running(Now + TimeSpan.TicksPerSecond));
+        Assert.Equal(count + 1, queue.Running(Now - 1, "pod"));
+        Assert.Equal(count + 2, queue.Running(Now - 1));
+        Assert.Equal(["first", "second"], queue.RunningItems(Now).Select(item => item.Id));
+        Assert.Equal(count, queue.QuarantinedCount(Now));
+        Assert.Equal(0, visits);
+    }
+
     private static HttpAdmissionMutation Claim(int i) => new()
     {
         Action = HttpAdmissionAction.Acquire, Function = "worker", Term = 1, Revision = 1,

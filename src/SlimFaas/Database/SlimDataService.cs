@@ -822,8 +822,8 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         if (queue.Count == 0) return QueueDispatchState.Empty;
         var (available, waiting) = queue.Counts(now, ProtectedBudget(data, key, now, services));
         List<QueueRunningReservation> reservations = [];
-        foreach (var item in queue.Active)
-            if (item.IsRunning(now)) reservations.Add(new(item.Id, item.GetLastReservedIp()));
+        foreach (var item in queue.RunningItems(now))
+            reservations.Add(new(item.Id, item.GetLastReservedIp()));
         return new(available, reservations.Count, waiting, reservations);
     }
 
