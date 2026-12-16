@@ -41,6 +41,43 @@ public sealed class FileAdmissionTests
     private static FileAdmissionResult Apply(SlimDataState state, FileAdmissionMutation mutation, long? now = null) =>
         FileAdmissionStore.Apply(mutation, state, now ?? Now);
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Late_success_cannot_retire_the_offload_needed_by_a_504_retry(bool batched)
+    {
+        var state = Create();
+        Apply(state, Begin());
+        var commit = Commit();
+        commit.HttpStatusRetries = [504];
+        Assert.True(Apply(state, commit).Applied);
+        var config = new HttpAdmissionMutation
+        {
+            Function = "billing", Maximum = 1, Pods = [new("replica", "uid", 1, true, true)],
+            Term = 1, Revision = 1, Batched = batched
+        };
+        HttpAdmissionStore.Apply(config, state, Now, new());
+        var pop = config with { Action = HttpAdmissionAction.Dequeue, Id = "first", Incarnation = "uid" };
+        HttpAdmissionStore.Apply(pop, state, Now, new());
+        long late = Now + 32 * TimeSpan.TicksPerSecond;
+        var settled = new SlimDataBatchOperationResult();
+        HttpAdmissionStore.Apply(new()
+        {
+            Action = HttpAdmissionAction.Response, Id = "delivery", Status = 200, Function = "billing",
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("billing", "delivery", 0, "first"))
+        }, state, late, settled);
+        Assert.True(settled.Applied);
+        Assert.Null(settled.ElementId);
+        Assert.False(Apply(state, Maintenance(FileAdmissionAction.Retire), late).Applied);
+        var retry = new SlimDataBatchOperationResult();
+        HttpAdmissionStore.Apply(pop with { Id = "second" }, state, late, retry);
+        var delivery = Assert.Single(retry.QueueItems!);
+        Assert.Equal(1, delivery.TryNumber);
+        Assert.Equal(commit.Value, delivery.Data);
+        Assert.Equal(commit.Metadata, state.KeyValues[commit.MetadataKey].ToArray());
+        Assert.True(FileAdmissionStore.IsReferenced(state.CapturePayload(), Entry(state), late));
+    }
+
     [Fact]
     public void Pending_pin_is_durable_before_any_metadata_or_queue_publication()
     {

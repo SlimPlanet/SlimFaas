@@ -272,7 +272,7 @@ internal static class FeatureRunner
         string[] missing = expected.SelectMany(id => receivers.Select(function => (id, function)))
             .Where(pair => !starts.Contains(pair) || !ends.Contains(pair))
             .Select(pair => pair.id + ":" + pair.function).ToArray();
-        string[] duplicates = rows.GroupBy(row => (row.Id, row.Function, row.Event))
+        string[] duplicates = delivered.Concat(completed).GroupBy(row => (row.Id, row.Function, row.Event))
             .Where(group => group.Count() > 1).Select(group => group.Key.ToString()).ToArray();
         return new FeatureReceipts(delivered, completed, missing, duplicates, corrupt);
     }

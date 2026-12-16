@@ -24,11 +24,14 @@ internal static class QueueDrainProbe
         int timeout = args.GetInt("timeout", 60, 1, 3600);
         if (mode is not ("Default" or "Strict" or "StrictBatched"))
             throw new ArgumentException("Expected Default, Strict or StrictBatched.");
-        Replay(128, width, mode, dlq, deferred, timeout, false);
-        return Replay(count, width, mode, dlq, deferred, timeout, true);
+        bool grants = bool.Parse(args.Get("grants", "false"));
+        if (grants && (mode == "Default" || dlq || deferred))
+            throw new ArgumentException("Grant replay requires a strict mode with no queue options.");
+        Replay(128, width, mode, dlq, deferred, timeout, false, grants);
+        return Replay(count, width, mode, dlq, deferred, timeout, true, grants);
     }
 
-    private static int Replay(int count, int width, string mode, bool dlq, bool deferred, int timeout, bool publish)
+    private static int Replay(int count, int width, string mode, bool dlq, bool deferred, int timeout, bool publish, bool grants)
     {
         var state = new SlimDataState(ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
             ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty, ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
@@ -39,7 +42,7 @@ internal static class QueueDrainProbe
                 Policy = new() { Enabled = true, MaxLength = 10000, MaxAgeSeconds = 600 }
             }, state);
         string[] ids = Enumerable.Range(0, count).Select(i => i.ToString(CultureInfo.InvariantCulture)).ToArray();
-        SlimDataInterpreter.DoListLeftPushBatchAsync(new()
+        if (!grants) SlimDataInterpreter.DoListLeftPushBatchAsync(new()
         {
             Items = ids.Select((id, i) => new ListLeftPushBatchCommand.BatchItem
             {
@@ -99,6 +102,21 @@ internal static class QueueDrainProbe
         while (completed < count && Stopwatch.GetElapsedTime(started).TotalSeconds < timeout)
         {
             long cycle = Stopwatch.GetTimestamp();
+#if !LEGACY_QUEUE
+            if (grants)
+            {
+                var claims = ids.Skip(completed).Take(width).Select(id => new HttpAdmissionMutation
+                {
+                    Function = "probe", Term = 1, Revision = 1, Incarnation = "uid", Owner = "gateway", Id = id,
+                    Action = HttpAdmissionAction.Acquire
+                }).ToArray();
+                Apply(claims.Select(Command).ToArray());
+                Apply(claims.Select(c => Command(c with { Action = HttpAdmissionAction.Release })).ToArray());
+                completed += claims.Length;
+                times.Add(Stopwatch.GetElapsedTime(cycle).TotalMilliseconds);
+                continue;
+            }
+#endif
             string tx = $"pop-{completed}";
             SlimDataBatchOperation pop = new()
             {
@@ -152,12 +170,15 @@ internal static class QueueDrainProbe
         double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
         allocated = GC.GetTotalAllocatedBytes(true) - allocated;
         var cpuTime = process.TotalProcessorTime - cpu;
-        bool drained = completed == count && ledger.All(x => x) && state.Queues[Key].IsEmpty;
+        bool drained = completed == count && (grants || ledger.All(x => x) && state.Queues[Key].IsEmpty);
+#if !LEGACY_QUEUE
+        if (grants) drained &= HttpAdmissionStore.Read(state.CapturePayload(), "probe")!.Slots.All(slot => slot.Id.Length == 0);
+#endif
         times.Sort();
         double Quantile(double q) => times[(int)Math.Ceiling(q * times.Count) - 1];
         if (publish) Console.WriteLine(JsonSerializer.Serialize(new
         {
-            mode, dlq, deferred, count, width, completed, drained, elapsed, cpuMs = cpuTime.TotalMilliseconds,
+            mode, dlq, deferred, grants, count, width, completed, drained, elapsed, cpuMs = cpuTime.TotalMilliseconds,
             bytesPerMessage = allocated / Math.Max(1, completed), perSecond = completed / elapsed,
             peakRss = process.PeakWorkingSet64, batches = sequence - offset, operations,
             cycleP95 = Quantile(.95), cycleP99 = Quantile(.99),

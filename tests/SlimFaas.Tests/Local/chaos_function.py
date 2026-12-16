@@ -15,6 +15,7 @@ from pathlib import Path
 import threading
 import time
 import uuid
+from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.parse import parse_qs, urlsplit
 
@@ -138,9 +139,19 @@ def handler(journal, repair):
                 headers = {"SlimFaas-Producer-Token": token} if token else {}
                 request = Request(callback + "/" + receipt["element_id"] + "/success",
                                   method="POST", data=b"", headers=headers)
-                time.sleep(.1)
-                with journal.http.open(request, timeout=30) as reply:
-                    status = reply.status
+                # The worker may still be committing the original 202. Only
+                # retry a rejected callback and keep its exact attempt proof.
+                for retry in range(10):
+                    time.sleep(.1)
+                    try:
+                        with journal.http.open(request, timeout=30) as reply:
+                            status = reply.status
+                        break
+                    except HTTPError as error:
+                        error.close()
+                        if error.code != 409 or retry == 9:
+                            raise
+                        journal.append(receipt | {"event": "callback-rejected", "status": 409})
                 journal.append(receipt | {"event": "completed", "status": status})
                 return
             receipt |= {"event": "completed", "status": status}

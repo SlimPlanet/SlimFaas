@@ -369,6 +369,18 @@ public sealed partial class SlimDataRecoveryTests
     }
 
     [Fact]
+    public async Task Quorum_loss_never_exposes_unconfirmed_activity()
+    {
+        using Handler handler = new((_, _) => throw new InvalidOperationException("Unexpected write"));
+        await using var fixture = await Fixture.CreateAsync(handler);
+        fixture.State.KeyValues = fixture.State.KeyValues.SetItem("TicksLastCall:worker", MemoryPackSerializer.Serialize(17L));
+        fixture.Cluster.Setup(c => c.ApplyReadBarrierAsync(ReadBarrierType.Weak, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new QuorumUnreachableException());
+        await Assert.ThrowsAsync<SlimDataUnavailableException>(() =>
+            new HistoryHttpDatabaseService(fixture.Service).ReadActivityAsync(["worker"], CancellationToken.None));
+    }
+
+    [Fact]
     public async Task Cancelled_activity_barrier_never_returns_partial_data()
     {
         using Handler handler = new((_, _) => throw new InvalidOperationException("Unexpected write"));

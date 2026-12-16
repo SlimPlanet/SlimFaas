@@ -101,8 +101,27 @@ public sealed class FeatureEvidenceTests
             File.WriteAllText(Path.Combine(directory, "receipts.jsonl"), receipt + receipt.Replace("expected", "corrupted", StringComparison.Ordinal));
             result = FeatureRunner.ReadReceipts(directory, samples, "streams", ["a"], 4, "expected");
             Assert.Empty(result.Missing);
-            Assert.Single(result.Duplicates);
+            Assert.Equal(["(id, a, started)", "(id, a, completed)"], result.Duplicates);
             Assert.Equal(2, result.Corrupt.Count);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public void Http_receiver_reconciliation_detects_duplicate_start_and_misassociated_completion()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string start = """{"id":"id","event":"started","function":"a","utc":1,"bytes":4,"sha256":"expected","element_id":"queue"}""" + "\n";
+            string end = """{"id":"id","event":"completed","function":"a","utc":2,"bytes":4,"sha256":"expected","element_id":"other","status":200}""" + "\n";
+            File.WriteAllText(Path.Combine(directory, "receipts.jsonl"), start + start + end);
+            FeatureSample[] samples = [new("id", 0, 1, null, "queue", null)];
+
+            var result = FeatureRunner.ReadReceipts(directory, samples, "http-async", ["a"], 4, "expected");
+
+            Assert.Equal(["(id, a, started)"], result.Duplicates);
+            Assert.Equal(["id: wrong element ID"], result.Corrupt);
         }
         finally { Directory.Delete(directory, recursive: true); }
     }

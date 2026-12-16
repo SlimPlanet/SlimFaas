@@ -9,6 +9,7 @@ import re
 import runpy
 import signal
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,6 +85,38 @@ class AdmissionCluster(Campaign):
         finally:
             self.pause(pid, False)
 
+    def partition(self, mode):
+        if (sys.platform != "linux" or os.geteuid() != 0
+                or os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net")):
+            raise RuntimeError("Run .bin/run-local-network-chaos.sh --admission inside a disposable Linux VM")
+        for port in range(30121, 30124):
+            assert read(port, PATH + "/tour/events?delay=1") == EVENTS
+        leader = self.leader()
+        assert leader is not None
+        follower_port = 30121 + (leader + 1) % 3
+        rule = ["OUTPUT", "-o", "lo", "-p", "tcp", "--dport", f"{self.raft}:{self.raft + 2}",
+                "-m", "comment", "--comment", "slimfaas-admission-test", "-j", "DROP"]
+        subprocess.run(["iptables", "-I", *rule], check=True)
+        try:
+            time.sleep(2)
+            assert self.leader() is None
+            result = read(follower_port, PATH + "/compute", "-H", "Content-Type: application/json",
+                          "-d", '{"input":10,"id":"during-partition"}', "-w", "%{http_code}")
+            assert result.endswith(b"503"), result
+            assert depth() == 0
+        finally:
+            subprocess.run(["iptables", "-D", *rule], check=True)
+        wait_until("leader after partition", lambda: self.leader() is not None, 30)
+        assert read(follower_port, PATH + "/tour/events?delay=1") == EVENTS
+        # A positive control proves that the worker's own execution log is visible.
+        after = read(follower_port, PATH + "/compute", "-H", "Content-Type: application/json",
+                     "-d", '{"input":10,"id":"after-partition"}', "-w", "%{http_code}")
+        assert after.endswith(b"200"), after
+        wait_until("worker receipt", lambda: b"after-partition" in self.log.read_bytes(), 5)
+        executions = [line for line in self.log.read_bytes().splitlines() if b"[fib] body:" in line]
+        assert len(executions) == 1 and b"after-partition" in executions[0], executions
+        print(mode, "partition 503, recovered SSE and one HTTP 200", flush=True)
+
     def exercise(self, mode):
         # The POST wakes the worker. Verify the stream through the h2c listener.
         chat = read(30131, PATH + "/v1/chat/completions?delay=1", "--http2-prior-knowledge",
@@ -150,12 +183,18 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="fresh directory for state and logs")
     parser.add_argument("--modes", nargs="+", default=["Local", "Strict", "StrictBatched"],
                         choices=["Local", "Strict", "StrictBatched"])
+    parser.add_argument("--partition", action="store_true", help="test Raft packet loss in an isolated Linux netns")
     args = parser.parse_args()
+    if args.partition and "Local" in args.modes:
+        parser.error("--partition requires --modes Strict and/or StrictBatched")
     for mode in args.modes:
         cluster = AdmissionCluster(args, mode)
         try:
             cluster.start()
-            cluster.exercise(mode)
+            if args.partition:
+                cluster.partition(mode)
+            else:
+                cluster.exercise(mode)
         finally:
             if hasattr(cluster, "process") and cluster.process.poll() is None:
                 cluster.process.send_signal(signal.SIGINT)
