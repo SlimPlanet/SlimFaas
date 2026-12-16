@@ -186,11 +186,35 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void New_gateway_uid_requires_a_matching_reset_and_rejects_delayed_old_frames()
+    {
+        var clock = new Clock();
+        var state = new AdmissionState(clock);
+        var old = Pod with { Name = "C", Uid = "uid1" };
+        var snapshot = new DeploymentsInformations([Function(AdmissionMode.Local)], new(2, [old]), []);
+        state.Retain(snapshot, 1, "leader");
+        var idle = new AdmissionReport("C", [], 1, 0, 100, 1, clock.Now, true, GatewayUid: "uid1");
+        Assert.Equal(1, state.Exchange(idle, 1).Ack);
+        Assert.False(state.Incomplete);
+        var next = snapshot with { SlimFaas = new(2, [old with { Uid = "uid2" }]) };
+        state.Retain(next, 1, "leader");
+        Assert.True(state.Incomplete);
+        Assert.Equal(0, state.Exchange(idle with { Sequence = 2 }, 1).Ack);
+        var current = idle with { GatewayUid = "uid2", Incarnation = 50, Demand = new() { ["worker"] = new(0, 1) } };
+        Assert.Equal(0, state.Exchange(current with { Reset = false }, 1).Ack);
+        Assert.True(state.Incomplete);
+        Assert.Equal(1, state.Exchange(current, 1).Ack);
+        Assert.False(state.Incomplete);
+        Assert.Equal(0, state.Exchange(idle with { Sequence = 3 }, 1).Ack);
+        Assert.Equal(1, state.Demand("worker").Executing);
+    }
+
+    [Fact]
     public void Scaling_view_keeps_the_same_incomplete_peer_versions_across_the_last_page()
     {
         var state = new AdmissionState();
         var f = Function(AdmissionMode.Local) with { Replicas = 2 };
-        state.Retain(new([f], new(2, [Pod with { Name = "gateway" }]), []), 1, "leader");
+        state.Retain(new([f], new(2, [Pod with { Name = "gateway", Uid = null }]), []), 1, "leader");
         var page = new AdmissionReport("gateway", Enumerable.Range(0, AdmissionReport.Limit)
             .ToDictionary(i => $"other-{i}", _ => new HttpDemand(0, 1)), 1, 0, 1, 1, state.Now, true, true);
         state.Exchange(page, 1);
@@ -316,7 +340,7 @@ public sealed class AdmissionTests
         var leader = new AdmissionState(clock);
         var history = new HistoryHttpMemoryService();
         var reporter = new AdmissionReporter();
-        var peer = Pod with { Name = "gateway" };
+        var peer = Pod with { Name = "gateway", Uid = null };
         var snapshot = new DeploymentsInformations([Function(AdmissionMode.Local)], new(2, [peer]), []);
         leader.Retain(snapshot, 1, "leader");
         Assert.True(leader.Incomplete);
@@ -427,7 +451,7 @@ public sealed class AdmissionTests
         var clock = new Clock();
         var state = new AdmissionState(clock);
         var leader = new AdmissionState(clock);
-        leader.Retain(new([Function(AdmissionMode.Local)], new(2, [Pod with { Name = "gateway" }]), []), 1, "leader");
+        leader.Retain(new([Function(AdmissionMode.Local)], new(2, [Pod with { Name = "gateway", Uid = null }]), []), 1, "leader");
         var reporter = new AdmissionReporter();
         var history = new HistoryHttpMemoryService();
         for (int i = 0; i < 4 * AdmissionReport.Limit; i++) Assert.True(state.Load($"f-{i}").TryWait(1));
@@ -460,7 +484,7 @@ public sealed class AdmissionTests
         var clock = new Clock();
         var state = new AdmissionState(clock);
         var leader = new AdmissionState(clock);
-        var snapshot = new DeploymentsInformations([Function(AdmissionMode.Local)], new(2, [Pod with { Name = "gateway" }]), []);
+        var snapshot = new DeploymentsInformations([Function(AdmissionMode.Local)], new(2, [Pod with { Name = "gateway", Uid = null }]), []);
         leader.Retain(snapshot, 1, "leader");
         var reporter = new AdmissionReporter();
         var history = new HistoryHttpMemoryService();

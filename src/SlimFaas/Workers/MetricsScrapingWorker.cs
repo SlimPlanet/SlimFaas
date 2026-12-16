@@ -578,7 +578,7 @@ public class MetricsScrapingWorker(
                     continue;
                 }
                 var sample = target.Evaluator.Evaluate(c.Name, target.Uid, target.Term, 0,
-                    admission!.Now, target.IntervalMs, parsed.Metrics);
+                    admission!.Now, target.IntervalMs, parsed.Metrics) with { MetricsUrl = url };
                 // Retiring one consumer must not cancel a shared external read.
                 lock (target.Publication)
                 {

@@ -25,7 +25,8 @@ internal sealed class AdmissionReporter
         _sent.Clear();
     }
 
-    internal AdmissionReport Next(AdmissionState state, HistoryHttpMemoryService history, string node, long term)
+    internal AdmissionReport Next(AdmissionState state, HistoryHttpMemoryService history, string node, long term,
+        string? gatewayUid = null)
     {
         long now = state.Now;
         bool reset = !_reconciling && _pending.Count == 0 && now >= _reconcileAt;
@@ -59,7 +60,7 @@ internal sealed class AdmissionReporter
         while (changes.Count < AdmissionReport.Limit && _pending.TryDequeue(out var name))
             changes.Add(name, Read(name, state.Load(name)));
         bool more = _pending.Count > 0 || now - _scanStarted >= AdmissionState.LifetimeMs;
-        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, more, _scanStarted);
+        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, more, _scanStarted, gatewayUid);
     }
 
     internal int Accept(AdmissionReport sent, AdmissionSnapshot received)

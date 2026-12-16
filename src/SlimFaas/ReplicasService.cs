@@ -101,7 +101,7 @@ public class ReplicasService(
 
     public async Task CheckScaleAsync(string kubeNamespace)
     {
-        var currentDeployments = _deployments;
+        var currentDeployments = Deployments;
         string? diagnosticSession = diagnostics?.Session;
         var nowUtc = _nowProvider();
         long nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
@@ -117,6 +117,9 @@ public class ReplicasService(
         }
         // A provider can take longer than the peer lifetime. Capture local activity
         // and peer demand together after all asynchronous evaluations.
+        // The providers evaluated this exact inventory. A discovery refresh
+        // while they were running invalidates the plan, including peer membership.
+        if (!ReferenceEquals(currentDeployments, Deployments)) return;
         nowUtc = _nowProvider();
         nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
         var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)
@@ -224,7 +227,7 @@ public class ReplicasService(
                 var updatedFunctions = currentDeployments.Functions.AsValueEnumerable().Select(function =>
                     requestsByDeployment.TryGetValue(function.Deployment, out var request)
                         ? function with { Replicas = request.Replicas } : function).ToList();
-                Interlocked.Exchange(ref _deployments, currentDeployments with { Functions = updatedFunctions });
+                Interlocked.CompareExchange(ref _deployments, currentDeployments with { Functions = updatedFunctions }, currentDeployments);
             }
         }
     }

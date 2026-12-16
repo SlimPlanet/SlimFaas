@@ -225,38 +225,33 @@ internal static class PrometheusStreamParser
 
     private static int FindLabelSetEnd(ReadOnlySpan<byte> line, int openingBrace)
     {
-        var inString = false;
-        var escaped = false;
-        for (var index = openingBrace + 1; index < line.Length; index++)
+        int index = SkipWhitespace(line, openingBrace + 1);
+        while (index < line.Length)
         {
-            var current = line[index];
-            if (inString)
+            if (line[index] == (byte)'}') return index + 1;
+            if (!IsLabelStart(line[index++])) return -1;
+            while (index < line.Length && (IsLabelStart(line[index]) || char.IsAsciiDigit((char)line[index]))) index++;
+            index = SkipWhitespace(line, index);
+            if (index >= line.Length || line[index++] != (byte)'=') return -1;
+            index = SkipWhitespace(line, index);
+            if (index >= line.Length || line[index++] != (byte)'"') return -1;
+            while (index < line.Length && line[index] != (byte)'"')
             {
-                if (escaped)
-                {
-                    escaped = false;
-                }
-                else if (current == (byte)'\\')
-                {
-                    escaped = true;
-                }
-                else if (current == (byte)'"')
-                {
-                    inString = false;
-                }
+                if (line[index++] != (byte)'\\') continue;
+                if (index >= line.Length || line[index++] is not ((byte)'n' or (byte)'r' or (byte)'t' or (byte)'\\' or (byte)'"'))
+                    return -1;
             }
-            else if (current == (byte)'"')
-            {
-                inString = true;
-            }
-            else if (current == (byte)'}')
-            {
-                return index + 1;
-            }
+            if (index >= line.Length) return -1;
+            index = SkipWhitespace(line, index + 1);
+            if (index >= line.Length) return -1;
+            if (line[index] == (byte)'}') return index + 1;
+            if (line[index++] != (byte)',') return -1;
+            index = SkipWhitespace(line, index);
         }
-
         return -1;
     }
+
+    private static bool IsLabelStart(byte value) => value == (byte)'_' || char.IsAsciiLetter((char)value);
 
     private static bool IsRequested(
         ReadOnlySpan<byte> metricName,

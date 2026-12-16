@@ -59,6 +59,46 @@ public sealed class AdmissionScalingTests
             streaming ? Times.Never() : Times.Once());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Inventory_published_during_evaluation_or_scale_write_is_preserved(bool duringEvaluation)
+    {
+        var provider = new PausedProvider();
+        var fixture = new ScalingTestFixture(provider: provider);
+        var leader = new PodInformation("leader", true, true, "10.0.0.1", "slimfaas", [80]);
+        var snapshot = new DeploymentsInformations([
+            new("slow", "default", [], new(), 1, Scale: fixture.Config),
+            new("worker", "default", [], new(), 2, Admission: Policy)], new(1, [leader]), []);
+        fixture.Kubernetes.Setup(k => k.ListFunctionsAsync(It.IsAny<string>(), It.IsAny<DeploymentsInformations>()))
+            .ReturnsAsync(() => snapshot);
+        await fixture.Replicas.SyncDeploymentsAsync("default");
+        fixture.Admission.Retain(fixture.Replicas.Deployments, 1, "leader");
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!duringEvaluation)
+        {
+            provider.Resume.SetResult();
+            fixture.Kubernetes.Setup(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "worker")))
+                .Returns(async (ReplicaRequest r) =>
+                {
+                    writing.TrySetResult();
+                    await resume.Task;
+                    return r;
+                });
+        }
+        var cycle = fixture.Replicas.CheckScaleAsync("default");
+        await (duringEvaluation ? provider.Paused.Task : writing.Task).WaitAsync(TimeSpan.FromSeconds(3));
+        snapshot = snapshot with { SlimFaas = new(2, [leader, leader with { Name = "C", Ip = "10.0.0.2" }]) };
+        await fixture.Replicas.SyncDeploymentsAsync("default");
+        provider.Resume.TrySetResult();
+        resume.SetResult();
+        await cycle.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Contains(fixture.Replicas.Deployments.SlimFaas.Pods, p => p.Name == "C");
+        if (duringEvaluation)
+            fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "worker" && r.Replicas < 2)), Times.Never);
+    }
+
     [Fact]
     public async Task New_gateway_blocks_downscale_between_inventory_publication_and_retention()
     {

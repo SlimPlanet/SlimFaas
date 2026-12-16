@@ -346,6 +346,9 @@ namespace SlimFaas.Tests.Workers
 
         [Theory]
         [InlineData("latency NaN", 7, 7)]
+        [InlineData("depth{worker=b} 9", 0, 7)]
+        [InlineData("depth{worker=\"b\" other=\"a\"} 9", 0, 7)]
+        [InlineData("depth{worker=\"b\\q\"} 9", 0, 7)]
         [InlineData("depth{worker=\"a\"} NaN", 0, 7)]
         [InlineData("slots{worker=\"a\"} NaN", 0, 0)]
         public async Task Invalid_families_only_block_the_consumers_that_require_them(string invalid, int sync, int queued)
@@ -463,6 +466,58 @@ namespace SlimFaas.Tests.Workers
             Assert.Equal(1, reads);
             Assert.Null(state.Sample(a.Deployment, "A"));
             Assert.Equal(20, new PromQlMiniEvaluator(store).Evaluate("max(backlog)", store.LatestTimestamp, a.Deployment));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Published_capacity_is_invalid_on_both_gateways_after_the_endpoint_changes(bool remove)
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0] with { Uid = "A", Annotations = PromAnns(path: "/old") };
+            a = a with { Pods = [pod], Replicas = 1, Admission = new()
+            {
+                Sync = new(AdmissionMode.Strict), Shared = new() { MaxConcurrencyQuery = "max(slots)" }
+            } };
+            var leader = new AdmissionState();
+            var follower = new AdmissionState();
+            var store = CreateStore(out var registry, "slots");
+            var snapshot = new DeploymentsInformations([a], new(1, []), []);
+            var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var http = new HttpClient(new DelegateHttpHandler((request, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath == "/new")
+                {
+                    failed.TrySetResult();
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("slots 7\n") });
+            }));
+            using var worker = NewWorker(snapshot, http, true, store, registry, scrapingEnabled: false, admission: leader);
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitUntilAsync(() => leader.Limit(a, pod, false, out _) == 7, TimeSpan.FromSeconds(3));
+                var old = leader.Sample(a.Deployment, "A")!;
+                Assert.True(follower.Publish(old));
+                Assert.Equal(7, follower.Limit(a, pod, false, out _));
+                var changed = pod with { Annotations = remove ? null : PromAnns(path: "/new") };
+                var updated = a with { Pods = [changed] };
+                snapshot.Functions[0] = updated;
+                if (!remove) await failed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                foreach (var state in new[] { leader, follower })
+                {
+                    Assert.Equal(0, state.Limit(updated, changed, false, out _));
+                    state.Retain(snapshot, 0, "leader");
+                    Assert.Null(state.Sample(a.Deployment, "A"));
+                    state.Publish(old);
+                    Assert.Equal(0, state.Limit(updated, changed, false, out _));
+                    if (remove) continue;
+                    state.Publish(old with { Sequence = old.Sequence + 1, MetricsUrl = changed.MetricsTarget(), Capacity = 3 });
+                    Assert.Equal(3, state.Limit(updated, changed, false, out _));
+                }
+            }
+            finally { await worker.StopAsync(CancellationToken.None); }
         }
 
         [Fact]

@@ -10,7 +10,7 @@ using SlimFaas.Workers;
 namespace SlimFaas;
 
 internal sealed record PodSample(string Function, string Incarnation, long Term, long Sequence,
-    long TimestampMs, int IntervalMs, int? Capacity, bool? Eligible, bool Pressure, string Policy = "")
+    long TimestampMs, int IntervalMs, int? Capacity, bool? Eligible, bool Pressure, string Policy = "", string? MetricsUrl = null)
 {
     internal long ExpiresMs => TimestampMs + 2L * IntervalMs;
 }
@@ -21,7 +21,7 @@ internal sealed record HttpDemand(int Waiting, int Executing, long RecentTicks =
 }
 
 internal sealed record AdmissionReport(string Node, Dictionary<string, HttpDemand> Demand, long Term, long Cursor,
-    long Incarnation, long Sequence, long ObservedMs, bool Reset, bool More = false, long? ScanStartedMs = null)
+    long Incarnation, long Sequence, long ObservedMs, bool Reset, bool More = false, long? ScanStartedMs = null, string? GatewayUid = null)
 {
     internal const int Limit = 128;
 }
@@ -48,7 +48,7 @@ internal static class AdmissionTelemetry
 public sealed class AdmissionState(TimeProvider? timeProvider = null)
 {
     private readonly ConcurrentDictionary<string, FunctionLoad> _loads = new(StringComparer.Ordinal);
-    private sealed record Peer(long Term, long Incarnation, long Sequence, long Seen, long ScanStarted, bool Complete,
+    private sealed record Peer(long Term, string? GatewayUid, long Incarnation, long Sequence, long Seen, long ScanStarted, bool Complete,
         ImmutableDictionary<string, HttpDemand> Values, ImmutableHashSet<long> Retired);
 
     private readonly ConcurrentDictionary<string, Peer> _peers = new(StringComparer.Ordinal);
@@ -116,6 +116,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         {
             long now = Now;
             AdmissionSnapshot Reset() => new(term, 0, [], 0);
+            if (_retained is not null && !_membership.Contains((report.Node, report.GatewayUid))) return Reset();
             if (report.Term != term || report.Sequence < 1 || report.Incarnation <= 0 ||
                 report.ScanStartedMs > report.ObservedMs || report.ObservedMs > now + 1000 || report.ObservedMs <= now - LifetimeMs ||
                 report.Demand.Count > AdmissionReport.Limit || term < _term)
@@ -152,7 +153,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             var values = report.Reset ? ImmutableDictionary<string, HttpDemand>.Empty : previous!.Values;
             foreach (var (name, value) in report.Demand)
                 values = value.Total == 0 && value.RecentTicks == 0 ? values.Remove(name) : values.SetItem(name, value);
-            _peers[report.Node] = new(term, report.Incarnation, report.Sequence,
+            _peers[report.Node] = new(term, report.GatewayUid, report.Incarnation, report.Sequence,
                 Math.Min(now, report.ObservedMs), Math.Min(now, report.ScanStartedMs ?? report.ObservedMs),
                 !report.More, values, retired);
 
@@ -215,12 +216,14 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             if (!_samples.IsEmpty)
             {
                 var ready = snapshot.Functions.Where(f => f.Admission?.Collect == true)
-                    .SelectMany(f => f.Pods.Where(Ready).Select(p => (f.Deployment, Identity(p)))).ToHashSet();
-                foreach (var entry in _samples)
-                    if (entry.Value.Term != term || !ready.Contains(entry.Key)) RemoveSample(entry.Key, entry.Value);
+                    .SelectMany(f => f.Pods.Where(Ready).Select(p => (f.Deployment, Identity(p), p.MetricsTarget()))).ToHashSet();
+                foreach (var (key, sample) in _samples)
+                    if (sample.Term != term || !ready.Contains((key.Function, key.Pod, sample.MetricsUrl)))
+                        RemoveSample(key, sample);
             }
             foreach (var (node, peer) in _peers)
-                if (peer.Term != term || !_expected.Contains(node)) _peers.TryRemove(new(node, peer));
+                if (peer.Term != term || !_expected.Contains(node) || !_membership.Contains((node, peer.GatewayUid)))
+                    _peers.TryRemove(new(node, peer));
         }
         var functions = snapshot.Functions.Select(f => f.Deployment).ToHashSet(StringComparer.Ordinal);
         foreach (var pair in _loads)
@@ -264,7 +267,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         if (f.Admission is not { } config || !config.UsesRules(asyncPath) && !config.UsesCapacity(asyncPath))
             return limit;
         sample = Sample(f.Deployment, Identity(pod));
-        if (sample is null || sample.Policy != config.Shared.Version || config.UsesRules(asyncPath) && sample.Eligible != true) return 0;
+        if (sample is null || sample.Policy != config.Shared.Version || sample.MetricsUrl != pod.MetricsTarget() ||
+            config.UsesRules(asyncPath) && sample.Eligible != true) return 0;
         return config.UsesCapacity(asyncPath) ? Math.Min(sample.Capacity ?? 0, limit) : limit;
     }
 }
