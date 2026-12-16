@@ -82,12 +82,13 @@ public sealed class AdmissionScalingTests
     }
 
     [Theory]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(false, false, true)]
-    [InlineData(false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(false, false, false, true)]
+    [InlineData(false, false, false, false)]
     public async Task External_demand_survives_unrelated_churn_but_expired_zero_cannot_reduce(
-        bool waking, bool shorterInterval, bool elapsed)
+        bool waking, bool shorterInterval, bool elapsed, bool unavailable)
     {
         var provider = new PausedProvider();
         var fixture = new ScalingTestFixture(provider: provider);
@@ -102,13 +103,19 @@ public sealed class AdmissionScalingTests
         await Refresh("1");
         var pass = fixture.Replicas.CheckScaleAsync("default");
         await provider.Paused.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (unavailable || waking)
+        {
+            fixture.Time.Now = fixture.Time.Now.AddSeconds(1);
+            var source = ExternalMetricsSource.Resolve("default", waking ? "other" : fixture.Name, fixture.Config, "jobs")!;
+            fixture.Sources.Record(source, ScalerState.Unavailable, fixture.Time.Now.ToUnixTimeSeconds());
+        }
         if (shorterInterval) fixture.Config = fixture.Config with { ScrapeIntervalMilliseconds = 1000 };
         if (elapsed) fixture.Time.Now = fixture.Time.Now.AddSeconds(9);
         await Refresh(waking ? "2" : "1");
         provider.Resume.SetResult();
         await pass.WaitAsync(TimeSpan.FromSeconds(3));
         fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == fixture.Name &&
-            (waking ? r.Replicas > 0 : r.Replicas < 2))), shorterInterval || elapsed ? Times.Never() : Times.Once());
+            (waking ? r.Replicas > 0 : r.Replicas < 2))), shorterInterval || elapsed || unavailable ? Times.Never() : Times.Once());
     }
 
     [Fact]

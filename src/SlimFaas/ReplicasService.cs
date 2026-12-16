@@ -157,9 +157,22 @@ public class ReplicasService(
         nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
         foreach (var (name, evaluation) in evaluations)
         {
-            if (!evaluation.Triggers.Any(t => t.Result.ExpiresAtUnixSeconds <= nowUnixSeconds)) continue;
-            evaluations[name] = new(evaluation.Triggers.Select(t => t.Result.ExpiresAtUnixSeconds <= nowUnixSeconds
-                ? t with { Result = new(ScalerState.Stale) } : t).ToArray());
+            ScalerTriggerResult[]? updated = null;
+            for (int i = 0; i < evaluation.Triggers.Count; i++)
+            {
+                var trigger = evaluation.Triggers[i];
+                var value = trigger.Result;
+                var current = value.Observation?.Source is { } source ? externalSources?.Get(source.Identity) : null;
+                // Every scrape replaces its observation, even on failure when
+                // LastSuccess is unchanged. Check each source independently.
+                if (value.ExpiresAtUnixSeconds is not { } expiry ||
+                    expiry > nowUnixSeconds && (current is null || ReferenceEquals(current, value.Observation))) continue;
+                updated ??= evaluation.Triggers.ToArray();
+                var status = current is { State: not ScalerState.Valid } ? current.State : ScalerState.Stale;
+                updated[i] = trigger with { Result = new(status) };
+            }
+            if (updated is null) continue;
+            evaluations[name] = new(updated);
             (missingEvaluation ??= new(StringComparer.Ordinal)).Add(name);
         }
         var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)

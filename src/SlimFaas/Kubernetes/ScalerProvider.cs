@@ -11,7 +11,7 @@ internal enum ScalerState
 }
 
 internal readonly record struct ScalerResult(ScalerState State, double Value = 0, bool IsActive = false,
-    double? ExpiresAtUnixSeconds = null);
+    double? ExpiresAtUnixSeconds = null, ExternalSourceObservation? Observation = null);
 
 internal sealed record ScalerContext(
     string Namespace,

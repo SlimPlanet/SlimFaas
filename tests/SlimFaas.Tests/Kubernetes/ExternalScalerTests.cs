@@ -78,7 +78,8 @@ public class ExternalScalerTests
         }
 
         const string joined = "jobs_pending / on(queue) clamp_min(jobs_pending, 1)";
-        Assert.Equal(new ScalerResult(ScalerState.Valid, 0, false, Now + 15), await Eval(joined));
+        var source = ExternalMetricsSource.Resolve("default", "worker", config, "jobs")!;
+        Assert.Equal(new ScalerResult(ScalerState.Valid, 0, false, Now + 15, fixture.Health.Get(source.Identity)), await Eval(joined));
         const string presence = "sum(present_over_time(jobs_pending[1m]))";
         Assert.Equal(1, (await Eval(presence)).Value);
         Assert.Equal(ScalerState.Stale, (await Eval(presence, Now + 16)).State);
