@@ -108,13 +108,22 @@ internal static class HttpAdmissionStore
         string function = mutation.Function;
         var budget = Read(staged.CapturePayload(), function) ?? new();
         int family = Family(mutation.Action, budget.Batched);
+        // Completion runs only settle existing transports. Keep their indexes
+        // stable and compact released slots once, preserving the original order.
+        Dictionary<string, int>? transports = null;
+        if (family == 1 && start + 1 < operations.Length && budget.Slots.Count > 0)
+        {
+            transports = new(StringComparer.Ordinal);
+            for (int j = 0; j < budget.Slots.Count; j++)
+                if (budget.Slots[j] is { Owner.Length: 0, Id.Length: > 0 } slot) transports.Add(slot.Id, j);
+        }
         int i = start;
         bool changed = false;
         while (true)
         {
             var op = operations[i];
             var result = new SlimDataBatchOperationResult { Kind = op.Kind, RequestId = op.RequestId };
-            ApplyCore(mutation, staged, budget, op.NowTicks, result);
+            ApplyCore(mutation, staged, budget, op.NowTicks, result, transports);
             results[i++] = result;
             changed |= result.Applied;
             if (family == 0 || i == operations.Length || operations[i].Kind != first.Kind ||
@@ -124,6 +133,7 @@ internal static class HttpAdmissionStore
         }
         if (changed)
         {
+            if (transports is not null) budget.Slots.RemoveAll(s => s.Owner.Length == 0 && s.Id.Length == 0);
             Save(staged, function, budget);
             state.Replace(staged.Capture());
         }
@@ -144,7 +154,7 @@ internal static class HttpAdmissionStore
             Save(state, function, budget);
     }
 
-    private static void Save(SlimDataState state, string function, HttpBudget budget)
+    internal static void Save(SlimDataState state, string function, HttpBudget budget)
     {
         string key = Prefix + function;
         state.KeyValues = budget.Maximum == 0 && budget.Slots.Count == 0 && budget.Awaiting.Count == 0
@@ -153,7 +163,7 @@ internal static class HttpAdmissionStore
     }
 
     private static void ApplyCore(HttpAdmissionMutation m, SlimDataState state, HttpBudget budget,
-        long now, SlimDataBatchOperationResult result)
+        long now, SlimDataBatchOperationResult result, Dictionary<string, int>? transports = null)
     {
         result.Applied = false;
         if (state.ApplyingTerm != 0 && m.Term != state.ApplyingTerm &&
@@ -192,11 +202,6 @@ internal static class HttpAdmissionStore
                     };
                     operation.ReservedIps = Enumerable.Repeat(pod.Target, operation.Count).ToArray();
                     SlimDataInterpreter.Pop(operation, state, result, budget);
-                    var current = state.Queue(operation.Key);
-                    foreach (string id in budget.Awaiting.Keys.ToArray())
-                        if (current.Find(id) is not { } open || open.RetryQueueElements.IsDefaultOrEmpty ||
-                            open.RetryQueueElements[^1].EndTimeStamp != 0)
-                            budget.Awaiting.Remove(id);
                     // Expiry can be the only effect of a dequeue.
                     if (result.QueueItems is not { Length: > 0 }) break;
                     foreach (var item in result.QueueItems)
@@ -233,7 +238,7 @@ internal static class HttpAdmissionStore
                     budget.Slots.RemoveAt(index);
                 break;
             case HttpAdmissionAction.WorkerResponse:
-                if (!Complete(m, budget, state, now, result)) return;
+                if (!Complete(m, budget, state, now, result, transports)) return;
                 break;
             case HttpAdmissionAction.ExpireCallback:
                 string key = "Queue:" + m.Function;
@@ -241,7 +246,7 @@ internal static class HttpAdmissionStore
                 if (DeadLetterStateMachine.IsManaged(state, key) ||
                     expired.Find(m.Id) is not { } terminal || !terminal.IsTimeout(now) || !terminal.IsFinished(now) ||
                     m.ProofHash is null || budget.Awaiting.GetValueOrDefault(m.Id) != m.ProofHash ||
-                    PendingReturns.Index(budget).Contains(m.Id) || !MatchesProof(m.Function, terminal, m.ProofHash)) return;
+                    PendingReturn(budget, m.Id) || !MatchesProof(m.Function, terminal, m.ProofHash)) return;
                 state.SetQueue(key, expired.Remove(m.Id));
                 budget.Awaiting.Remove(m.Id);
                 result.ElementId = m.Id;
@@ -249,27 +254,36 @@ internal static class HttpAdmissionStore
             case HttpAdmissionAction.ReturnUnsent:
             case HttpAdmissionAction.Callback:
             case HttpAdmissionAction.Response:
-                if (m.Action == HttpAdmissionAction.ReturnUnsent &&
-                    budget.Slots.Any(s => s.Uncertain && s.Id == m.ProofHash)) return;
-                bool completed = Complete(m, budget, state, now, result);
+                int attempt = m.ProofHash is null ? -1 : TransportIndex(budget, transports, m.ProofHash);
+                if (m.Action == HttpAdmissionAction.ReturnUnsent && attempt >= 0 && budget.Slots[attempt].Uncertain) return;
+                bool completed = Complete(m, budget, state, now, result, transports);
                 if (m.Action != HttpAdmissionAction.Callback && m.ProofHash is not null)
                 {
                     // A late response settles the transport, but an open strict attempt
                     // must never become eligible for an ID-only legacy callback.
-                    if (!completed && budget.Awaiting.GetValueOrDefault(m.Id) == Pending + m.ProofHash &&
-                        !IsOpen(state.Queue("Queue:" + m.Function).Find(m.Id), m.Function, m.ProofHash))
-                        budget.Awaiting.Remove(m.Id);
-                    int attempt = budget.Slots.FindIndex(s => s.Owner.Length == 0 && s.Id == m.ProofHash);
+                    bool late = !completed && m.Action == HttpAdmissionAction.Response &&
+                        budget.Awaiting.GetValueOrDefault(m.Id) == Pending + m.ProofHash;
+                    if (late)
+                    {
+                        if (IsOpen(state.Queue("Queue:" + m.Function).Find(m.Id), m.Function, m.ProofHash))
+                            budget.Awaiting[m.Id] = Settled + m.ProofHash;
+                        else budget.Awaiting.Remove(m.Id);
+                    }
                     if (attempt >= 0)
                     {
                         // An old owner's late response may settle its own slot,
                         // but cannot complete a later attempt of the same job.
                         if (m.Source is "Transport" or "DeliveryTimeout")
                             budget.Slots[attempt] = budget.Slots[attempt] with { Uncertain = true, CountFromTicks = now };
-                        else
+                        else if (transports is null)
                             budget.Slots.RemoveAt(attempt);
+                        else
+                        {
+                            transports.Remove(m.ProofHash);
+                            budget.Slots[attempt] = budget.Slots[attempt] with { Id = "" };
+                        }
                     }
-                    else if (!completed) return;
+                    else if (!completed && !late) return;
                 }
                 else if (!completed) return;
                 break;
@@ -307,51 +321,24 @@ internal static class HttpAdmissionStore
         item is not null && item.NumberOfTries() > 0 && item.RetryQueueElements[^1].EndTimeStamp == 0 &&
         Proof(function, item) == proof;
 
-    internal static void RetireContracts(SlimDataState state, string function, HttpBudget? current = null)
-    {
-        var budget = current ?? Read(state.CapturePayload(), function);
-        if (budget is not { Awaiting.Count: > 0 }) return;
-        var queue = state.Queue("Queue:" + function);
-        int before = budget.Awaiting.Count;
-        foreach (var (id, contract) in budget.Awaiting)
-        {
-            string proof = contract.StartsWith(Pending, StringComparison.Ordinal) ? contract[Pending.Length..] : contract;
-            if (!IsOpen(queue.Find(id), function, proof)) budget.Awaiting.Remove(id);
-        }
-        if (current is null && before != budget.Awaiting.Count) Save(state, function, budget);
-    }
-
     private const string Pending = "pending:";
+    private const string Settled = "settled:";
 
-    // A timeout cannot distinguish a lost sender from an unsent return blocked
-    // before publication. Only an outstanding transport with its pending contract
-    // can still be returned. A committed 202 has a bare proof.
-    internal sealed class PendingReturns
-    {
-        private readonly Dictionary<string, string>? _contracts;
-        private readonly HashSet<string> _proofs = new(StringComparer.Ordinal);
+    // The transaction contract is the return index. Retiring a backend releases
+    // capacity but cannot prove a POST was sent. A late outcome closes the return
+    // window without making an expired attempt eligible for a legacy callback.
+    internal static bool PendingReturn(HttpBudget? budget, string id) =>
+        budget?.Awaiting.TryGetValue(id, out var contract) == true &&
+        contract.StartsWith(Pending, StringComparison.Ordinal);
 
-        private PendingReturns(HttpBudget? budget)
-        {
-            if (budget is not { Awaiting.Count: > 0 }) return;
-            _contracts = budget.Awaiting;
-            foreach (var slot in budget.Slots)
-                if (!slot.Uncertain && slot.Owner.Length == 0 && slot.Id.Length != 0)
-                    _proofs.Add(Pending + slot.Id);
-        }
-
-        private static readonly PendingReturns Empty = new(null);
-        internal static PendingReturns Index(HttpBudget? budget) =>
-            budget is { Awaiting.Count: > 0 } ? new(budget) : Empty;
-
-        internal bool Contains(string id) =>
-            _contracts is not null && _contracts.TryGetValue(id, out var contract) && _proofs.Contains(contract);
-    }
+    private static int TransportIndex(HttpBudget budget, Dictionary<string, int>? transports, string proof) =>
+        transports?.GetValueOrDefault(proof, -1) ??
+        budget.Slots.FindIndex(s => s.Owner.Length == 0 && s.Id == proof);
 
     internal static bool MatchesProof(string function, QueueElement item, string contract)
     {
         string proof = Proof(function, item);
-        return contract == proof || contract == Pending + proof;
+        return contract == proof || contract == Settled + proof;
     }
 
     internal static string Proof(string function, QueueElement item) =>
@@ -370,7 +357,7 @@ internal static class HttpAdmissionStore
     }
 
     private static bool Complete(HttpAdmissionMutation m, HttpBudget budget, SlimDataState state, long now,
-        SlimDataBatchOperationResult result)
+        SlimDataBatchOperationResult result, Dictionary<string, int>? transports)
     {
         string key = "Queue:" + m.Function;
         var queue = state.Queue(key);
@@ -382,8 +369,8 @@ internal static class HttpAdmissionStore
             string expected = Proof(m.Function, item);
             string? contract = budget.Awaiting.GetValueOrDefault(m.Id);
             bool awaitingCallback = contract == expected;
-            bool pending = contract == Pending + expected ||
-                budget.Slots.Any(s => s.Owner.Length == 0 && s.Id == expected);
+            if (contract == Settled + expected) return false;
+            bool pending = contract == Pending + expected || TransportIndex(budget, transports, expected) >= 0;
             bool running = item.IsRunning(now);
             if (m.Action == HttpAdmissionAction.Callback)
             {
@@ -423,9 +410,7 @@ internal static class HttpAdmissionStore
                 {
                     Action = awaiting ? DeadLetterAction.AwaitingCallback : DeadLetterAction.Complete,
                     Function = m.Function, ElementId = m.Id, HttpStatus = m.Status, Source = m.Action == HttpAdmissionAction.Callback ? "Callback" : m.Source, NowTicks = now
-                }, state);
-                // Managed completion can sweep siblings during a batched mutation.
-                if (!awaiting && queue.HasExpired(now)) RetireContracts(state, m.Function, budget);
+                }, state, budget);
             }
             else if (!awaiting)
                 SlimDataInterpreter.DoListCallbackAsync(new ListCallbackCommand

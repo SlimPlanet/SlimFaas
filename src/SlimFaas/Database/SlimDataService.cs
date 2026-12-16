@@ -758,7 +758,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         var queue = data.Queue(key);
         if (queue.Count == 0 || countTypes.Count == 0) return 0;
         long now = DateTime.UtcNow.Ticks;
-        var (available, waiting) = queue.Counts(now);
+        var (available, waiting) = queue.Counts(now, ProtectedBudget(data, key, now, _serviceProvider));
         return (countTypes.Contains(CountType.Available) ? Math.Clamp(maximum, 0, available) : 0) +
             (countTypes.Contains(CountType.Running) ? queue.Running(now) : 0) +
             (countTypes.Contains(CountType.WaitingForRetry) ? waiting : 0);
@@ -802,11 +802,26 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         await GetAndWaitForLeader(CancellationToken.None).ConfigureAwait(false);
         await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
-        var data = SimplePersistentState.Invoke();
+        return BuildQueueDispatchState(SimplePersistentState.Invoke(), key, DateTime.UtcNow.Ticks, _serviceProvider);
+    }
+
+    private static HttpBudget? ProtectedBudget(SlimDataPayload data, string key, long now, IServiceProvider? services)
+    {
+        if (!data.Queue(key).HasExpired(now) || !key.StartsWith("Queue:", StringComparison.Ordinal)) return null;
+        string function = key["Queue:".Length..];
+        if (!data.KeyValues.ContainsKey(HttpAdmissionStore.Prefix + function) ||
+            data.KeyValues.TryGetValue(DeadLetterKeys.Policy(function), out var policy) &&
+            MemoryPackPayload.Deserialize<DeadLetterPolicy>(policy.Span)?.Enabled == true) return null;
+        return services?.GetService<AdmissionState>()?.Load(function).ReadBudget(data, function)?.Budget ??
+            HttpAdmissionStore.Read(data, function);
+    }
+
+    internal static QueueDispatchState BuildQueueDispatchState(SlimDataPayload data, string key, long now,
+        IServiceProvider? services = null)
+    {
         var queue = data.Queue(key);
         if (queue.Count == 0) return QueueDispatchState.Empty;
-        long now = DateTime.UtcNow.Ticks;
-        var (available, waiting) = queue.Counts(now);
+        var (available, waiting) = queue.Counts(now, ProtectedBudget(data, key, now, services));
         List<QueueRunningReservation> reservations = [];
         foreach (var item in queue.Active)
             if (item.IsRunning(now)) reservations.Add(new(item.Id, item.GetLastReservedIp()));

@@ -58,6 +58,8 @@ proof and result of each command, then publishes one immutable state view.
 A different queue, producer, configuration, dequeue or operation family ends
 the run. Producer replay still returns the individual cached results.
 
+Within a completion run, the interpreter indexes transport proofs once, applies each response against the staged budget and compacts released slots once at the end. Managed sweeps use that same budget and prune proofs only for the attempts that transition. A protected timeout remains outside the dispatchable count. Ordinary pops remove the callback proof when a timeout closes the job without a retry.
+
 Each queue has a persistent ordered map of FIFO positions, an ID index,
 ordered ready positions, retry and timeout deadlines, current transaction
 counts and active reservations by pod. A callback changes the touched item

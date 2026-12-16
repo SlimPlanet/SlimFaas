@@ -290,8 +290,11 @@ public sealed class HttpAdmissionTests
         Assert.Empty(state.Queues["Queue:worker"]);
     }
 
-    [Fact]
-    public async Task Expired_non_retryable_callback_is_removed_even_when_pop_returns_nothing()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Expired_non_retryable_callback_is_removed_even_when_pop_returns_nothing(bool ordinary, bool unrelated)
     {
         var state = Create();
         Apply(state, Policy);
@@ -307,10 +310,57 @@ public sealed class HttpAdmissionTests
             Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 202,
             ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
         });
-        var result = Apply(state, pop with { Id = "second" }, Now + 12 * TimeSpan.TicksPerSecond);
+        long now = Now + 12 * TimeSpan.TicksPerSecond;
+        var result = new SlimDataBatchOperationResult();
+        if (ordinary)
+        {
+            if (unrelated) Apply(state, Claim(3));
+            Apply(state, Policy with { Revision = 2, Maximum = 0, Pods = [] });
+            SlimDataInterpreter.Pop(new() { Key = "Queue:worker", TransactionId = "second", NowTicks = now, Count = 1 }, state, result);
+        }
+        else result = Apply(state, pop with { Id = "second" }, now);
         Assert.Empty(result.QueueItems!);
         Assert.Empty(state.Queues["Queue:worker"]);
-        Assert.Empty(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Awaiting);
+        var budget = HttpAdmissionStore.Read(state.CapturePayload(), "worker");
+        if (ordinary && !unrelated) Assert.Null(budget);
+        else Assert.Empty(budget!.Awaiting);
+        if (unrelated) Assert.Equal(Claim(3).Id, Assert.Single(budget!.Slots).Id);
+    }
+
+    [Fact]
+    public async Task Disabled_capture_resets_the_old_callback_flag_for_a_returned_local_retry()
+    {
+        var state = Create();
+        void Capture(bool enabled) => DeadLetterStateMachine.Apply(new()
+        {
+            Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now,
+            Policy = new() { Enabled = enabled, MaxLength = 100, MaxAgeSeconds = 600 }
+        }, state);
+        Capture(true);
+        await EnqueueAsync(state);
+        QueueData Pop(string tx, long now)
+        {
+            var result = new SlimDataBatchOperationResult();
+            SlimDataInterpreter.Pop(new() { Key = "Queue:worker", TransactionId = tx, NowTicks = now, Count = 1 }, state, result);
+            return Assert.Single(result.QueueItems!);
+        }
+        Assert.Equal(0, Pop("first", Now).TryNumber);
+        var first = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.WorkerResponse, Id = "job", Function = "worker", Status = 202,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, "first"))
+        };
+        Assert.True(Apply(state, first).Applied);
+        Capture(false);
+        Assert.False(Apply(state, first with { Action = HttpAdmissionAction.ReturnUnsent }).Applied);
+        long now = Now + 12 * TimeSpan.TicksPerSecond;
+        Assert.Equal(1, Pop("second", now).TryNumber);
+        Assert.True(Apply(state, first with
+        {
+            Action = HttpAdmissionAction.ReturnUnsent,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 1, "second"))
+        }, now).Applied);
+        Assert.Equal(1, Pop("replacement", now).TryNumber);
     }
 
     [Theory]
@@ -380,6 +430,44 @@ public sealed class HttpAdmissionTests
         Assert.False(Apply(state, release, now).Applied);
         Assert.True(state.Queue("Queue:worker").Find("B")!.IsRunning(now));
         Assert.Equal(QueueElementState.Available, state.Queue("Queue:worker").Find("job")!.GetState(now));
+    }
+
+    [Fact]
+    public async Task Disabled_dlq_completion_run_only_prunes_transitioned_proofs()
+    {
+        var state = Create();
+        Apply(state, Policy);
+        DeadLetterStateMachine.Apply(new()
+        {
+            Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now,
+            Policy = new() { Enabled = false, MaxLength = 100, MaxAgeSeconds = 600 }
+        }, state);
+        await EnqueueAsync(state, "held");
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Apply(state, pop);
+        long now = Now + 12 * TimeSpan.TicksPerSecond;
+        foreach (string id in new[] { "one", "two", "three" }) await EnqueueAsync(state, id);
+        Assert.Equal(3, Apply(state, pop with { Id = "batch", Count = 3 }, now).QueueItems!.Length);
+        var original = state.CapturePayload();
+        string[] ids = ["three", "one", "one", "two"];
+        var commands = ids.Select((id, i) => new SlimDataBatchOperation
+        {
+            Key = "Queue:worker", Kind = SlimDataBatchOperationKind.HttpAdmission, NowTicks = now + i,
+            RequestId = $"op-{i}", Value = MemoryPackPayload.Serialize(new HttpAdmissionMutation
+            {
+                Function = "worker", Action = HttpAdmissionAction.Response, Id = id, Status = 200,
+                ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", id, 0, "batch"))
+            })
+        }).ToArray();
+        var results = new SlimDataBatchOperationResult[commands.Length];
+        Assert.Equal(commands.Length, HttpAdmissionStore.ApplyRun(commands, 0, results, state));
+        Assert.Equal([true, true, false, true], results.Select(r => r.Applied));
+        Assert.Equal(4, original.Queue("Queue:worker").Count);
+        Assert.Equal("held", Assert.Single(state.Queue("Queue:worker").Items).Id);
+        var current = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
+        Assert.Single(current.Slots);
+        Assert.Single(current.Awaiting);
+        Assert.True(HttpAdmissionStore.PendingReturn(current, "held"));
     }
 
     [Fact]

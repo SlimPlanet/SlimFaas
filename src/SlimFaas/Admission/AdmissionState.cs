@@ -275,9 +275,6 @@ internal sealed class BudgetView(ReadOnlyMemory<byte> value)
 {
     internal ReadOnlyMemory<byte> Value { get; } = value;
     internal HttpBudget Budget { get; } = MemoryPackPayload.Deserialize<HttpBudget>(value.Span)!;
-    private HttpAdmissionStore.PendingReturns? _pending;
-    internal HttpAdmissionStore.PendingReturns Pending =>
-        LazyInitializer.EnsureInitialized(ref _pending, () => HttpAdmissionStore.PendingReturns.Index(Budget));
 }
 
 internal sealed class FunctionLoad

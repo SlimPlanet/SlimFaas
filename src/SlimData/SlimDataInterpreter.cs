@@ -205,7 +205,7 @@ public static class SlimDataInterpreter
     private static void DoListRightPopCore(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState,
         HttpBudget? strictBudget)
     {
-        DeadLetterStateMachine.SweepQueue(slimDataState, listRightPopCommand.Key, listRightPopCommand.NowTicks);
+        DeadLetterStateMachine.SweepQueue(slimDataState, listRightPopCommand.Key, listRightPopCommand.NowTicks, strictBudget);
         var queue = slimDataState.Queue(listRightPopCommand.Key);
         if (queue.Count == 0) return;
         var nowTicks = listRightPopCommand.NowTicks;
@@ -223,14 +223,18 @@ public static class SlimDataInterpreter
         {
             var budget = strictBudget ?? (streamFunction is null ? null :
                 HttpAdmissionStore.Read(slimDataState.CapturePayload(), streamFunction));
-            var pending = HttpAdmissionStore.PendingReturns.Index(budget);
+            bool changed = false;
             foreach (var element in queue.Expired(nowTicks))
             {
-                if (pending.Contains(element.Id)) continue;
+                if (HttpAdmissionStore.PendingReturn(budget, element.Id)) continue;
                 // Strict dequeue preserves the original backoff even if admission was blocked.
                 long end = strictBudget is null ? nowTicks : element.GetLastRetryTimeTicks() + element.HttpTimeoutTicks;
-                queue = queue.Set(element.End(end, 504));
+                var ended = element.End(end, 504);
+                queue = queue.Set(ended);
+                if (strictBudget is not null || ended.IsFinished(nowTicks))
+                    changed |= budget?.Awaiting.Remove(element.Id) == true;
             }
+            if (changed && strictBudget is null) HttpAdmissionStore.Save(slimDataState, streamFunction!, budget!);
         }
         foreach (var element in queue.Finished)
             queue = queue.Remove(element.Id);

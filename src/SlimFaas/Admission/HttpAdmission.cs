@@ -397,10 +397,9 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         if (!queue.HasExpired(now) || payload.KeyValues.ContainsKey(DeadLetterKeys.Policy(function))) return;
         var load = state.Load(function);
         if (load.ReadBudget(payload, function) is not { Budget.Awaiting.Count: > 0 } view) return;
-        var pending = view.Pending;
         foreach (var item in load.ExpiredPage(queue, now))
         {
-            if (!item.IsFinished(now) || pending.Contains(item.Id) ||
+            if (!item.IsFinished(now) || HttpAdmissionStore.PendingReturn(view.Budget, item.Id) ||
                 !view.Budget.Awaiting.TryGetValue(item.Id, out var proof) ||
                 !HttpAdmissionStore.MatchesProof(function, item, proof)) continue;
             var result = await db.ExecuteHttpAdmissionAsync(new()

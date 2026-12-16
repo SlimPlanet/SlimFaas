@@ -238,15 +238,13 @@ internal static class AdmissionPeerProbe
             int protectedCount = 0;
             if (indexed)
             {
-                var pending = HttpAdmissionStore.PendingReturns.Index(budget);
-                inspections = budget.Slots.Count;
                 (long At, long Ordinal)? cursor = null;
                 do
                 {
                     var page = queue.ExpiredPage(now, ref cursor, 32);
                     if (page.Count is 0 or > 32) throw new InvalidOperationException("Invalid expiry page");
                     foreach (var item in page)
-                        if (item.IsFinished(now) && pending.Contains(item.Id)) protectedCount++;
+                        if (item.IsFinished(now) && HttpAdmissionStore.PendingReturn(budget, item.Id)) protectedCount++;
                 } while (cursor is not null);
             }
             else

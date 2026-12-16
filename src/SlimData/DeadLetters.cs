@@ -189,10 +189,10 @@ internal static class DeadLetterStateMachine
         Remove(state, DeadLetterKeys.Payloads(entry.Function), entry.Id);
     }
 
-    internal static DeadLetterMutationResult Apply(DeadLetterMutation mutation, SlimDataState state)
+    internal static DeadLetterMutationResult Apply(DeadLetterMutation mutation, SlimDataState state, HttpBudget? budget = null)
     {
         var staged = state.Fork();
-        var result = ApplyCore(mutation, staged);
+        var result = ApplyCore(mutation, staged, budget);
         state.Replace(staged.Capture());
         return result;
     }
@@ -201,7 +201,7 @@ internal static class DeadLetterStateMachine
         key.StartsWith("Queue:", StringComparison.Ordinal) &&
         state.KeyValues.ContainsKey(DeadLetterKeys.Policy(key["Queue:".Length..]));
 
-    private static DeadLetterMutationResult ApplyCore(DeadLetterMutation mutation, SlimDataState state)
+    private static DeadLetterMutationResult ApplyCore(DeadLetterMutation mutation, SlimDataState state, HttpBudget? budget)
     {
         string function = mutation.Function;
         string queueKey = "Queue:" + function;
@@ -227,11 +227,14 @@ internal static class DeadLetterStateMachine
                 var metadata = Active(state, function, mutation.ElementId);
                 metadata.Source = mutation.Source;
                 Put(state, DeadLetterKeys.Active(function), mutation.ElementId, MemoryPackSerializer.Serialize(metadata));
-                SlimDataInterpreter.DoListCallbackAsync(new ListCallbackCommand
-                {
-                    Key = queueKey, NowTicks = now,
-                    CallbackElements = [new CallbackElement(mutation.ElementId, mutation.HttpStatus)]
-                }, state).AsTask().GetAwaiter().GetResult();
+                if (budget is not null)
+                    ApplyCallbacksCore(state, queueKey, [new(mutation.ElementId, mutation.HttpStatus)], now, budget);
+                else
+                    SlimDataInterpreter.DoListCallbackAsync(new ListCallbackCommand
+                    {
+                        Key = queueKey, NowTicks = now,
+                        CallbackElements = [new CallbackElement(mutation.ElementId, mutation.HttpStatus)]
+                    }, state).AsTask().GetAwaiter().GetResult();
                 if (state.Queue(queueKey).Find(mutation.ElementId) is null)
                     Remove(state, DeadLetterKeys.Active(function), mutation.ElementId);
                 break;
@@ -295,7 +298,8 @@ internal static class DeadLetterStateMachine
         return true;
     }
 
-    private static void ApplyCallbacksCore(SlimDataState state, string key, IList<CallbackElement> callbacks, long now)
+    private static void ApplyCallbacksCore(SlimDataState state, string key, IList<CallbackElement> callbacks, long now,
+        HttpBudget? budget = null)
     {
         string function = key["Queue:".Length..];
         var queue = state.Queue(key);
@@ -321,10 +325,10 @@ internal static class DeadLetterStateMachine
             else queue = queue.Set(ended);
         }
         state.SetQueue(key, queue);
-        SweepQueue(state, key, now);
+        SweepQueue(state, key, now, budget);
     }
 
-    internal static void SweepQueue(SlimDataState state, string key, long now)
+    internal static void SweepQueue(SlimDataState state, string key, long now, HttpBudget? stagedBudget = null)
     {
         if (!key.StartsWith("Queue:", StringComparison.Ordinal))
             return;
@@ -334,13 +338,15 @@ internal static class DeadLetterStateMachine
             return;
         var queue = state.Queue(key);
         if (queue.Count == 0) return;
-        bool expired = queue.HasExpired(now);
-        var pending = expired && !policy.Enabled
-            ? HttpAdmissionStore.PendingReturns.Index(HttpAdmissionStore.Read(state.CapturePayload(), function))
-            : null;
+        var budget = stagedBudget ?? (queue.HasExpired(now)
+            ? HttpAdmissionStore.Read(state.CapturePayload(), function) : null);
+        bool changed = false;
         foreach (var original in queue.Expired(now).Concat(queue.Finished))
         {
-            if (pending?.Contains(original.Id) == true) continue;
+            if (!policy.Enabled && HttpAdmissionStore.PendingReturn(budget, original.Id)) continue;
+            // Only a transition of this attempt can close its contract. The
+            // caller owns publication when applying a staged admission run.
+            changed |= budget?.Awaiting.Remove(original.Id) == true;
             var element = original;
             var active = Active(state, function, element.Id);
             if (element.IsTimeout(now))
@@ -393,7 +399,7 @@ internal static class DeadLetterStateMachine
             Remove(state, DeadLetterKeys.Active(function), element.Id);
         }
         state.SetQueue(key, queue);
-        if (expired) HttpAdmissionStore.RetireContracts(state, function);
+        if (changed && stagedBudget is null) HttpAdmissionStore.Save(state, function, budget!);
         Prune(state, function, now);
     }
 
@@ -402,8 +408,8 @@ internal static class DeadLetterStateMachine
         if (!key.StartsWith("Queue:", StringComparison.Ordinal))
             return;
         string function = key["Queue:".Length..];
-        if (Read<DeadLetterPolicy>(state, DeadLetterKeys.Policy(function))?.Enabled != true)
-            return;
+        if (Read<DeadLetterPolicy>(state, DeadLetterKeys.Policy(function))?.Enabled != true &&
+            !Get(state, DeadLetterKeys.Active(function)).ContainsKey(id)) return;
         var active = Active(state, function, id);
         active.AwaitingCallback = false;
         active.Source = "Http";

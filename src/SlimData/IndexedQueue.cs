@@ -61,7 +61,7 @@ internal sealed class IndexedQueue
         return count;
     }
 
-    internal (int Available, int Waiting) Counts(long now)
+    internal (int Available, int Waiting) Counts(long now, HttpBudget? protectedBudget = null)
     {
         // Retry delays are inclusive. Account for a wall clock moving backwards
         // without changing the state machine from a local read.
@@ -74,6 +74,7 @@ internal sealed class IndexedQueue
                 if (_items[i].IsWaitingForRetry(now)) { available--; waiting++; }
         foreach (var item in Expired(now))
         {
+            if (HttpAdmissionStore.PendingReturn(protectedBudget, item.Id)) continue;
             var state = item.GetState(now);
             if (state == QueueElementState.Available) available++;
             if (state == QueueElementState.WaitingForRetry) waiting++;
