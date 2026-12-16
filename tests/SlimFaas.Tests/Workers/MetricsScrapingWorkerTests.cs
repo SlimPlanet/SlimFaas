@@ -669,8 +669,10 @@ namespace SlimFaas.Tests.Workers
                 }
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("slots 7\nbacklog 20\n") };
             }));
+            // Disabling admission can restore the normal interval before the first
+            // cycle goes to sleep. Keep that interval within the test deadline.
             using var worker = NewWorker(snapshot, http, true, store, registry, externalSources: health,
-                scrapingEnabled: false, admission: new(), cluster: cluster.Object);
+                scrapingEnabled: false, delayMs: 1000, admission: new(), cluster: cluster.Object);
             await worker.StartAsync(CancellationToken.None);
             try
             {
