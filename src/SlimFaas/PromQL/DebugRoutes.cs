@@ -22,8 +22,8 @@ public static class DebugRoutes
                 guard.EnablePromql();
 
                 // Enregistre les métriques demandées par cette requête
-                if (registry is RequestedMetricsRegistry requested) requested.RegisterDebugQuery(req.Query);
-                else registry.RegisterFromQuery(req.Query);
+                if (registry is not RequestedMetricsRegistry requested) registry.RegisterFromQuery(req.Query);
+                else if (req.Source is null) requested.RegisterDebugQuery(req.Query);
 
                 if (string.IsNullOrWhiteSpace(req.Query))
                     return Results.BadRequest(new ErrorResponse { Error = "query is required" });
@@ -35,8 +35,10 @@ public static class DebugRoutes
                     {
                         var function = replicas.Deployments.Functions.FirstOrDefault(f => f.Deployment == req.Deployment);
                         if (function?.Scale is not { } scale ||
-                            ExternalMetricsSource.Resolve(function.Namespace, function.Deployment, scale, req.Source) is null)
+                            ExternalMetricsSource.Resolve(function.Namespace, function.Deployment, scale, req.Source) is not { } source)
                             return Results.BadRequest(new ErrorResponse { Error = "source requires a deployment and a configured external source" });
+                        if (registry is RequestedMetricsRegistry scoped)
+                            scoped.RegisterExternalDebugQuery(source.Identity, req.Query);
                         var observation = await provider.GetAsync(new(function.Namespace, function.Deployment, scale,
                             new ScaleTrigger(Query: req.Query, Source: req.Source),
                             req.NowUnixSeconds ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds()), cancellationToken);

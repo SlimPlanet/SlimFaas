@@ -457,6 +457,39 @@ public sealed class AdmissionTests
         foreach (var (name, _) in state.Loads) Assert.Equal(1, leader.Demand(name).Executing);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Slow_two_way_pagination_finishes_before_periodic_reconciliation(bool demand)
+    {
+        var clock = new Clock();
+        var state = new AdmissionState(clock);
+        var leader = new AdmissionState(clock);
+        var reporter = new AdmissionReporter();
+        var history = new HistoryHttpMemoryService();
+        for (int i = 0; i < 1665; i++)
+        {
+            if (demand) state.Load($"f-{i}").StartDefault();
+            leader.PublishLocal(new($"f-{i}", "pod", 1, 0, clock.Now, 30000, 1, true, false));
+        }
+        int sent = 0;
+        var seen = new HashSet<string>();
+        for (int i = 0; i < 16; i++)
+        {
+            var page = reporter.Next(state, history, "node", 1);
+            var ack = leader.Exchange(page, 1);
+            Assert.Equal(page.Sequence, ack.Ack);
+            sent += page.Demand.Count;
+            foreach (var sample in ack.Samples) Assert.True(seen.Add(sample.Function));
+            reporter.Accept(page, ack);
+            if (!page.More && !ack.More) break;
+            clock.Now += 800;
+            Assert.True(i < 15);
+        }
+        Assert.Equal(1665, seen.Count);
+        Assert.Equal(demand ? 1665 : 0, sent);
+    }
+
     [Fact]
     public void A_slow_peer_receives_bounded_pages_and_old_incarnations_cannot_overwrite_a_restart()
     {

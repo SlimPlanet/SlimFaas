@@ -295,7 +295,8 @@ namespace SlimFaas.Tests.Workers
             int delayMs = 10_000,
             MetricsScrapingOptions? metricsScrapingOptions = null,
             IMasterService? masterService = null,
-            ExternalMetricsSourceStore? externalSources = null, AdmissionState? admission = null) // le scraping se fait avant le premier Delay
+            ExternalMetricsSourceStore? externalSources = null, AdmissionState? admission = null,
+            DotNext.Net.Cluster.Consensus.Raft.IRaftCluster? cluster = null) // le scraping se fait avant le premier Delay
         {
             // IReplicasService
             var replicas = new Mock<IReplicasService>();
@@ -339,7 +340,7 @@ namespace SlimFaas.Tests.Workers
                 logger: logger,
                 slimFaasOptions: slimFaasOptions,
                 delay: delayMs,
-                externalSources: externalSources, admission: admission
+                externalSources: externalSources, admission: admission, cluster: cluster
             );
         }
 
@@ -406,7 +407,8 @@ namespace SlimFaas.Tests.Workers
                 };
             }));
             var state = new AdmissionState();
-            var store = CreateStore(out var registry, "slots", "backlog");
+            var registry = new TestRequestedMetricsRegistry(["slots", "backlog"]);
+            var store = new InMemoryMetricsStore(registry, maxSeries: 1);
             using var worker = NewWorker(new([a, b], new(1, []), []), http, true, store, registry,
                 externalSources: health, scrapingEnabled: false, admission: state,
                 delayMs: invalidCapacity ? 300 : 10000, metricsScrapingOptions: new() { RequestTimeoutSeconds = 2 });
@@ -434,6 +436,124 @@ namespace SlimFaas.Tests.Workers
                         TimeSpan.FromSeconds(3));
             }
             finally { await worker.StopAsync(CancellationToken.None); }
+        }
+
+        [Fact]
+        public async Task Shared_local_history_accepts_a_slow_read_without_publishing_late_admission()
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0] with { Uid = "A" };
+            a = a with { Pods = [pod], Replicas = 1, Admission = new()
+            {
+                Sync = new(AdmissionMode.Local), Shared = new() { MaxConcurrencyQuery = "max(slots)", ScrapeMs = new(250, 250, 250) }
+            }, Scale = new() { Triggers = [new(Query: "max(backlog)", Threshold: 10)] } };
+            int reads = 0;
+            using var http = new HttpClient(new DelegateHttpHandler(async (_, token) =>
+            {
+                Interlocked.Increment(ref reads);
+                await Task.Delay(350, token);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("slots 7\nbacklog 20\n") };
+            }));
+            var state = new AdmissionState();
+            var registry = new TestRequestedMetricsRegistry(["slots", "backlog"]);
+            var store = new InMemoryMetricsStore(registry, maxSeries: 1);
+            using var worker = NewWorker(new([a], new(1, []), []), http, true, store, registry,
+                scrapingEnabled: false, admission: state, metricsScrapingOptions: new() { RequestTimeoutSeconds = 2 });
+            await RunUntilAndStopAsync(worker, () => store.LatestTimestamp is not null, TimeSpan.FromSeconds(4));
+            Assert.Equal(1, reads);
+            Assert.Null(state.Sample(a.Deployment, "A"));
+            Assert.Equal(20, new PromQlMiniEvaluator(store).Evaluate("max(backlog)", store.LatestTimestamp, a.Deployment));
+        }
+
+        [Fact]
+        public async Task A_debug_query_adds_workers_only_to_the_requested_named_source_without_admission()
+        {
+            const string url = "http://exporter:9090/metrics";
+            var config = new ScaleConfig
+            {
+                Sources = [new("jobs", url)], Triggers = [new(Query: "max(backlog)", Threshold: 10, Source: "jobs")]
+            };
+            var function = new DeploymentInformation("sleeping", "ns", [], new(), 0, Scale: config);
+            var source = ExternalMetricsSource.Resolve("ns", function.Deployment, config, "jobs")!;
+            var registry = new RequestedMetricsRegistry();
+            registry.RegisterFromQuery("max(backlog)");
+            registry.RegisterExternalDebugQuery(source.Identity, "max(workers)");
+            Assert.Empty(registry.DebugMetrics("other"));
+            Assert.DoesNotContain("workers", registry.GetRequestedMetricNames());
+            var health = new ExternalMetricsSourceStore();
+            var store = new InMemoryMetricsStore(registry);
+            using var http = new HttpClient(new MapHttpHandler([(url, HttpStatusCode.OK,
+                "backlog 20\nworkers{zone=\"a\"} 8\nworkers{zone=\"b\"} 4\n")]));
+            using var worker = NewWorker(new([function], new(1, []), []), http, true, store, registry, externalSources: health);
+            await RunUntilAndStopAsync(worker, () => health.Get(source.Identity).State == ScalerState.Valid, TimeSpan.FromSeconds(4));
+            var provider = new PrometheusScalerProvider(new PromQlMiniEvaluator(store), health);
+            var result = await provider.GetAsync(new("ns", function.Deployment, config,
+                new(Query: "max(workers)", Source: "jobs"), health.Get(source.Identity).LastSuccess), CancellationToken.None);
+            Assert.Equal(ScalerState.Valid, result.State);
+            Assert.Equal(8, result.Value);
+        }
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        public async Task Obsolete_shared_read_cannot_replace_the_new_value_or_health(bool disable, bool failure)
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0] with { Uid = "A" };
+            a = a with { Pods = [pod], Replicas = 1, Admission = new()
+            {
+                Sync = new(AdmissionMode.Local), Shared = new() { MaxConcurrencyQuery = "max(slots)" }
+            } };
+            var config = new ScaleConfig
+            {
+                Sources = [new("jobs", Assert.Single(pod.GetMetricsTargets()))],
+                Triggers = [new(Query: "max(backlog)", Threshold: 10, Source: "jobs")]
+            };
+            var b = new DeploymentInformation("sleeping", "ns", [], new(), 0, Scale: config);
+            var source = ExternalMetricsSource.Resolve("ns", b.Deployment, config, "jobs")!;
+            var health = new ExternalMetricsSourceStore();
+            var store = CreateStore(out var registry, "slots", "backlog");
+            var snapshot = new DeploymentsInformations([a, b], new(1, []), []);
+            long term = 1;
+            var cluster = new Mock<DotNext.Net.Cluster.Consensus.Raft.IRaftCluster>();
+            cluster.SetupGet(c => c.AuditTrail.Term).Returns(() => Interlocked.Read(ref term));
+            int reads = 0;
+            var delayed = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var http = new HttpClient(new DelegateHttpHandler(async (_, token) =>
+            {
+                if (Interlocked.Increment(ref reads) == 1)
+                {
+                    using var registration = token.Register(() => retired.TrySetResult());
+                    return await delayed.Task;
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("slots 7\nbacklog 20\n") };
+            }));
+            using var worker = NewWorker(snapshot, http, true, store, registry, externalSources: health,
+                scrapingEnabled: false, admission: new(), cluster: cluster.Object);
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitUntilAsync(() => Volatile.Read(ref reads) == 1, TimeSpan.FromSeconds(3));
+                if (disable) snapshot.Functions[0] = a with { Admission = null };
+                else Interlocked.Increment(ref term);
+                await retired.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                await WaitUntilAsync(() => health.Get(source.Identity).State == ScalerState.Valid, TimeSpan.FromSeconds(3));
+                delayed.SetResult(new HttpResponseMessage(failure ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK)
+                    { Content = new StringContent("slots 1\nbacklog 0\n") });
+                await Task.Delay(100);
+                var provider = new PrometheusScalerProvider(new PromQlMiniEvaluator(store), health);
+                var result = await provider.GetAsync(new("ns", b.Deployment, config, config.Triggers[0],
+                    health.Get(source.Identity).LastSuccess), CancellationToken.None);
+                Assert.Equal(ScalerState.Valid, result.State);
+                Assert.Equal(20, result.Value);
+            }
+            finally
+            {
+                delayed.TrySetCanceled();
+                await worker.StopAsync(CancellationToken.None);
+            }
         }
 
         [Theory]

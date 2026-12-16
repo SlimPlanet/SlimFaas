@@ -30,7 +30,21 @@ public sealed class RequestedMetricsRegistry : IRequestedMetricsRegistry
         new(StringComparer.Ordinal);
 
     private readonly ConcurrentDictionary<string, byte> _debugMetrics = new(StringComparer.Ordinal);
-    internal ICollection<string> DebugMetrics => _debugMetrics.Keys;
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _externalDebug = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _externalNames = new(StringComparer.Ordinal);
+
+    internal IEnumerable<string> DebugMetrics(string? source) => source is null ? _debugMetrics.Keys :
+        _externalDebug.TryGetValue(source, out var metrics) ? metrics.Keys : [];
+
+    internal void RegisterExternalDebugQuery(string source, string query)
+    {
+        var metrics = _externalDebug.GetOrAdd(source, static _ => new(StringComparer.Ordinal));
+        foreach (var name in PromQlQueryCompiler.Compile(query).ReferencedMetricNames)
+        {
+            _externalNames.TryAdd(name, 0);
+            metrics.TryAdd(name, 0);
+        }
+    }
 
     internal void RegisterDebugQuery(string promql) => RegisterQuery(promql, true);
     public void RegisterFromQuery(string promql) => RegisterQuery(promql, false);
@@ -68,7 +82,7 @@ public sealed class RequestedMetricsRegistry : IRequestedMetricsRegistry
         var braceIndex = metricKey.IndexOf('{', StringComparison.Ordinal);
         var name = braceIndex < 0 ? metricKey : metricKey[..braceIndex];
 
-        return _metrics.ContainsKey(name);
+        return _metrics.ContainsKey(name) || _externalNames.ContainsKey(name);
     }
 
 }

@@ -7,6 +7,8 @@ internal sealed class AdmissionReporter
     private readonly Dictionary<string, HttpDemand> _sent = new(StringComparer.Ordinal);
     private readonly Queue<string> _pending = new();
     private long _scanStarted;
+    private bool _reconciling;
+    private bool _samplesPending;
     private readonly long _incarnation = DateTime.UtcNow.Ticks;
     private long _sequence;
     private long _cursor;
@@ -17,6 +19,8 @@ internal sealed class AdmissionReporter
     {
         _cursor = 0;
         _reconcileAt = 0;
+        _reconciling = false;
+        _samplesPending = false;
         _pending.Clear();
         _sent.Clear();
     }
@@ -24,12 +28,12 @@ internal sealed class AdmissionReporter
     internal AdmissionReport Next(AdmissionState state, HistoryHttpMemoryService history, string node, long term)
     {
         long now = state.Now;
-        bool reset = _pending.Count == 0 && now >= _reconcileAt;
+        bool reset = !_reconciling && _pending.Count == 0 && now >= _reconcileAt;
         if (reset)
         {
             _sent.Clear();
-            _cursor = 0;
-            _reconcileAt = now + 10000;
+            if (!_samplesPending) _cursor = 0;
+            _reconciling = true;
         }
         long recent = state.Clock.GetUtcNow().Ticks - AdmissionState.LifetimeMs * TimeSpan.TicksPerMillisecond;
         HttpDemand Read(string name, FunctionLoad load)
@@ -62,6 +66,12 @@ internal sealed class AdmissionReporter
     {
         foreach (var (name, value) in sent.Demand) _sent[name] = value;
         _cursor = received.Cursor;
+        _samplesPending = received.More;
+        if (!sent.More && _reconciling)
+        {
+            _reconciling = false;
+            _reconcileAt = sent.ObservedMs + 10000;
+        }
         if (sent.More || received.More) return 1;
         if (sent.Demand.Count > 0 || received.Samples.Length > 0)
             return _idleMs = 100;
