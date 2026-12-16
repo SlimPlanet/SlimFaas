@@ -110,7 +110,7 @@ public static class DeadLetterEndpoints
     }
 
     private static async Task<IResult> ReplayQuarantined(string function, string elementId, HttpContext context,
-        IDatabaseService database, IDeadLetterService service, CancellationToken cancellationToken)
+        IDatabaseService database, IDeadLetterService service, IReplicasService replicas, CancellationToken cancellationToken)
     {
         if (!Valid(function, elementId)) return TypedResults.BadRequest("Invalid identifier.");
         string version = context.Request.Headers.IfMatch.ToString();
@@ -127,6 +127,10 @@ public static class DeadLetterEndpoints
             Function = function, OriginalElementId = elementId, Value = item.Value.ToArray()
         }, cancellationToken);
         if (body is null) return TypedResults.Conflict("The retained payload is unavailable.");
+        // A body pull can outlive discovery. Resolve the HTTP deployment at
+        // handoff, before making this attempt runnable for a future owner.
+        if (replicas.Deployments.FindFunction(function) is null or { Namespace: "websocket-virtual" })
+            return TypedResults.Conflict("The HTTP function no longer exists.");
         var result = await database.ExecuteHttpAdmissionAsync(new()
         {
             Action = HttpAdmissionAction.ReplayQuarantined, Function = function, Id = elementId, ProofHash = version[1..^1]

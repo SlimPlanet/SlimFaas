@@ -231,9 +231,7 @@ public static class SlimDataInterpreter
                 long end = strictBudget is null ? nowTicks : element.GetLastRetryTimeTicks() + element.HttpTimeoutTicks;
                 var ended = element.End(end, 504);
                 queue = queue.Set(ended);
-                if (ended.IsFinished(nowTicks)) changed |= budget?.ForgetReplay(element.Id) == true;
-                if (strictBudget is not null || ended.IsFinished(nowTicks))
-                    changed |= budget?.Awaiting.Remove(element.Id) == true;
+                changed |= budget?.RetireAttempt(element.Id, retry: !ended.IsFinished(nowTicks)) == true;
             }
             if (changed && strictBudget is null) HttpAdmissionStore.Save(slimDataState, streamFunction!, budget!);
         }

@@ -56,7 +56,8 @@ public sealed class DeadLetterEndpointTests
         return new(payload, [new("billing", true, true, 3, Now, Now, 604800, 10000, Now, 3)], Now, 3);
     }
 
-    private static async Task<IHost> Start(Mock<IDeadLetterService> service, IDatabaseService? database = null)
+    private static async Task<IHost> Start(Mock<IDeadLetterService> service, IDatabaseService? database = null,
+        IReplicasService? replicas = null)
     {
         return await new HostBuilder().ConfigureWebHost(builder => builder.UseTestServer().ConfigureServices(services =>
         {
@@ -65,7 +66,7 @@ public sealed class DeadLetterEndpointTests
             services.AddSingleton(service.Object);
             services.AddSingleton(database ?? Mock.Of<IDatabaseService>());
             services.AddSingleton<ISlimFaasPorts, SlimFaasPortsMock>();
-            services.AddSingleton<IReplicasService, MemoryReplicasService>();
+            services.AddSingleton<IReplicasService>(replicas ?? new MemoryReplicasService());
             services.AddSingleton<IWebSocketFunctionRepository, WebSocketFunctionRepositoryMock>();
         }).Configure(app =>
         {
@@ -107,9 +108,10 @@ public sealed class DeadLetterEndpointTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Lost_owner_after_snapshot_restore_can_be_replayed_once_only_after_retirement(bool disabled)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Lost_owner_after_snapshot_restore_can_be_replayed_once_only_after_retirement(bool disabled, bool filtered)
     {
         const string key = "Queue:billing";
         const string url = "http://localhost:5000/data/dead-letters/billing/quarantine";
@@ -136,8 +138,12 @@ public sealed class DeadLetterEndpointTests
         }
         var config = new HttpAdmissionMutation { Function = "billing", Term = 1, Revision = 1, Maximum = 1,
             Pods = [new("pod", "uid", 1, true, true)] };
-        Assert.True(Commit(config).Applied);
-        var pop = config with { Action = HttpAdmissionAction.Dequeue, Id = "lost-pop", Incarnation = "uid" };
+        if (!filtered) Assert.True(Commit(config).Applied);
+        var pop = config with
+        {
+            Action = filtered ? HttpAdmissionAction.DequeueFiltered : HttpAdmissionAction.Dequeue,
+            Id = "lost-pop", Incarnation = "uid"
+        };
         Assert.Single(Commit(pop).QueueItems!);
         var saved = state.CapturePayload();
         state = new SlimDataState(saved.Hashsets, saved.KeyValues, saved.Queues);
@@ -147,7 +153,10 @@ public sealed class DeadLetterEndpointTests
             snapshot with { State = state.CapturePayload() });
         var database = new Mock<IDatabaseService>();
         database.Setup(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>())).ReturnsAsync((HttpAdmissionMutation command) => Commit(command));
-        using var host = await Start(service, database.Object);
+        var inventory = new Mock<IReplicasService>();
+        var billing = new DeploymentInformation("billing", "default", [], new(), 0);
+        inventory.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations([billing], new(1, []), []));
+        using var host = await Start(service, database.Object, inventory.Object);
         var client = host.GetTestClient();
         async Task<QuarantinedAttempt> Read()
         {
@@ -156,7 +165,7 @@ public sealed class DeadLetterEndpointTests
             return Assert.Single(JsonSerializer.Deserialize(body, DeadLetterJsonContext.Default.QuarantinePage)!.Items);
         }
         var held = await Read();
-        Assert.False(held.CanReplay);
+        Assert.Equal(filtered, held.CanReplay);
         async Task<HttpStatusCode> Replay(string version)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, url + "/job/requeue");
@@ -165,9 +174,12 @@ public sealed class DeadLetterEndpointTests
             return response.StatusCode;
         }
         Assert.Equal(HttpStatusCode.BadRequest, await Replay(new string('Z', 64)));
-        Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
-        Assert.True(Commit(config with { Term = 2, Revision = 2, Retired = ["uid"],
-            Pods = [new("pod", "new", 1, true, true)], ValidUntilTicks = now }).Applied);
+        if (!filtered)
+        {
+            Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
+            Assert.True(Commit(config with { Term = 2, Revision = 2, Retired = ["uid"],
+                Pods = [new("pod", "new", 1, true, true)], ValidUntilTicks = now }).Applied);
+        }
         Assert.True((await Read()).CanReplay);
         Assert.Contains("slimfaas_http_quarantined_attempts{function=\"billing\"} 1",
             await client.GetStringAsync("http://localhost:5000/data/dead-letters/-/metrics"), StringComparison.Ordinal);
@@ -179,6 +191,11 @@ public sealed class DeadLetterEndpointTests
         Assert.Equal(held.Version, (await Read()).Version);
         database.Verify(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>()), Times.Never);
         available = true;
+        inventory.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations([], new(1, []), []));
+        Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
+        Assert.Equal(held.Version, (await Read()).Version);
+        database.Verify(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>()), Times.Never);
+        inventory.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations([billing], new(1, []), []));
         Assert.Equal(HttpStatusCode.Accepted, await Replay(held.Version));
         Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
         saved = state.CapturePayload();

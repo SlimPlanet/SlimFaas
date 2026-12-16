@@ -407,11 +407,19 @@ public sealed class HttpAdmissionTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Ordinary_worker_success_retires_only_the_superseded_callback(bool unrelatedSlot)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Ordinary_worker_success_retires_only_the_superseded_callback(bool unrelatedSlot, bool managed)
     {
         var state = Create();
+        if (managed)
+            DeadLetterStateMachine.Apply(new()
+            {
+                Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now,
+                Policy = new() { Enabled = true, MaxLength = 100, MaxAgeSeconds = 600 }
+            }, state);
         Apply(state, Policy);
         if (unrelatedSlot) Apply(state, Claim(3));
         await EnqueueAsync(state);
@@ -423,7 +431,7 @@ public sealed class HttpAdmissionTests
             ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
         }).Applied);
         Apply(state, Policy with { Revision = 2, Maximum = 0, Pods = [] });
-        long now = Now + 12 * TimeSpan.TicksPerSecond;
+        long now = Now + 10 * TimeSpan.TicksPerSecond;
         SlimDataInterpreter.Pop(new() { Key = "Queue:worker", NowTicks = now, Count = 1, TransactionId = "timeout" }, state, new());
         now += 2 * TimeSpan.TicksPerSecond;
         var result = new SlimDataBatchOperationResult();
@@ -436,7 +444,17 @@ public sealed class HttpAdmissionTests
         };
         Assert.False(Apply(state, reply with { ProofHash = "wrong" }, now).Applied);
         Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Awaiting);
-        Assert.True(Apply(state, reply, now).Applied);
+        var callback = reply with { Action = HttpAdmissionAction.Callback, Source = "LegacyCallback", ProofHash = null };
+        var late = callback with { ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id)) };
+        Assert.False(Apply(state, callback, now).Applied);
+        Assert.False(Apply(state, late, now).Applied);
+        Assert.True(Apply(state.Fork(), reply, now).Applied);
+        Assert.True(Apply(state, reply with { Status = 202 }, now).Applied);
+        var snapshot = state.CapturePayload();
+        state = new(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        Assert.False(Apply(state, callback, now).Applied);
+        Assert.False(Apply(state, late, now).Applied);
+        Assert.True(Apply(state, callback with { ProofHash = reply.ProofHash }, now).Applied);
         Assert.Empty(state.Queue("Queue:worker").Items);
         var budget = HttpAdmissionStore.Read(state.CapturePayload(), "worker");
         if (unrelatedSlot)

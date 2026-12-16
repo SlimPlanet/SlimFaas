@@ -53,12 +53,21 @@ internal sealed partial class HttpBudget
     [MemoryPackIgnore]
     internal int ExpiryVisits { get; set; }
 
-    // Keep the replay flag separate from the current attempt contract. It
-    // survives a return to try zero, new transactions and changes of policy.
+    // Keep proof requirements separate from the current attempt contract.
+    // Reuse the persisted replay marker after ambiguous callback timeouts.
     private const string ReplayKey = "\0replayed:";
     internal void RequireProof(string id) => Awaiting[ReplayKey + id] = "";
     internal bool RequiresProof(string id) => Awaiting.ContainsKey(ReplayKey + id);
     internal bool ForgetReplay(string id) => Awaiting.Remove(ReplayKey + id);
+
+    internal bool RetireAttempt(string id, bool retry)
+    {
+        bool changed = Awaiting.Remove(id, out var contract);
+        if (!retry) return ForgetReplay(id) || changed;
+        // A timed-out strict callback can still arrive after an ordinary pop.
+        if (changed && !HttpAdmissionStore.IsFiltered(contract!)) RequireProof(id);
+        return changed;
+    }
     public Dictionary<string, string> Awaiting { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -364,6 +373,7 @@ internal static class HttpAdmissionStore
     private const string Pending = "pending:";
     private const string Filtered = "filtered:";
     private const string Settled = "settled:";
+    internal static bool IsFiltered(string contract) => contract.StartsWith(Filtered, StringComparison.Ordinal);
 
     // The transaction contract is the return index. Retiring a backend releases
     // capacity but cannot prove a POST was sent. A late outcome closes the return
@@ -451,12 +461,15 @@ internal static class HttpAdmissionStore
             if (contract == Settled + expected) return false;
             bool pending = contract == Pending + expected || TransportIndex(budget, transports, expected) >= 0;
             bool running = item.IsRunning(now);
+            // Older snapshots can contain the previous strict 202 proof on a
+            // running legacy retry. Preserve its protection on the next write.
+            bool superseded = contract is not null && !awaitingCallback && !pending && !IsFiltered(contract);
             if (m.Action == HttpAdmissionAction.Callback)
             {
                 // A late legacy success may still settle the original attempt until it is replaced.
                 // Strict proofs remain binding even after the annotation is removed.
                 if (pending || contract == Filtered + expected || (awaitingCallback && !running) ||
-                    m.ProofHash is null && (budget.RequiresProof(item.Id) || awaitingCallback && item.NumberOfTries() != 1) ||
+                    m.ProofHash is null && (superseded || budget.RequiresProof(item.Id) || awaitingCallback && item.NumberOfTries() != 1) ||
                     m.ProofHash is not null && m.ProofHash != expected) return false;
                 // Legacy attempts have neither a pending proof nor a strict 202.
                 if (awaitingCallback) result.ElementId = item.Id;
@@ -473,11 +486,13 @@ internal static class HttpAdmissionStore
             {
                 // Metric-filtered Local and Default pops carry a transaction proof but no strict slot.
                 if (!pending && DeadLetterStateMachine.IsAwaitingCallback(state, m.Function, m.Id)) return false;
+                if (superseded) budget.RequireProof(item.Id);
                 RestoreAttempt(state, key, queue, item, budget);
                 return true;
             }
 
             if (m.Action == HttpAdmissionAction.Response && !pending) return false;
+            if (superseded) budget.RequireProof(item.Id);
             bool awaiting = m.Status == 202;
             // The validated ordinary pop supersedes any older strict callback proof.
             // Transport slots are settled separately, by their own proof.

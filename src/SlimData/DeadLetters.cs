@@ -348,7 +348,6 @@ internal static class DeadLetterStateMachine
             if (!policy.Enabled && HttpAdmissionStore.PendingReturn(budget, original.Id)) continue;
             // Only a transition of this attempt can close its contract. The
             // caller owns publication when applying a staged admission run.
-            changed |= budget?.Awaiting.Remove(original.Id) == true;
             var element = original;
             var active = Active(state, function, element.Id);
             if (element.IsTimeout(now))
@@ -361,13 +360,14 @@ internal static class DeadLetterStateMachine
                 element.RetryQueueElements[^1].EndTimeStamp > 0 &&
                 element.RetryQueueElements[^1].HttpCode is >= 200 and < 300 &&
                 element.RetryQueueElements[^1].HttpCode != 202;
-            if (!success && !element.IsFinished(now))
+            bool retry = !success && !element.IsFinished(now);
+            changed |= budget?.RetireAttempt(element.Id, retry) == true;
+            if (retry)
             {
                 queue = queue.Set(element);
                 continue;
             }
             queue = queue.Remove(element.Id);
-            changed |= budget?.ForgetReplay(element.Id) == true;
             var last = element.RetryQueueElements[^1];
             bool timedOut = active.Source is "DeliveryTimeout" or "CallbackTimeout";
             if (policy.Enabled && !success && last.HttpCode != SlimDataInterpreter.DeleteFromQueueCode)
