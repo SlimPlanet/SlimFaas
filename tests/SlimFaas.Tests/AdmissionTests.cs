@@ -422,6 +422,42 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void Slow_pages_refresh_waiting_to_streaming_and_keep_the_view_incomplete_until_reconciliation()
+    {
+        var clock = new Clock();
+        var state = new AdmissionState(clock);
+        var leader = new AdmissionState(clock);
+        var snapshot = new DeploymentsInformations([Function(AdmissionMode.Local)], new(2, [Pod with { Name = "gateway" }]), []);
+        leader.Retain(snapshot, 1, "leader");
+        var reporter = new AdmissionReporter();
+        var history = new HistoryHttpMemoryService();
+        for (int i = 0; i <= 5 * AdmissionReport.Limit; i++) Assert.True(state.Load($"f-{i}").TryWait(1));
+        var first = reporter.Next(state, history, "gateway", 1);
+        reporter.Accept(first, leader.Exchange(first, 1));
+        foreach (var (_, load) in state.Loads)
+        {
+            load.StopWaiting();
+            load.StartDefault();
+        }
+        for (int i = 0; i < 5; i++)
+        {
+            clock.Now += 800;
+            var page = reporter.Next(state, history, "gateway", 1);
+            Assert.True(page.More);
+            Assert.All(page.Demand.Values, v => Assert.Equal(new HttpDemand(0, 1), v));
+            var response = leader.Exchange(page, 1);
+            Assert.Equal(page.Sequence, response.Ack);
+            reporter.Accept(page, response);
+            Assert.True(leader.Incomplete);
+        }
+        var final = reporter.Next(state, history, "gateway", 1);
+        Assert.False(final.More);
+        reporter.Accept(final, leader.Exchange(final, 1));
+        Assert.False(leader.Incomplete);
+        foreach (var (name, _) in state.Loads) Assert.Equal(1, leader.Demand(name).Executing);
+    }
+
+    [Fact]
     public void A_slow_peer_receives_bounded_pages_and_old_incarnations_cannot_overwrite_a_restart()
     {
         var state = new AdmissionState();

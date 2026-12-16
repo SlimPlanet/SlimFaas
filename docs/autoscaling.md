@@ -873,11 +873,11 @@ replacement.
 
 For modes selecting a sync pod, gateways report disjoint waiting and executing counts. Ready and running durable work comes from the shared queue once. Delayed retries enter demand when eligible. Pending requests remain visible even if every pod is blocked. Running streams protect active work during scale-down.
 
-When a pod and a named scaling source share a metrics URL, one fetch can serve both consumers. Each keeps its own history and eligibility state. This lets a sleeping function wake from a metric exposed by another function.
+When a pod and a named scaling source share a metrics URL, one fetch can serve both consumers. Each keeps its own history, timeout and eligibility state. A late response can update a slower external scaler while the admission sample expires. Each scrape applies the series limit to the metric families requested on that target. An invalid family affects only consumers that require it. This lets a sleeping function wake from a metric exposed by another function.
 
-A gateway finishes each set of demand changes in pages of up to 128 functions before collecting the next set. A restarted gateway whose clock moved backwards can replace the old session with a fresh reset after the three-second peer lifetime. The leader rejects delayed frames from displaced sessions.
+A gateway finishes each set of demand changes in pages of up to 128 functions before collecting the next set. The gateway reads demand as it sends each page. If the pass spans the three-second peer lifetime, it reconciles changes before declaring the view complete. A restarted gateway whose clock moved backwards can replace the old session with a fresh reset after the three-second peer lifetime. The leader rejects delayed frames from displaced sessions.
 
-Each scaling pass reads peer demand and the completeness of paged reports together. While a report is incomplete, the leader blocks scale-down. Accepted increases driven by HTTP demand count against the scale-up policy period even when the function has no explicit trigger. Waking a sleeping function keeps the existing exemption.
+Each scaling pass reads peer demand, activity and the completeness of paged reports together after the scaler providers finish. While a report is incomplete, the leader blocks scale-down. Accepted increases driven by HTTP demand count against the scale-up policy period even when the function has no explicit trigger. Waking a sleeping function keeps the existing exemption.
 
 ## Debug HTTP endpoints
 

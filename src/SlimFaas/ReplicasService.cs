@@ -106,20 +106,6 @@ public class ReplicasService(
         var nowUtc = _nowProvider();
         long nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
 
-        var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)
-            ? admission?.CapturePeers() : null;
-        long maximumTicks = 0L;
-        var ticksLastCall = new Dictionary<string, long>(StringComparer.Ordinal);
-
-        foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
-        {
-            long tickLastCall = historyHttpService.GetTicksLastCall(deploymentInformation.Deployment);
-            if (deploymentInformation.Admission?.SelectPod == true && admission is not null)
-                tickLastCall = Math.Max(tickLastCall, Math.Min(nowUtc.Ticks, admission.Demand(deploymentInformation.Deployment, peers).RecentTicks));
-            ticksLastCall.Add(deploymentInformation.Deployment, tickLastCall);
-            maximumTicks = Math.Max(maximumTicks, tickLastCall);
-        }
-
         // Read signals once, before dependency ordering, without consuming any scale policies.
         var evaluations = new Dictionary<string, ScalerEvaluation>(StringComparer.Ordinal);
         foreach (var function in currentDeployments.Functions)
@@ -129,9 +115,27 @@ public class ReplicasService(
                 evaluations[function.Deployment] = await autoScaler.EvaluateAsync(function, nowUnixSeconds,
                     externalOnly: function.Replicas == 0);
         }
+        // A provider can take longer than the peer lifetime. Capture local activity
+        // and peer demand together after all asynchronous evaluations.
+        nowUtc = _nowProvider();
+        nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
+        var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)
+            ? admission?.CapturePeers() : null;
         var streamWork = streamDemand?.Capture();
         var http = currentDeployments.Functions.Where(f => f.Admission?.SelectPod == true && admission is not null)
             .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
+        long maximumTicks = 0L;
+        var ticksLastCall = new Dictionary<string, long>(StringComparer.Ordinal);
+
+        foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
+        {
+            long tickLastCall = historyHttpService.GetTicksLastCall(deploymentInformation.Deployment);
+            if (http.TryGetValue(deploymentInformation.Deployment, out var observed))
+                tickLastCall = Math.Max(tickLastCall, Math.Min(nowUtc.Ticks, observed.RecentTicks));
+            ticksLastCall.Add(deploymentInformation.Deployment, tickLastCall);
+            maximumTicks = Math.Max(maximumTicks, tickLastCall);
+        }
+
         var allWork = streamWork is null ? new Dictionary<string, long>(StringComparer.Ordinal)
             : new Dictionary<string, long>(streamWork, StringComparer.Ordinal);
         foreach (var (function, demand) in http)

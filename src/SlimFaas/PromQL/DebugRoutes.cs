@@ -22,7 +22,8 @@ public static class DebugRoutes
                 guard.EnablePromql();
 
                 // Enregistre les métriques demandées par cette requête
-                registry.RegisterFromQuery(req.Query);
+                if (registry is RequestedMetricsRegistry requested) requested.RegisterDebugQuery(req.Query);
+                else registry.RegisterFromQuery(req.Query);
 
                 if (string.IsNullOrWhiteSpace(req.Query))
                     return Results.BadRequest(new ErrorResponse { Error = "query is required" });

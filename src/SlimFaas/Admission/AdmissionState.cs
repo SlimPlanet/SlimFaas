@@ -53,7 +53,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     private readonly ConcurrentDictionary<string, Peer> _peers = new(StringComparer.Ordinal);
     private string[] _expected = [];
     private long _term;
-    private const int LifetimeMs = 3000;
+    internal const int LifetimeMs = 3000;
     internal bool Incomplete => CapturePeers().Incomplete;
     private readonly SortedSet<(long Sequence, PodSample? Sample)> _ordered = new(
         Comparer<(long Sequence, PodSample? Sample)>.Create(static (a, b) => a.Sequence.CompareTo(b.Sequence)));
@@ -354,6 +354,7 @@ internal sealed class PodEvaluator
     private readonly CompiledPromQlQuery[] _queries;
     private readonly RequestedMetricsRegistry _registry = new();
     private readonly SharedAdmission _shared;
+    internal IReadOnlyCollection<string> MetricNames { get; }
 
     internal PodEvaluator(SharedAdmission policy)
     {
@@ -365,6 +366,7 @@ internal sealed class PodEvaluator
             _capacity = PromQlQueryCompiler.Compile(query);
         }
         foreach (var rule in policy.Rules) registry.RegisterFromQuery(rule.Query);
+        MetricNames = registry.GetRequestedMetricNames();
         _queries = policy.Rules.Select(r => PromQlQueryCompiler.Compile(r.Query)).ToArray();
         _blocked = new bool[_queries.Length];
         // An unknown previous state cannot reopen a pod in the hysteresis band.

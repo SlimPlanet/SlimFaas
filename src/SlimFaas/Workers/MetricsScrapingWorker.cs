@@ -419,6 +419,39 @@ public class MetricsScrapingWorker(
         }
     }
 
+    private IReadOnlyCollection<string> SelectMetrics(Consumer[] consumers, IReadOnlyCollection<string> registered)
+    {
+        if (consumers.Length == 1 && consumers[0] is { Target: { } pod, History: false })
+            return pod.Evaluator.MetricNames;
+        var selection = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var consumer in consumers)
+        {
+            if (consumer.Target is { } target) selection.UnionWith(target.Evaluator.MetricNames);
+            if (!consumer.History) continue;
+            // Keep the existing general-purpose history path for ordinary targets.
+            if (consumer is { Target: null, Source: null }) return registered;
+            if (consumer.Source is null && scrapingGuard.IsEnabled && requestedMetricsRegistry is RequestedMetricsRegistry registry)
+                selection.UnionWith(registry.DebugMetrics);
+            var function = replicasService.Deployments.FindFunction(consumer.Source?.Function ?? consumer.Name);
+            if (function?.Scale is not { } config) continue;
+            foreach (var trigger in config.Triggers)
+            {
+                if (trigger.Source != consumer.Source?.Name || string.IsNullOrWhiteSpace(trigger.Query)) continue;
+                try { selection.UnionWith(PromQlQueryCompiler.Compile(trigger.Query).ReferencedMetricNames); }
+                catch (FormatException) { /* The scaler reports invalid queries. */ }
+            }
+        }
+        return selection;
+    }
+
+    private TimeSpan TimeoutFor(Consumer consumer)
+    {
+        var limit = TimeSpan.FromSeconds(_metricsScrapingOptions.RequestTimeoutSeconds);
+        return consumer.Target is { } target
+            ? TimeSpan.FromMilliseconds(Math.Min(limit.TotalMilliseconds, Math.Clamp(target.IntervalMs, 200, 1500)))
+            : limit;
+    }
+
     private async Task ScrapeTargetAsync(string url, long timestamp, IReadOnlyCollection<string> requestedMetricNames,
         Consumer[] consumers, CancellationToken stoppingToken)
     {
@@ -444,11 +477,8 @@ public class MetricsScrapingWorker(
             var http = httpClientFactory.CreateClient(nameof(MetricsScrapingWorker));
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             using var scrapeTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            var timeout = TimeSpan.FromSeconds(_metricsScrapingOptions.RequestTimeoutSeconds);
-            foreach (var consumer in consumers)
-                if (consumer.Target is { } target)
-                    timeout = TimeSpan.FromMilliseconds(Math.Min(timeout.TotalMilliseconds, Math.Clamp(target.IntervalMs, 200, 1500)));
-            scrapeTimeout.CancelAfter(timeout);
+            // A shared read may outlive individual admission deadlines.
+            scrapeTimeout.CancelAfter(consumers.Max(TimeoutFor));
             if (protocols is not null && consumers.FirstOrDefault(c => c.Source is null) is { } local)
                 await ApplyFunctionProtocolAsync(req, replicasService.Deployments.FindFunction(local.Name), protocols, scrapeTimeout.Token);
             using var resp = await http.SendAsync(
@@ -473,14 +503,20 @@ public class MetricsScrapingWorker(
                 .ReadAsStreamAsync(scrapeTimeout.Token)
                 .ConfigureAwait(false);
             bool adaptive = consumers.Any(c => c.Target is not null);
-            var invalid = adaptive ? new HashSet<string>(StringComparer.Ordinal) : null;
-            var parsed = await PrometheusStreamParser.ParseAsync(body, requestedMetricNames, _metricsScrapingOptions,
-                scrapeTimeout.Token, rejectInvalidSamples: !adaptive && consumers.Any(c => c.Source is not null),
-                invalidMetrics: invalid);
+            var invalid = adaptive || consumers.Any(c => c.Source is not null) ? new HashSet<string>(StringComparer.Ordinal) : null;
+            var parsed = await PrometheusStreamParser.ParseAsync(body, SelectMetrics(consumers, requestedMetricNames),
+                _metricsScrapingOptions, scrapeTimeout.Token, invalidMetrics: invalid);
+            scrapeTimeout.Token.ThrowIfCancellationRequested();
+            var elapsed = Stopwatch.GetElapsedTime(started);
             if (adaptive) AdmissionTelemetry.Bytes.Add(parsed.BytesRead);
             foreach (var c in consumers)
             {
                 if (c.Target is not { } target || !masterService.IsMaster || target.Term != (cluster?.AuditTrail.Term ?? 0)) continue;
+                if (elapsed >= TimeoutFor(c))
+                {
+                    MetricsScrapingTelemetry.RecordFailure(c.Name, "timeout");
+                    continue;
+                }
                 var sample = target.Evaluator.Evaluate(c.Name, target.Uid, target.Term, 0,
                     admission!.Now, target.IntervalMs, parsed.Metrics);
                 target.Success = parsed.Status == PrometheusStreamParseStatus.Success;
@@ -495,6 +531,7 @@ public class MetricsScrapingWorker(
 
             foreach (var c in consumers)
             {
+                if (elapsed >= TimeoutFor(c)) continue;
                 if (c.Source is { } source)
                     PublishExternal(source, targetIdentity, parsed.Metrics, invalid);
                 else

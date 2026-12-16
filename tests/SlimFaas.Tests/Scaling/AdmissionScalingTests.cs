@@ -23,6 +23,42 @@ public sealed class AdmissionScalingTests
         }
     }
 
+    private sealed class PausedProvider : IScalerProvider
+    {
+        internal readonly TaskCompletionSource Paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask<ScalerResult> GetAsync(ScalerContext context, CancellationToken cancellationToken)
+        {
+            Paused.TrySetResult();
+            await Resume.Task.WaitAsync(cancellationToken);
+            return new(ScalerState.Valid, 0);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Scaling_observes_streams_reported_while_another_provider_is_paused(bool streaming)
+    {
+        var provider = new PausedProvider();
+        var fixture = new ScalingTestFixture(provider: provider);
+        await fixture.SetFunctions(functions: [
+            new("slow", "default", [], new(), 1, Scale: fixture.Config),
+            new("worker", "default", [], new(), 2, Admission: Policy)
+        ]);
+        var report = new AdmissionReport("gateway", [], 1, 0, 1, 1, fixture.Admission.Now, true);
+        fixture.Admission.Exchange(report, 1);
+        var cycle = fixture.Replicas.CheckScaleAsync("default");
+        await provider.Paused.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (streaming)
+            fixture.Admission.Exchange(report with { Reset = false, Sequence = 2,
+                Demand = new() { ["worker"] = new(0, 1) } }, 1);
+        provider.Resume.SetResult();
+        await cycle.WaitAsync(TimeSpan.FromSeconds(3));
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "worker" && r.Replicas < 2)),
+            streaming ? Times.Never() : Times.Once());
+    }
+
     [Fact]
     public async Task Accepted_http_only_scale_up_consumes_the_period_budget()
     {

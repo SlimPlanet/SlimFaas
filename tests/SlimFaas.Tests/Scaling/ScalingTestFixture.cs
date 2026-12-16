@@ -38,11 +38,11 @@ internal sealed class ScalingTestFixture
         Triggers = [new(MetricName: "pending", Query: "sum(jobs_pending)", Threshold: 10, Source: "jobs")]
     };
 
-    public ScalingTestFixture(bool diagnostics = true)
+    public ScalingTestFixture(bool diagnostics = true, IScalerProvider? provider = null)
     {
         Registry.RegisterFromQuery("jobs_pending");
         Metrics = new(Registry);
-        Scaler = new(new PrometheusScalerProvider(new(Metrics, TimeSpan.FromSeconds(6)), Sources), History);
+        Scaler = new(provider ?? new PrometheusScalerProvider(new(Metrics, TimeSpan.FromSeconds(6)), Sources), History);
         Diagnostics = new(Options, Time); Diagnostics.SetLeadership(true);
         Replicas = new(Kubernetes.Object, Http, Scaler, NullLogger<ReplicasService>.Instance, Registry, Options,
             () => Time.Now.UtcDateTime, diagnostics ? Diagnostics : null, Sources, StreamDemand, admission: Admission);

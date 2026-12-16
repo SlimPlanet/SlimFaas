@@ -18,6 +18,8 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
 {
     private readonly AdmissionReporter _reporter = new();
     private long _term;
+    private DeploymentsInformations? _inventory;
+    private HashSet<string>? _budgets;
 
     internal static void Map(IEndpointRouteBuilder app) =>
         app.MapPost("/internal/admission", ExchangeAsync).AddEndpointFilter<HostPortEndpointFilter>();
@@ -48,19 +50,43 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                 {
                     _reporter.Reset();
                     _term = term;
+                    _inventory = null;
+                    _budgets = null;
                 }
                 bool enabled = snapshot.Functions.Any(f => f.Admission?.SelectPod == true);
                 if (enabled) state.Retain(snapshot, term, activity.NodeId);
-                if (master.IsMaster)
+                bool leaderNow = master.IsMaster;
+                if (!leaderNow)
+                {
+                    _inventory = null;
+                    _budgets = null;
+                }
+                if (leaderNow)
                 {
                     if (enabled) delay = 50;
                     // Committed reservations outlive the annotation, even on the last strict function.
                     var payload = data.Invoke();
+                    if (snapshot.PresentReplicaIds is not null && !ReferenceEquals(snapshot, _inventory))
+                    {
+                        // Discover retained names once per leadership, then only follow
+                        // existing budgets and new strict deployments.
+                        _budgets ??= BudgetNames(payload);
+                        foreach (var mutation in RemovedDeployments(snapshot, payload, term, _budgets))
+                        {
+                            if (!master.IsMaster || term != cluster.AuditTrail.Term) break;
+                            await db.ExecuteHttpAdmissionAsync(mutation).WaitAsync(stoppingToken);
+                            state.Changed.Pulse();
+                        }
+                        if (master.IsMaster && term == cluster.AuditTrail.Term) _inventory = snapshot;
+                    }
                     foreach (var f in snapshot.Functions)
                     {
                         var current = HttpAdmissionStore.Read(payload, f.Deployment);
                         if (current is not null || f.Admission?.Strict == true)
+                        {
+                            _budgets?.Add(f.Deployment);
                             await ConfigureAsync(snapshot, f, current, term, stoppingToken);
+                        }
                     }
                 }
                 else if (enabled)
@@ -106,6 +132,30 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         foreach (var sample in result.Samples)
             if (sample.Term == term) state.Publish(sample);
         return _reporter.Accept(report, result);
+    }
+
+    internal static HashSet<string> BudgetNames(SlimDataPayload payload) =>
+        payload.KeyValues.Keys.Where(key => key.StartsWith(HttpAdmissionStore.Prefix, StringComparison.Ordinal))
+            .Select(key => key[HttpAdmissionStore.Prefix.Length..]).ToHashSet(StringComparer.Ordinal);
+
+    internal static IEnumerable<HttpAdmissionMutation> RemovedDeployments(DeploymentsInformations snapshot,
+        SlimDataPayload payload, long term, HashSet<string> budgets)
+    {
+        if (snapshot.PresentReplicaIds is not { } inventory) yield break;
+        budgets.RemoveWhere(name => !payload.KeyValues.ContainsKey(HttpAdmissionStore.Prefix + name));
+        if (budgets.Count == 0) yield break;
+        var functions = snapshot.Functions.Select(f => f.Deployment).ToHashSet(StringComparer.Ordinal);
+        foreach (string name in budgets)
+        {
+            if (functions.Contains(name) || HttpAdmissionStore.Read(payload, name) is not { } budget) continue;
+            var retired = budget.Slots.Select(s => s.Incarnation).Distinct().Where(id => !inventory.Contains(id)).ToArray();
+            if (budget.Maximum == 0 && budget.Pods.Length == 0 && retired.Length == 0) continue;
+            yield return new()
+            {
+                Action = HttpAdmissionAction.Configure, Function = name, Term = term,
+                Revision = budget.Revision + 1, Retired = retired
+            };
+        }
     }
 
     private async Task ConfigureAsync(DeploymentsInformations snapshot, DeploymentInformation f,

@@ -668,6 +668,30 @@ public sealed class HttpAdmissionGatewayTests
         finally { await worker.StopAsync(CancellationToken.None); }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Deployment_deletion_retires_budgets_only_with_a_confirmed_inventory(bool uncertain)
+    {
+        var gateway = new Gateway(AdmissionMode.Strict);
+        if (uncertain) await gateway.Service.FinishAsync("worker", await gateway.Enter(), true);
+        var snapshot = new DeploymentsInformations([], new(1, []), []);
+        var budgets = AdmissionWorker.BudgetNames(gateway.Data.CapturePayload());
+        Assert.Empty(AdmissionWorker.RemovedDeployments(snapshot, gateway.Data.CapturePayload(), 2, budgets));
+        if (uncertain)
+        {
+            var pending = Assert.Single(AdmissionWorker.RemovedDeployments(snapshot with { PresentReplicaIds = ["A"] },
+                gateway.Data.CapturePayload(), 2, budgets));
+            Assert.True(gateway.Apply(pending).Applied);
+            Assert.Equal(0, gateway.Budget.Maximum);
+            Assert.True(Assert.Single(gateway.Budget.Slots).Uncertain);
+        }
+        var removed = Assert.Single(AdmissionWorker.RemovedDeployments(snapshot with { PresentReplicaIds = [] },
+            gateway.Data.CapturePayload(), 2, budgets));
+        Assert.True(gateway.Apply(removed).Applied);
+        Assert.Null(HttpAdmissionStore.Read(gateway.Data.CapturePayload(), "worker"));
+    }
+
     [Fact]
     public async Task Opting_out_preserves_a_living_uncertain_slot_until_confirmed_retirement()
     {

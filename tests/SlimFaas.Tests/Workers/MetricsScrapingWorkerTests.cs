@@ -370,14 +370,21 @@ namespace SlimFaas.Tests.Workers
             Assert.Equal(queued, state.Limit(a, pod, true, out _));
         }
 
-        [Fact]
-        public async Task One_fetch_serves_a_live_pod_and_an_external_trigger_on_a_sleeping_function()
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        public async Task One_fetch_serves_a_live_pod_and_an_external_trigger_on_a_sleeping_function(
+            bool invalidCapacity, bool slow)
         {
             var a = BuildDeploymentsForScrape().Functions[0];
             var pod = a.Pods[0] with { Uid = "A" };
             a = a with { Pods = [pod], Replicas = 1, Admission = new()
             {
-                Sync = new(AdmissionMode.Local), Shared = new() { MaxConcurrencyQuery = "max(slots)" }
+                Sync = new(AdmissionMode.Local), Shared = new()
+                {
+                    MaxConcurrencyQuery = "max(slots)", ScrapeMs = slow ? new(250, 250, 250) : new()
+                }
             } };
             string url = Assert.Single(pod.GetMetricsTargets());
             var config = new ScaleConfig
@@ -389,24 +396,73 @@ namespace SlimFaas.Tests.Workers
             var health = new ExternalMetricsSourceStore();
             var source = ExternalMetricsSource.Resolve("ns", b.Deployment, config, "jobs")!;
             int reads = 0;
-            using var http = new HttpClient(new DelegateHttpHandler((_, _) =>
+            using var http = new HttpClient(new DelegateHttpHandler(async (_, token) =>
             {
-                Interlocked.Increment(ref reads);
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                    { Content = new StringContent("slots 7\nbacklog 20\n") });
+                int read = Interlocked.Increment(ref reads);
+                if (slow) await Task.Delay(350, token);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"slots {(invalidCapacity ? "NaN" : "7")}\nbacklog {(read >= 3 ? "NaN" : "20")}\n")
+                };
             }));
             var state = new AdmissionState();
             var store = CreateStore(out var registry, "slots", "backlog");
             using var worker = NewWorker(new([a, b], new(1, []), []), http, true, store, registry,
-                externalSources: health, scrapingEnabled: false, admission: state);
-            await RunUntilAndStopAsync(worker, () => health.Get(source.Identity).State == ScalerState.Valid &&
-                state.Sample(a.Deployment, "A")?.Capacity == 7, TimeSpan.FromSeconds(5));
-            Assert.Equal(1, reads);
-            var engine = new AutoScaler(new PrometheusScalerProvider(new PromQlMiniEvaluator(store), health),
-                new InMemoryAutoScalerStore());
-            long time = health.Get(source.Identity).LastSuccess;
-            var evaluation = await engine.EvaluateAsync(b, time, externalOnly: true);
-            Assert.True(engine.ComputeDesiredReplicas(b, time, evaluation) > 0);
+                externalSources: health, scrapingEnabled: false, admission: state,
+                delayMs: invalidCapacity ? 300 : 10000, metricsScrapingOptions: new() { RequestTimeoutSeconds = 2 });
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitUntilAsync(() => health.Get(source.Identity).State == ScalerState.Valid, TimeSpan.FromSeconds(5));
+                Assert.Equal(1, reads);
+                if (slow) Assert.Null(state.Sample(a.Deployment, "A"));
+                else Assert.Equal(invalidCapacity ? 0 : 7, state.Limit(a, pod, false, out _));
+                if (invalidCapacity)
+                {
+                    health.Reset();
+                    await WaitUntilAsync(() => health.Get(source.Identity).State == ScalerState.Valid,
+                        TimeSpan.FromSeconds(3));
+                    Assert.Equal(2, reads);
+                }
+                var engine = new AutoScaler(new PrometheusScalerProvider(new PromQlMiniEvaluator(store), health),
+                    new InMemoryAutoScalerStore());
+                long time = health.Get(source.Identity).LastSuccess;
+                var evaluation = await engine.EvaluateAsync(b, time, externalOnly: true);
+                Assert.True(engine.ComputeDesiredReplicas(b, time, evaluation) > 0);
+                if (invalidCapacity)
+                    await WaitUntilAsync(() => health.Get(source.Identity).State == ScalerState.InvalidMetric,
+                        TimeSpan.FromSeconds(3));
+            }
+            finally { await worker.StopAsync(CancellationToken.None); }
+        }
+
+        [Theory]
+        [InlineData("latency", 7)]
+        [InlineData("slots", 0)]
+        public async Task Series_limit_only_counts_families_selected_on_this_target(string family, int expected)
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0] with { Uid = "A" };
+            a = a with { Pods = [pod], Replicas = 1, Admission = new()
+            {
+                Sync = new(AdmissionMode.Local), Shared = new() { MaxConcurrencyQuery = "max(slots)" }
+            } };
+            var b = a with
+            {
+                Deployment = "dep-b", Pods = [Pod("b", "10.1.0.3", "dep-b", PromAnns())],
+                Admission = new() { Sync = new(AdmissionMode.Local), Shared = new() { MaxConcurrencyQuery = "max(latency)" } }
+            };
+            var state = new AdmissionState();
+            var store = CreateStore(out var registry, "slots", "latency");
+            using var http = new HttpClient(new DelegateHttpHandler((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("slots 7\n" + family + "{id=\"a\"} 1\n" + family + "{id=\"b\"} 2\n")
+                })));
+            using var worker = NewWorker(new([a, b], new(1, []), []), http, true, store, registry,
+                scrapingEnabled: false, admission: state, metricsScrapingOptions: new() { MaxSelectedSeriesPerTarget = 2 });
+            await RunUntilAndStopAsync(worker, () => state.Sample(a.Deployment, "A") is not null, TimeSpan.FromSeconds(5));
+            Assert.Equal(expected, state.Limit(a, pod, false, out _));
         }
 
         [Fact]

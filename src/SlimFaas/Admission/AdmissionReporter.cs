@@ -5,7 +5,8 @@ namespace SlimFaas;
 internal sealed class AdmissionReporter
 {
     private readonly Dictionary<string, HttpDemand> _sent = new(StringComparer.Ordinal);
-    private readonly Queue<KeyValuePair<string, HttpDemand>> _pending = new();
+    private readonly Queue<string> _pending = new();
+    private long _scanStarted;
     private readonly long _incarnation = DateTime.UtcNow.Ticks;
     private long _sequence;
     private long _cursor;
@@ -30,22 +31,31 @@ internal sealed class AdmissionReporter
             _cursor = 0;
             _reconcileAt = now + 10000;
         }
+        long recent = state.Clock.GetUtcNow().Ticks - AdmissionState.LifetimeMs * TimeSpan.TicksPerMillisecond;
+        HttpDemand Read(string name, FunctionLoad load)
+        {
+            var value = load.Snapshot();
+            long ticks = history.GetTicksLastCall(name);
+            return ticks > recent ? value with { RecentTicks = ticks } : value;
+        }
+
         if (_pending.Count == 0)
         {
-            long recent = state.Clock.GetUtcNow().Ticks - 3 * TimeSpan.TicksPerSecond;
+            _scanStarted = now;
             foreach (var (function, load) in state.Loads)
             {
-                var value = load.Snapshot();
-                long ticks = history.GetTicksLastCall(function);
-                if (ticks > recent) value = value with { RecentTicks = ticks };
+                var value = Read(function, load);
                 if (_sent.TryGetValue(function, out var sent) ? value != sent : value.Total != 0 || value.RecentTicks != 0)
-                    _pending.Enqueue(new(function, value));
+                    _pending.Enqueue(function);
             }
         }
+        // Keep the order finite, but observe each page at send time. An unusually
+        // slow pass needs a fresh delta scan before the leader may scale down.
         var changes = new Dictionary<string, HttpDemand>(Math.Min(AdmissionReport.Limit, _pending.Count), StringComparer.Ordinal);
-        while (changes.Count < AdmissionReport.Limit && _pending.TryDequeue(out var pair))
-            changes.Add(pair.Key, pair.Value);
-        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, _pending.Count > 0);
+        while (changes.Count < AdmissionReport.Limit && _pending.TryDequeue(out var name))
+            changes.Add(name, Read(name, state.Load(name)));
+        bool more = _pending.Count > 0 || now - _scanStarted >= AdmissionState.LifetimeMs;
+        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, more);
     }
 
     internal int Accept(AdmissionReport sent, AdmissionSnapshot received)
