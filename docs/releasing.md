@@ -72,8 +72,9 @@ manually started reliability campaigns and the shared release queue are independ
    SPDX and CycloneDX documents are generated per artifact and image platform.
    Lockfile scans include build dependencies; they are not claims that every listed
    development tool executes in the deployed application.
-4. `release.yml` signs `SHA256SUMS` with keyless Cosign and generates GitHub build
-   provenance. The signed index covers `release.json`, all payloads, dependency
+4. `release.yml` signs `SHA256SUMS` with keyless Cosign, exports the same signature
+   as `SHA256SUMS.sig`, then generates GitHub build provenance for the candidate.
+   The signed index covers `release.json`, all payloads, dependency
    evidence and SBOMs. Verification binds them to the expected SHA and workflow.
 5. After CI, DCO and FOSSA checks pass, the signed candidate is attached to a draft
    GitHub release. Registry jobs download the same run's `signed-candidate`
@@ -198,6 +199,13 @@ The script checks all file hashes and sizes, the complete artifact matrix, image
 digests, the checksum index signature, the GitHub Actions issuer, the release
 workflow identity and the exact source digest in the provenance. A checksum alone
 does not authenticate the publisher. Pin image digests when deploying.
+
+`SHA256SUMS.sig` contains the Base64 signature from `SHA256SUMS.sigstore.json`.
+This lets tools such as CLOMonitor's OpenSSF Scorecard discover signed releases
+by filename. Use the full Sigstore bundle for identity verification. When the
+signed `release.json` declares `detached_signature`, the verifier also checks
+that the file exists and matches the bundle. Earlier releases such as `0.91.0`
+remain verifiable with their original assets.
 
 ## Testing and recovery
 
