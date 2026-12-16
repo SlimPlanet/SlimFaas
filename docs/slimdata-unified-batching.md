@@ -47,10 +47,42 @@ shorten the coalescing window, but it never overtakes normal operations already
 in front of it: the complete FIFO prefix is flushed together. Durability,
 producer sequencing, and the Raft format are unchanged.
 
-Within a committed producer batch, adjacent queue pushes are applied with one
-builder per queue key. Grouped callbacks index the queue once and rebuild it at
-most once, avoiding repeated full-queue and payload scans without changing the
-serialized command, deduplication, or FIFO semantics.
+### Queue state and ownership
+
+The HTTP worker submits up to 128 consecutive completions for one function
+before awaiting persistence. They use the existing adaptive FIFO and leader
+coordinator. Inside one committed producer request, SlimData reads a budget
+once for a consecutive run of completions or, in StrictBatched, synchronous
+claim and release operations. It applies the original order, timestamp,
+proof and result of each command, then publishes one immutable state view.
+A different queue, producer, configuration, dequeue or operation family ends
+the run. Producer replay still returns the individual cached results.
+
+Each queue has a persistent ordered map of FIFO positions, an ID index,
+ordered ready positions, retry and timeout deadlines, current transaction
+counts and active reservations by pod. A callback changes the touched item
+and the paths to it. A snapshot retains the previous versions. Snapshot
+files keep their original sequence of elements and attempts. Restore
+reconstructs the indexes in that order. FIFO positions never cross the wire.
+
+At fixed concurrency and bounded retry history, draining successful work
+takes O(N log N) tree updates. A pop also visits expired attempts, due
+retries and active reservations. A backwards clock may require checking
+promoted retries again. Budget encoding scales with outstanding claims,
+pods and deferred callbacks. Snapshot export and administrative listing
+still enumerate payloads. DLQ retention sorts the retained dead letters
+and stream capacity checks inspect stream deliveries. A large failing
+backlog with unbounded retention has a different cost from a successful drain.
+
+StrictBatched keeps disjoint idle slots that a committed dequeue, Stream
+reservation, policy change or another gateway can reclaim. Even a gateway
+holding a slot needs a committed check before dispatch. It cannot safely
+reuse capacity locally during a partition because a new leader might have
+lowered capacity or revoked an idle grant. A restarted gateway receives a
+new owner ID. A late response can settle its own claim but cannot acknowledge
+a newer attempt or delete its offloaded body. An uncertain exchange stays
+charged until a confirmed response or retirement of the pod incarnation.
+A lease timeout or a change of leader alone never proves completion.
 
 Dequeue responses reuse a queue payload's backing array when its
 `ReadOnlyMemory<byte>` covers the complete buffer. Raft replicas therefore do

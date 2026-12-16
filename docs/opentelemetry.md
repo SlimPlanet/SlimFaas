@@ -176,7 +176,7 @@ Scrape `/metrics` for the two Prometheus series below. Both use `direction` (`in
 
 ## HTTP admission
 
-The `SlimFaas.Admission` meter records `wait` and `sample_age` histograms in milliseconds, `scrape_bytes`, `rejections` by HTTP status and `uncertain` for ambiguous backend completion. Use the `slimfaas_admission_` prefix on `/metrics`. No request IDs, tokens, pod addresses or queries appear as labels. Review increases in uncertainty alongside gateway logs and pod lifecycle events before replacing an unresponsive worker.
+The `SlimFaas.Admission` meter records `wait` and `sample_age` histograms in milliseconds, `scrape_bytes`, `rejections` by HTTP status and `uncertain` for ambiguous backend completion. `peer_requests` counts outbound internal admission exchanges. `peer_payload_bytes` sums serialized request and response bytes at the follower, excluding HTTP framing, headers and retransmissions. Use the `slimfaas_admission_` prefix on `/metrics`. No request IDs, tokens, pod addresses or queries appear as labels. Review increases in uncertainty alongside gateway logs and pod lifecycle events before replacing an unresponsive worker.
 
 ## SlimData HTTP metrics
 

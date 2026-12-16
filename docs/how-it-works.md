@@ -280,6 +280,12 @@ A synchronous call waits for a usable replica and the application's response, su
 
 With [per-pod admission](functions.md#per-pod-admission), the leader shares compact samples tagged with pod identity, term, sequence and original collection time. Followers exchange demand and refresh their cursor through the internal peer route. Replaying a sample preserves its expiry. Only strict modes persist capacity changes and claims. SlimData applies the budget and queue commands through its existing replicated batches and snapshots. Each strict claim checks the leader term, budget revision and selected incarnation. A lower limit invalidates idle grants. An async dequeue or another gateway can reclaim unused slots atomically. Live streams keep their claim until completion without per-event coordination.
 
+The gateway reads all last-activity keys from one local snapshot after one successful Raft read barrier per synchronization cycle. The existing wake writes and metrics checkpoints remain durable. Counts, recent activity notifications and per-pod observations travel over the existing internal scaling client. Each follower has one exchange in flight. It sends changed absolute values, including transitions to zero, and polls at 100–500 ms intervals. It reconciles the complete view every ten seconds. Pages carry up to 128 changes each way. A slow peer cannot queue a history of per-request events.
+
+A new sender incarnation, sequence gap or term change requires reconciliation. An observation keeps its original timestamp. A gateway view older than three seconds cannot authorize scale-down. Pending and executing demand from all gateways is added to the shared queue once, then divided by the per-pod limit. An active stream prevents scale-down even with default synchronous routing and async admission enabled.
+
+See [ordered SlimData application](slimdata-unified-batching.md#queue-state-and-ownership) for the persistence boundary.
+
 ## Asynchronous calls and callbacks
 
 ```mermaid

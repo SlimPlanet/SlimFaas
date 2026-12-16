@@ -68,16 +68,18 @@ internal static class AdmissionRunner
             // Require a diagnostics refresh before treating a zero queue as drained.
             await FeatureRunner.WaitForWebSocketQueueToDrainAsync(client, nodes, deadline.Token);
         }
-        var after = await ReadCountersAsync(client, nodes, deadline.Token);
         var successful = samples.Where(s => s.Error is null).ToArray();
         var resources = await monitor.CompleteAsync(successful.Length);
+        var after = await ReadCountersAsync(client, nodes, deadline.Token);
         var delta = after.ToDictionary(p => p.Key, p => p.Value - before.GetValueOrDefault(p.Key));
         var latency = successful.Select(s => s.Latency).Order().ToArray();
-        var firstBytes = successful.Where(s => s.FirstByte.HasValue).Select(s => s.FirstByte!.Value).Order().ToArray();
+        var firstBytes = successful.Where(s => s.FirstByte.HasValue && (s.Route.Contains("/events", StringComparison.Ordinal) ||
+            s.Route.Contains("/completions", StringComparison.Ordinal))).Select(s => s.FirstByte!.Value).Order().ToArray();
         var result = new
         {
             Scenario = scenario, Count = count, Concurrency = concurrency, Nodes = nodes, Seconds = seconds,
             Failures = count - successful.Length, RequestsPerSecond = successful.Length / seconds,
+            P95Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .95),
             P99Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .99),
             TtfbP99Ms = firstBytes.Length == 0 ? (double?)null : Statistics.Percentile(firstBytes, .99),
             WaitP95UpperMs = Bucket(delta, .95), WaitP99UpperMs = Bucket(delta, .99),
@@ -96,7 +98,7 @@ internal static class AdmissionRunner
             .Select(p => (double?)double.Parse(p.Key.Split('"')[1], CultureInfo.InvariantCulture)).Min();
     }
 
-    private static async Task<Dictionary<string, double>> ReadCountersAsync(HttpClient client,
+    internal static async Task<Dictionary<string, double>> ReadCountersAsync(HttpClient client,
         IReadOnlyList<Uri> nodes, CancellationToken token)
     {
         var result = new Dictionary<string, double>(StringComparer.Ordinal);
@@ -106,7 +108,11 @@ internal static class AdmissionRunner
             foreach (var line in metrics.Split('\n'))
             {
                 if (!line.StartsWith("slimfaas_admission_", StringComparison.Ordinal) &&
-                    !line.StartsWith("system_runtime_dotnet_gc_heap_total_allocated ", StringComparison.Ordinal) &&
+                    !line.StartsWith("system_runtime_dotnet_gc_", StringComparison.Ordinal) &&
+                    !line.StartsWith("slimdata_wal_bytes_since_snapshot ", StringComparison.Ordinal) &&
+                    !line.StartsWith("slimdata_command_batch_last_", StringComparison.Ordinal) &&
+                    !line.StartsWith("slimdata_command_batch_raft_total ", StringComparison.Ordinal) &&
+                    !line.StartsWith("slimdata_state_queue_items ", StringComparison.Ordinal) &&
                     !line.StartsWith("slimdata_command_batch_operations_total ", StringComparison.Ordinal)) continue;
                 int boundary = line.LastIndexOf(' ', StringComparison.Ordinal);
                 if (boundary < 0 || !double.TryParse(line.AsSpan(boundary + 1), CultureInfo.InvariantCulture, out double value))

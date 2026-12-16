@@ -4,6 +4,66 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+## Queue drain replay
+
+Build the same probe against each archived revision in a fresh directory.
+Run the commands below from the repository root. The script instruments only
+the archive. Use the .NET 11 SDK selected by `global.json`.
+
+```bash
+python3 .bin/build-queue-drain-probe.py HEAD artifacts/probe-candidate
+driver=artifacts/probe-candidate/probe/bin/Release/net11.0/SlimFaas.Benchmarks.dll
+for n in 1000 5000 10000 50000
+do
+  dotnet "$driver" --mode Strict --messages "$n" --concurrency 32
+  dotnet "$driver" --mode StrictBatched --messages "$n" --concurrency 32 --dlq true --deferred true
+done
+```
+
+The standalone probe accepts options directly. The regular benchmarks executable accepts the same
+options after `queue-drain`, without instrumentation. Use `--mode Default`
+on sources predating admission. Seed and warm-up are excluded. The timeout
+defaults to 60 seconds. A partial drain exits with code 2 and is inconclusive.
+
+A replay exercises one state machine with a real encoded producer batch,
+including cached reply generation. The ledger checks FIFO, ID, attempt and
+body identity. `elementReads` counts accesses to attempt arrays, including
+repeat visits. `copies` counts queue element constructions during drain.
+Cycle latency includes pop and settlement. Neither simulated batches nor
+single-replica latency measure Raft network traffic. Use the three-node
+scenario below to evaluate coordination.
+
+## Three-node HTTP queue drain
+
+Publish the runtime and build the Release benchmarks driver. Use a fresh
+output directory for every role. The controller needs ports 30120–30123,
+3362–3364 and 6100–6199 on loopback. Keep at least 20 GiB free.
+
+```bash
+python3 .bin/run-admission-backlog.py --runtime artifacts/native/SlimFaas \
+  --mode Strict --messages 1000 --concurrency 32 --output artifacts/backlog/strict
+python3 .bin/run-admission-backlog.py --runtime artifacts/native/SlimFaas \
+  --mode StrictBatched --messages 1000 --concurrency 32 --dlq --deferred --offload \
+  --output artifacts/backlog/deferred
+```
+
+Pass a published `SlimFaas.dll` for managed runs. Keep these separate from
+Native AOT results. The controller starts three persistent nodes and an
+independent HTTP receiver. It holds deliveries until every node reports the
+accepted backlog. The fixture records starts and completions in an fsynced
+journal with the request ID, element ID, body length and SHA-256. A deferred
+receipt requires a successful callback. Offload uses a 2 KiB body and 1 KiB
+threshold. An ordinary message carries 128 bytes.
+
+`DrainSeconds` begins at release and includes receipt reconciliation and
+the wait for zero items on all three nodes. Diagnostics refresh every five
+seconds. For subinterval detail inspect the receipt timestamps separately.
+`BeforeDrain` and `AfterDrain` contain cluster sums. Divide the WAL delta
+by three only with three uninterrupted replicas and no snapshot reset.
+The controller raises the snapshot thresholds to one million entries and
+1 GiB for these bounded tests. Inspect the per-node resource boundaries,
+counter resets, failures and journal before interpreting throughput.
+
 ## Per-pod admission
 
 Start the [standard local demo](get-started-local.md) with its built-in [admission scenario](guided-tour.md#share-seven-worker-slots) on `fibonacci2`. Warm each gateway with a call to `/function/fibonacci2/hello/admission`. Run each scenario separately from the repository root. Build the Release driver before measuring.

@@ -136,7 +136,7 @@ POST /async-function-callback/billing/{elementId}/success
 POST /async-function-callback/billing/{elementId}/error
 ```
 
-In `Strict` and `StrictBatched`, copy the exact `SlimFaas-Producer-Token` received on this HTTP delivery into the callback request header of the same name. Keep the token private. Send the callback after SlimFaas records the backend's 202. An invalid, stale, premature or duplicate completion returns 409. For compatibility a missing token is accepted only for an unambiguous first attempt already awaiting its callback, with a rate-limited warning. Every retry requires its own token. These checks apply with and without a Dead Letter Queue. Default and Local retain their existing callback behavior.
+In `Strict` and `StrictBatched`, copy the exact `SlimFaas-Producer-Token` received on this HTTP delivery into the callback request header of the same name. Keep the token private. Send the callback after SlimFaas records the backend's 202. An invalid, stale, premature or duplicate completion returns 409. For compatibility a missing token is accepted only for an unambiguous first attempt already awaiting its callback, with a rate-limited warning. Every retry requires its own token. These checks apply with and without a Dead Letter Queue. The dispatched attempt determines which checks apply. Switching a gateway to Local cannot downgrade a strict retry to an ID-only callback. An outstanding legacy attempt still accepts its original ID-only callback after a switch to Strict.
 
 The callback reports completion to SlimFaas; it does not return a delayed
 application result to the original caller. Missing callbacks time out and

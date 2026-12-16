@@ -101,7 +101,7 @@ internal static class BenchmarkCli
                       [--dlq false] [--deferred false] [--timeout 60]
           admission --scenario warm|mixed [--node-urls <urls>] [--function fibonacci2]
                     [--messages 200] [--concurrency 16] [--output artifacts/admission]
-          features --scenario streams|jobs|ws-sync|ws-async|ws-events --receipts <directory>
+          features --scenario streams|jobs|ws-sync|ws-async|http-async|ws-events --receipts <directory>
                    [--node-urls <urls>] [--functions <names>] [--messages 200]
                    [--payload-bytes 4096] [--concurrency 1] [--output artifacts/features]
           sdk-target --url <ws-url> --function <name> --receipts <directory>

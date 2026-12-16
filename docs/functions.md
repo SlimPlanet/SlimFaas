@@ -250,11 +250,13 @@ metadata:
 | `Default` (default) | Wait for readiness and use the existing least-connections proxy | Existing queue limits |
 | `Local` | Apply rules and capacity at each gateway independently. Several gateways may exceed the cap together. | Existing queue limits |
 | `Strict` | Reserve one function and pod slot atomically in SlimData | Share static and dynamic limits, skip rules |
-| `StrictBatched` | Reuse groups of up to four slots per gateway and pod, validating each use through the leader | Same shared limits as Strict |
+| `StrictBatched` | Reserve groups of up to four slots and apply adjacent claims and releases together. The leader validates every use | Same shared limits as Strict |
 
 Set `Async.UseMetrics` to `true` in any mode to apply both the rules and the capacity query to [durable HTTP delivery](async-functions.md#retry-and-concurrency). Pod selection needs directly addressable replicas. For Kubernetes keep `{pod_ip}` in the function URL. For static limits alone omit `Shared` and the scrape annotations. For example, `SlimFaas/Admission: '{"Sync":{"Mode":"Strict"}}'` needs no admission scrapes.
 
-Each query runs against one pod. The capacity gauge reports a nonnegative integer **total**. With five busy slots, a report of seven allows two more admissions. A report of twelve is capped at ten. A drop to four or zero pauses new calls while existing work continues. Each rule closes at or above `StopAt`, reopens at or below `ResumeAt` and keeps its state in between. All required rules must allow dispatch. Missing, invalid or expired required data blocks that pod. A sample expires two scrape intervals after collection.
+Use instant PromQL expressions over a single scrape of one pod, for example `max(worker_queue_depth)`. Range selectors such as `[30s]` are rejected. Use the existing autoscaler history for time windows. After a change of leader, pod identity or rule, a new evaluator keeps the rule closed until it observes a value at or below `ResumeAt`.
+
+The capacity gauge reports a nonnegative integer **total**. With five busy slots, a report of seven allows two more admissions. A report of twelve is capped at ten. A drop to four or zero pauses new calls while existing work continues. Each rule closes at or above `StopAt`, reopens at or below `ResumeAt` and keeps its state in between. All required rules must allow dispatch. Missing, invalid or expired required data blocks that pod. A sample expires two scrape intervals after collection.
 
 The pending limit defaults to 128 **per function per gateway**. Zero disables waiting. A full waiting list returns 429. The wait budget begins with readiness or capacity waiting and defaults to `DefaultSync.HttpTimeout` (normally 120 seconds). Expiry returns 503. Waiting leaves request bodies in the bounded HTTP transport. Disconnecting removes the waiter. The wait budget ends at dispatch. The proxy forwards the upstream status, end-to-end headers and body, including SSE bytes, and aborts a truncated response. It never injects events or replays the stream.
 
