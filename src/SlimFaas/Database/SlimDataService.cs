@@ -1,3 +1,4 @@
+using MemoryPack;
 using ZLinq;
 using System.Buffers;
 using System.Collections.Immutable;
@@ -17,7 +18,7 @@ using SlimFaas.Options;
 namespace SlimFaas.Database;
 
 #pragma warning disable CA2252 // DotNext preview APIs (IAsyncBinaryReader, static abstract members)
-public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
+public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncDisposable
 {
     private const string UnifiedBatchKind = "commands";
     private const string UnifiedBatchResource = "SlimData/CommandBatch";
@@ -617,9 +618,28 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
             not BatchQueueFullException;
     }
 
-    private async Task WaitForReadBarrierAsync()
+    async Task<long[]> IActivityReader.ReadActivityAsync(IReadOnlyList<string> functions, CancellationToken token)
     {
-        using var timeout = new CancellationTokenSource(ReadBarrierTimeout);
+        if (functions.Count == 0) return [];
+        await WaitForReadBarrierAsync(token).ConfigureAwait(false);
+        var data = SimplePersistentState.Invoke();
+        long now = DateTime.UtcNow.Ticks;
+        var ticks = new long[functions.Count];
+        for (int i = 0; i < ticks.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            string key = "TicksLastCall:" + functions[i];
+            if (data.KeyValues.TryGetValue(key, out var value) &&
+                (!TryReadExpireAtFromKeyValues(data, key, out long expiry) || expiry > now))
+                ticks[i] = MemoryPackSerializer.Deserialize<long>(value.Span);
+        }
+        return ticks;
+    }
+
+    private async Task WaitForReadBarrierAsync(CancellationToken token = default)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(ReadBarrierTimeout);
         try
         {
             await GetAndWaitForLeader(timeout.Token).ConfigureAwait(false);
@@ -643,7 +663,7 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
             throw new SlimDataUnavailableException(
                 "Raft quorum is unavailable for a linearizable read.", ex);
         }
-        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
         {
             throw new SlimDataUnavailableException(
                 "Raft read barrier or leader lease timed out.", ex);

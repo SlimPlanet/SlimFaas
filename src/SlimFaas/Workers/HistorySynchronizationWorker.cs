@@ -1,6 +1,5 @@
 ﻿using Microsoft.Extensions.Options;
 using SlimFaas.Database;
-using SlimFaas.Kubernetes;
 using SlimFaas.Options;
 
 namespace SlimFaas;
@@ -25,37 +24,51 @@ public class HistorySynchronizationWorker(
             {
                 await Task.Delay(_delay, stoppingToken);
 
-                foreach (DeploymentInformation function in replicasService.Deployments.Functions)
+                var functions = replicasService.Deployments.Functions;
+                if (functions.Count == 0) continue;
+                var names = functions.Select(static f => f.Deployment).ToArray();
+                var ticks = await historyHttpDatabaseService.ReadActivityAsync(names, stoppingToken);
+                List<Task>? writes = null;
+                for (int i = 0; i < names.Length; i++)
                 {
-                    long ticksInDatabase = await historyHttpDatabaseService.GetTicksLastCallAsync(function.Deployment);
+                    string name = names[i];
+                    long ticksInDatabase = ticks[i];
                     bool isDatabaseTicksUpdated = false;
                     var nowTicks = DateTime.UtcNow.Ticks;
-                    historyHttpMemoryService.RefreshActiveCall(function.Deployment, nowTicks);
-                    long ticksMemory = historyHttpMemoryService.GetTicksLastCall(function.Deployment);
+                    historyHttpMemoryService.RefreshActiveCall(name, nowTicks);
+                    long observed = historyHttpMemoryService.GetTicksLastCall(name);
+                    long ticksMemory = observed;
                     if (ticksInDatabase > nowTicks)
                     {
-                        logger.LogHistorySynchronizationWorkerTicksInDatabaseIsSuperiorToNow(TimeSpan.FromTicks(ticksInDatabase - nowTicks), function.Deployment);
+                        logger.LogHistorySynchronizationWorkerTicksInDatabaseIsSuperiorToNow(TimeSpan.FromTicks(ticksInDatabase - nowTicks), name);
                         ticksInDatabase = nowTicks;
                         isDatabaseTicksUpdated = true;
                     }
                     if (ticksMemory > nowTicks)
                     {
-                        logger.LogHistorySynchronizationWorkerTicksMemoryIsSuperiorToNow(TimeSpan.FromTicks(ticksMemory - nowTicks), function.Deployment);
+                        logger.LogHistorySynchronizationWorkerTicksMemoryIsSuperiorToNow(TimeSpan.FromTicks(ticksMemory - nowTicks), name);
                         ticksMemory = nowTicks;
                     }
 
                     if (ticksInDatabase > ticksMemory || isDatabaseTicksUpdated)
                     {
-                        logger.LogHistorySynchronizationWorkerSynchronizingHistoryForToFrom(function.Deployment, ticksInDatabase);
-                        historyHttpMemoryService.SetTickLastCall(function.Deployment, ticksInDatabase);
+                        logger.LogHistorySynchronizationWorkerSynchronizingHistoryForToFrom(name, ticksInDatabase);
+                        historyHttpMemoryService.MergeObservation(name, observed, ticksInDatabase);
                     }
                     else if (ticksInDatabase < ticksMemory)
                     {
-                        logger.LogHistorySynchronizationWorkerSynchronizingHistoryForToFrom2(function.Deployment, ticksMemory);
-                        await historyHttpDatabaseService.SetTickLastCallAsync(function.Deployment, ticksMemory);
+                        logger.LogHistorySynchronizationWorkerSynchronizingHistoryForToFrom2(name, ticksMemory);
+                        (writes ??= []).Add(historyHttpDatabaseService.SetTickLastCallAsync(name, ticksMemory));
+                        if (writes.Count == 128)
+                        {
+                            await Task.WhenAll(writes);
+                            writes.Clear();
+                        }
                     }
                 }
+                if (writes is { Count: > 0 }) await Task.WhenAll(writes);
             }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception e)
             {
                 logger.LogGlobalErrorInHistorySynchronizationWorker(e);
