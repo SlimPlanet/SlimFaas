@@ -13,14 +13,17 @@ parser.add_argument("directory", type=Path)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 output = args.directory.resolve()
-revision = re.fullmatch(r"[^-\s\x00][^\s\x00]*", args.revision)
-if not revision:
+if not re.fullmatch(r"[^-\s\x00][^\s\x00]*", args.revision):
     parser.error("Expected a Git revision, such as HEAD, a branch name or a commit ID")
-sha = subprocess.check_output(
-    ["git", "rev-parse", "--verify", "--end-of-options", revision.group() + "^{commit}"],
-    cwd=root, text=True).strip()
-if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+# Feed exactly one revision to Git's batch protocol. Only a resolved commit ID
+# may enter the archive command's argument vector.
+resolved = subprocess.check_output(
+    ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+    input=args.revision + "^{commit}\n", cwd=root, text=True)
+commit = re.fullmatch(r"([0-9a-f]{40}|[0-9a-f]{64}) commit\n", resolved)
+if not commit:
     parser.error("Could not resolve a single commit ID")
+sha = commit.group(1)
 output.mkdir(parents=True, exist_ok=False)
 archive = subprocess.check_output(["git", "archive", sha, "src/SlimData", "eng", "global.json", "Directory.Build.props",
                                    "Directory.Build.targets", "Directory.Packages.props", ".editorconfig", "version.txt"], cwd=root)

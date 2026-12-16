@@ -14,6 +14,8 @@ internal static class AdmissionPeerProbe
 {
     internal static async Task<int> RunAsync(CommandArguments args)
     {
+        if (args.GetOptional("samples") is not null)
+            return await MeasureSamplesAsync(args.GetInt("samples", 5000, 1, 10000), args.GetInt("rounds", 8, 1, 100));
         bool duplex = args.Get("mode", "poll") switch
         {
             "poll" => false, "duplex" => true, _ => throw new ArgumentException("Expected poll or duplex.")
@@ -126,5 +128,82 @@ internal static class AdmissionPeerProbe
                 await stream.FlushAsync(token);
             }
         }
+    }
+
+    // Isolate leader-side paging from HTTP and serialization. A separate publisher
+    // replaces one additional sample while every page is being requested.
+    private static async Task<int> MeasureSamplesAsync(int count, int rounds)
+    {
+        var state = new AdmissionState();
+        string[] ids = Enumerable.Range(0, count).Select(i => $"pod-{i}").ToArray();
+        int pages = (count + AdmissionReport.Limit - 1) / AdmissionReport.Limit;
+        var ages = new List<double>(count * rounds);
+        var publication = new List<double>(pages * rounds);
+        long bytes = 0, sequence = 0;
+        double elapsed = 0;
+        var timeout = TimeSpan.FromSeconds(10);
+        using var barrier = new Barrier(2);
+        void Sync()
+        {
+            if (!barrier.SignalAndWait(timeout)) throw new TimeoutException("Sample publisher stalled.");
+        }
+        // Exclude the first refresh for JIT and initialization.
+        var writer = Task.Run(() =>
+        {
+            for (int round = 0; round <= rounds; round++)
+            for (int page = 0; page < pages; page++)
+            {
+                Sync();
+                long start = Stopwatch.GetTimestamp();
+                state.PublishLocal(new("busy", "writer", 1, 0, state.Now, 60000, 10, true, false));
+                if (round > 0) publication.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                Sync();
+            }
+        });
+        for (int round = 0; round <= rounds; round++)
+        {
+            // Publish the writer key last so every seeded pod fits in the fixed page budget.
+            foreach (string id in ids)
+                state.PublishLocal(new("seed", id, 1, 0, state.Now, 60000, 10, true, false));
+            state.PublishLocal(new("busy", "writer", 1, 0, state.Now, 60000, 10, true, false));
+            long cursor = 0;
+            int received = 0;
+            for (int page = 0; page < pages; page++)
+            {
+                var report = new AdmissionReport("gateway", [], 1, cursor, 1, ++sequence, state.Now, page == 0);
+                Sync();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                long start = Stopwatch.GetTimestamp();
+                var result = state.Exchange(report, 1);
+                if (round > 0)
+                {
+                    elapsed += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    bytes += GC.GetAllocatedBytesForCurrentThread() - before;
+                }
+                long now = state.Now;
+                Sync();
+                if (result.Ack != sequence || result.Cursor <= cursor || page + 1 < pages && !result.More)
+                    throw new InvalidDataException("Cursor or acknowledgment mismatch.");
+                cursor = result.Cursor;
+                foreach (var sample in result.Samples)
+                {
+                    if (sample.Function == "busy") continue;
+                    if (sample.Incarnation != ids[received++]) throw new InvalidDataException("Unexpected pod order.");
+                    if (round > 0) ages.Add(now - sample.TimestampMs);
+                }
+            }
+            if (received != count) throw new InvalidDataException("Missing pod sample.");
+        }
+        await writer;
+        ages.Sort();
+        publication.Sort();
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            Samples = count, Rounds = rounds, PagesPerRefresh = pages, Verified = ages.Count,
+            ExchangeBytesPerRefresh = bytes / rounds, ExchangeMsPerRefresh = elapsed / rounds,
+            AgeP95Ms = Statistics.Percentile(ages.ToArray(), .95), AgeP99Ms = Statistics.Percentile(ages.ToArray(), .99),
+            PublishP99Ms = Statistics.Percentile(publication.ToArray(), .99)
+        }));
+        return 0;
     }
 }

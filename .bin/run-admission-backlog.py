@@ -46,6 +46,12 @@ def main():
     timeout = bounded("--timeout", args.timeout, 7200)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    def record_status(passed):
+        temporary = output / "status.tmp"
+        temporary.write_text(json.dumps({"passed": passed}))
+        temporary.replace(output / "status.json")
+
+    record_status(False)
     (output / ".keep").touch()
     receipts = output / "receipts"
     receipts.mkdir()
@@ -111,12 +117,20 @@ def main():
                 finally:
                     if client.poll() is None:
                         client.terminate()
-            check("complete" if client.returncode == 0 else "incomplete")
-            return client.returncode
+            if client.returncode != 0:
+                check("incomplete")
+                return client.returncode
         finally:
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
                 process.wait(timeout=45)
+    results = output / "feature-results.json"
+    if not results.is_file() or json.loads(results.read_text()).get("Integrity") is not True:
+        check("incomplete")
+        return 1
+    check("complete")
+    record_status(True)
+    return 0
 
 
 if __name__ == "__main__":

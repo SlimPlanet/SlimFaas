@@ -10,6 +10,8 @@ namespace SlimFaasBenchmark;
 
 internal static class AdmissionRunner
 {
+    private static readonly byte[] ChatTrailer = "data: [DONE]\n\n"u8.ToArray();
+    private static readonly byte[] EventTrailer = "data: done\n\n"u8.ToArray();
     private sealed record Observation(int Id, string Route, int Status, double Latency, double? FirstByte, string? Error, string? QueueId);
 
     internal static async Task<int> RunAsync(CommandArguments args)
@@ -18,6 +20,7 @@ internal static class AdmissionRunner
         if (scenario is not ("mixed" or "warm")) throw new ArgumentException("Expected warm or mixed.");
         var nodes = args.GetUriList("node-urls", "http://127.0.0.1:30021,http://127.0.0.1:30022,http://127.0.0.1:30023");
         string function = Uri.EscapeDataString(args.Get("function", "fibonacci2"));
+        int repetition = args.GetInt("repetition", 1, 1, 1000);
         int count = args.GetInt("messages", 200, 1, 100000);
         int concurrency = args.GetInt("concurrency", 16, 1, 1024);
         string output = Path.GetFullPath(args.Get("output", "artifacts/admission"));
@@ -69,8 +72,12 @@ internal static class AdmissionRunner
                     if (queued && receipts is not null) queueId = response.Headers.GetValues("SlimFaas-Element-Id").Single();
                     await using var body = await response.Content.ReadAsStreamAsync(token);
                     byte[] buffer = new byte[4096];
-                    if (await body.ReadAsync(buffer, token) > 0) first = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                    await body.CopyToAsync(Stream.Null, token);
+                    int read = await body.ReadAsync(buffer, token);
+                    if (read > 0) first = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    if (chat || route.Contains("/tour/events", StringComparison.Ordinal))
+                        await ValidateStreamAsync(body, buffer, read, chat, token);
+                    else
+                        await body.CopyToAsync(Stream.Null, token);
                     if (!queued && first is null) throw new InvalidDataException("Missing response body.");
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested) { error = ex.Message; }
@@ -97,12 +104,13 @@ internal static class AdmissionRunner
                 .Select(x => new FeatureSample($"{run}-{x.Id}", 0, x.Latency, x.FirstByte, x.QueueId, null)).ToArray();
             evidence = FeatureRunner.ReadReceipts(receipts, accepted, "http-async", [Uri.UnescapeDataString(function)],
                 payload.Length, Convert.ToHexStringLower(SHA256.HashData(payload)));
-            integrity = accepted.Length == count / 4 && evidence.Missing.Count == 0 &&
+            integrity = successful.Length == count && accepted.Length == count / 4 && evidence.Missing.Count == 0 &&
                         evidence.Duplicates.Count == 0 && evidence.Corrupt.Count == 0 &&
                         accepted.Select(x => x.QueueId).Distinct(StringComparer.Ordinal).Count() == accepted.Length;
         }
         var result = new
         {
+            Repetition = repetition, Build = args.GetOptional("build"), Mode = args.GetOptional("mode"),
             Scenario = scenario, Count = count, Concurrency = concurrency, Nodes = nodes, Seconds = seconds,
             Failures = count - successful.Length, RequestsPerSecond = successful.Length / seconds,
             P95Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .95),
@@ -114,6 +122,22 @@ internal static class AdmissionRunner
         };
         await File.WriteAllTextAsync(Path.Combine(output, "admission.json"), JsonSerializer.Serialize(result), deadline.Token);
         return result.Failures == 0 && integrity != false ? 0 : 1;
+    }
+
+    internal static async Task ValidateStreamAsync(Stream body, byte[] buffer, int read, bool chat, CancellationToken token)
+    {
+        ReadOnlyMemory<byte> marker = chat ? ChatTrailer : EventTrailer;
+        // Keep only the possible trailer across reads, including the first timed read.
+        int retained = 0;
+        while (read > 0)
+        {
+            int length = retained + read;
+            retained = Math.Min(length, marker.Length);
+            buffer.AsSpan(length - retained, retained).CopyTo(buffer);
+            read = await body.ReadAsync(buffer.AsMemory(retained), token);
+        }
+        if (!buffer.AsSpan(0, retained).SequenceEqual(marker.Span))
+            throw new InvalidDataException("Stream ended without its completion event.");
     }
 
     private static double? Bucket(Dictionary<string, double> counters, double percentile)

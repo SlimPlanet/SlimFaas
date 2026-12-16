@@ -152,6 +152,77 @@ public sealed class FeatureEvidenceTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Admission_stream_requires_the_complete_trailer_across_reads(bool chat)
+    {
+        byte[] prefix = "data: partial\n\n"u8.ToArray();
+        byte[] buffer = new byte[64];
+        prefix.CopyTo(buffer, 0);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            AdmissionRunner.ValidateStreamAsync(Stream.Null, buffer, prefix.Length, chat, CancellationToken.None));
+        byte[] marker = chat ? "data: [DONE]\n\n"u8.ToArray() : "data: done\n\n"u8.ToArray();
+        for (int split = 1; split < marker.Length; split++)
+        {
+            prefix.CopyTo(buffer, 0);
+            marker[..split].CopyTo(buffer, prefix.Length);
+            using var remaining = new MemoryStream(marker[split..]);
+            await AdmissionRunner.ValidateStreamAsync(remaining, buffer, prefix.Length + split, chat, CancellationToken.None);
+        }
+    }
+
+    [Theory]
+    [InlineData(2, "candidate", "Strict", "OBSERVED")]
+    [InlineData(1, "candidate", "Strict", "INCONCLUSIVE")]
+    [InlineData(0, "candidate", "Strict", "INCONCLUSIVE")]
+    [InlineData(2, "base", "Strict", "INCONCLUSIVE")]
+    [InlineData(2, "candidate", "Local", "INCONCLUSIVE")]
+    public async Task Admission_repetitions_must_be_complete_per_build_and_mode(int second, string build, string mode, string expected)
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory, "parameters.json"), """{"arguments":{"repetitions":2}}""");
+            await WriteRunAsync(directory, "one", 1, "candidate", "Strict");
+            if (second > 0) await WriteRunAsync(directory, "two", second, build, mode);
+            string output = Path.Combine(directory, "export.md");
+            Assert.Equal(0, await CampaignReport.WriteAsync(directory, output));
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            Assert.Equal(expected, report.RootElement.GetProperty("Verdict").GetString());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Interrupted_backlog_run_remains_visible_beside_complete_results()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await WriteRunAsync(directory, "one", 1, "candidate", "Strict");
+            string interrupted = Directory.CreateDirectory(Path.Combine(directory, "interrupted")).FullName;
+            await File.WriteAllTextAsync(Path.Combine(interrupted, "status.json"), """{"passed":false}""");
+            string output = Path.Combine(directory, "export.md");
+            await CampaignReport.WriteAsync(directory, output);
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            Assert.Equal("INCONCLUSIVE", report.RootElement.GetProperty("Verdict").GetString());
+            Assert.Contains("interrupted", report.RootElement.GetProperty("Gaps")[0].GetString());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    private static Task WriteRunAsync(string root, string name, int repetition, string build, string mode)
+    {
+        string directory = Directory.CreateDirectory(Path.Combine(root, name)).FullName;
+        return File.WriteAllTextAsync(Path.Combine(directory, "admission.json"), JsonSerializer.Serialize(new
+        {
+            Scenario = "mixed", Repetition = repetition, Build = build, Mode = mode,
+            Failures = 0, Concurrency = 16, RequestsPerSecond = 123, Integrity = true,
+            Resources = new { CpuSeconds = 2, PeakWorkingSetBytes = 1048576 }
+        }));
+    }
+
     [Fact]
     public async Task Campaign_export_keeps_failed_integrity_when_resources_are_missing_and_preserves_raw_bytes()
     {

@@ -68,9 +68,10 @@ internal static class CampaignReport
                         integrity = check.GetBoolean();
                     rows.Add(new CampaignRow(relative, "admission-" + scenario, "request/s",
                         scenario == "warm" ? "load" : "load + drain", null, (int?)Number(source, "Concurrency"),
-                        1, Number(source, "RequestsPerSecond"), null, null, null, null, Number(source, "P99Ms"),
+                        (int)(Number(source, "Repetition") ?? 1), Number(source, "RequestsPerSecond"), null, null, null, null, Number(source, "P99Ms"),
                         Number(resources, "CpuMillisecondsPerMessage"), MiB(resources), errors, integrity, null,
-                        Verdict(errors, integrity, resources), Number(source, "Seconds")));
+                        Verdict(errors, integrity, resources), Number(source, "Seconds"),
+                        Build: Text(source, "Build"), Mode: Text(source, "Mode")));
                 }
                 else if (source.TryGetProperty("report", out JsonElement report))
                 {
@@ -122,7 +123,7 @@ internal static class CampaignReport
             if (Property(status.RootElement, "passed").ValueKind == JsonValueKind.False)
                 gaps.Add(Path.GetRelativePath(root, statusPath) + ": execution failed; retain its logs even when no measurement was written");
         }
-        var summaries = rows.GroupBy(row => new { row.Experiment, row.Scenario, row.Unit, row.Window, row.PayloadBytes, row.Concurrency })
+        var summaries = rows.GroupBy(row => new { row.Experiment, row.Build, row.Mode, row.Scenario, row.Unit, row.Window, row.PayloadBytes, row.Concurrency })
             .Select(group => new { group.Key, Repetitions = group.Count(),
                 CompleteRepetitions = !repetitions.TryGetValue(group.Key.Experiment!, out int count) || group.Select(row => row.Repetition).Order().SequenceEqual(Enumerable.Range(1, count)),
                 Rate = Describe(group.Select(row => row.Rate)), CpuMillisecondsPerOperation = Describe(group.Select(row => row.CpuMillisecondsPerOperation)),
@@ -149,14 +150,14 @@ internal static class CampaignReport
         var markdown = new StringBuilder("# Campaign measurements\n\n");
         markdown.AppendLine(CultureInfo.InvariantCulture, $"Evidence status: **{verdict}**. Each row is one repetition; CPU and RAM cover runtime nodes only. `n/a` is missing evidence. Performance acceptance remains in the ABBA comparisons.\n");
         markdown.AppendLine("| Scenario | Unit | Bytes | C | Rep | Rate | Delivered/s | Completed/s | p50 ms | p95 ms | p99 ms | CPU ms/op | Peak MiB | Errors | Integrity | Window | Evidence | Raw |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|");
-        var csv = new StringBuilder("source,scenario,unit,payload_bytes,concurrency,repetition,rate,delivered_per_second,completed_per_second,p50_ms,p95_ms,p99_ms,cpu_ms_per_operation,peak_working_set_mib,errors,integrity,window,verdict,elapsed_seconds,mib_per_second\n");
+        var csv = new StringBuilder("source,scenario,unit,payload_bytes,concurrency,repetition,rate,delivered_per_second,completed_per_second,p50_ms,p95_ms,p99_ms,cpu_ms_per_operation,peak_working_set_mib,errors,integrity,window,verdict,elapsed_seconds,mib_per_second,build,mode\n");
         foreach (CampaignRow row in rows)
         {
             string integrity = row.Integrity is null ? "unknown" : row.Integrity.Value ? "PASS" : "FAIL";
             string[] cells = [row.Scenario, row.Unit, Format(row.PayloadBytes), Format(row.Concurrency), Format(row.Repetition), Format(row.Rate), Format(row.DeliveredPerSecond), Format(row.CompletedPerSecond), Format(row.P50Milliseconds), Format(row.P95Milliseconds), Format(row.P99Milliseconds), Format(row.CpuMillisecondsPerOperation), Format(row.PeakWorkingSetMiB), Format(row.Errors), integrity, row.Window, row.Verdict];
             string link = Path.GetRelativePath(Path.GetDirectoryName(destination)!, Path.Combine(root, row.Source)).Replace(Path.DirectorySeparatorChar, '/');
             markdown.AppendLine("| " + string.Join(" | ", cells.Select(cell => cell.Replace("|", "\\|", StringComparison.Ordinal))) + " | [raw](<" + link + ">) |");
-            csv.AppendLine(string.Join(',', new[] { row.Source }.Concat(cells[..14]).Concat([integrity, row.Window, row.Verdict, Format(row.ElapsedSeconds), Format(row.MiBPerSecond)]).Select(EscapeCsv)));
+            csv.AppendLine(string.Join(',', new[] { row.Source }.Concat(cells[..14]).Concat([integrity, row.Window, row.Verdict, Format(row.ElapsedSeconds), Format(row.MiBPerSecond), row.Build ?? "", row.Mode ?? ""]).Select(EscapeCsv)));
         }
         foreach (string gap in gaps) markdown.AppendLine("\n- " + gap);
         await File.WriteAllTextAsync(destination, markdown.ToString());
@@ -214,4 +215,5 @@ internal static class CampaignReport
 internal sealed record CampaignRow(string Source, string Scenario, string Unit, string Window,
     int? PayloadBytes, int? Concurrency, int Repetition, double? Rate, double? DeliveredPerSecond, double? CompletedPerSecond,
     double? P50Milliseconds, double? P95Milliseconds, double? P99Milliseconds, double? CpuMillisecondsPerOperation,
-    double? PeakWorkingSetMiB, long Errors, bool? Integrity, double? MiBPerSecond, string Verdict, double? ElapsedSeconds, string? Experiment = null);
+    double? PeakWorkingSetMiB, long Errors, bool? Integrity, double? MiBPerSecond, string Verdict, double? ElapsedSeconds, string? Experiment = null,
+    string? Build = null, string? Mode = null);

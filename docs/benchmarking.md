@@ -79,7 +79,9 @@ dotnet "$driver" admission --scenario mixed --concurrency 16 --messages 240 --ou
 dotnet "$driver" report --campaign artifacts/admission --output artifacts/admission/export.md
 ```
 
-The driver rotates requests across ports 30021–30023. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts.
+The driver rotates requests across ports 30021–30023. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts. After timing the first bytes, the client checks the final SSE event (`data: done`) and chat event (`data: [DONE]`). A clean but premature end fails the run.
+
+For repeated admission runs, pass `--repetition 1 --build <commit> --mode Strict` and increment the repetition for each new output directory. Set `arguments.repetitions` in the parent `parameters.json`. The report checks for gaps and duplicates separately for each build, mode, scenario and concurrency. The backlog launcher writes `status.json` with `passed=false` before starting the cluster. Only a successful exit and verified receiver evidence change it to true. An interrupted sibling keeps an otherwise complete campaign inconclusive.
 
 For a per-message check of the mixed workload, set
 `Fibonacci__ReceiptDirectory` in the `fibonacci2` worker environment to
@@ -109,13 +111,21 @@ for mode in poll duplex
 do
   dotnet "$driver" peer-probe --mode "$mode" --rounds 24
 done
+for samples in 5000 10000
+do
+  dotnet "$driver" peer-probe --samples "$samples" --rounds 8
+done
 ```
 
 The grant probe checks commits and final idle slots in one state machine.
 The transport probe runs two reporters and a Kestrel endpoint on loopback.
 It compares pooled HTTP/1.1 POSTs and one persistent HTTP/2 stream per
 reporter using identical deltas and adaptive delays. JSON bytes exclude
-framing. Neither probe changes the production Raft transport.
+framing. The sample probe runs in memory and checks cursor progress and
+sample order while a second thread updates a separate pod once per page.
+It measures reader allocations inside the leader exchange, publication
+latency and sample age through receipt of each page. The first refresh
+warms the runtime. These probes leave the production Raft transport unchanged.
 
 For a fixed control, set all three `ScrapeMs` values to 250. Compare the same binary and workload against the adaptive intervals. To check the disabled path, remove the entire `SlimFaas/Admission` annotation from `fibonacci2` on both revisions.
 

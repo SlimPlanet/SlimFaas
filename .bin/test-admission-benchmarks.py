@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+import json
 import runpy
 import sys
 import tempfile
@@ -28,6 +29,27 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
         for revision in ["--help", "-q", "", "HEAD\nmain"]:
             with self.subTest(revision=revision):
                 self.reject("build-queue-drain-probe.py", ["--", revision], "Expected a Git revision")
+
+    def test_only_a_resolved_commit_can_reach_git_archive(self):
+        path = Path(__file__).with_name("build-queue-drain-probe.py")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "probe"
+            with (patch.object(sys, "argv", [str(path), "HEAD~1", str(output)]),
+                  patch("subprocess.check_output", return_value="HEAD~1 missing\n") as git,
+                  redirect_stderr(StringIO()), self.assertRaises(SystemExit)):
+                runpy.run_path(str(path), run_name="__main__")
+            git.assert_called_once_with(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                                        input="HEAD~1^{commit}\n", cwd=path.resolve().parents[1], text=True)
+            self.assertFalse(output.exists())
+
+    def test_missing_runtime_leaves_a_failed_run(self):
+        path = Path(__file__).with_name("run-admission-backlog.py")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "results"
+            with (patch.object(sys, "argv", [str(path), "--runtime", str(output / "missing"),
+                                             "--output", str(output)]), self.assertRaises(FileNotFoundError)):
+                runpy.run_path(str(path), run_name="__main__")
+            self.assertIs(json.loads((output / "status.json").read_text())["passed"], False)
 
     def test_driver_bounds_are_checked_before_starting_the_cluster(self):
         for name, maximum in [("messages", 50000), ("concurrency", 1024), ("timeout", 7200)]:
