@@ -12,7 +12,7 @@ import time
 import urllib.parse
 
 from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metadata, check_published_file, download,
-                         emit, gh, gh_items, make_inventory, next_version, python_version, run, sha256,
+                         emit, export_signature, gh, gh_items, make_inventory, next_version, python_version, run, sha256,
                          release_directory, verify_inventory, version_parts)
 
 COSIGN_IMAGE_WITHOUT_SIGNATURE = 10
@@ -371,7 +371,8 @@ def resume_run(manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "inventory", "verify", "save-draft", "check-ci", "registry-status", "publish-images", "finalize", "resume-run", "check-title", "stable-candidate"))
+    parser.add_argument("command", choices=("prepare", "inventory", "export-signature", "verify", "save-draft", "check-ci",
+                                           "registry-status", "publish-images", "finalize", "resume-run", "check-title", "stable-candidate"))
     parser.add_argument("--mode", choices=("stable", "validate", "alpha", "beta", "resume"), default="validate")
     parser.add_argument("--tag", default="")
     parser.add_argument("--version", default=os.environ.get("RELEASE_VERSION"))
@@ -396,6 +397,8 @@ def main():
         check_ci(args.sha)
     elif args.command == "inventory":
         make_inventory(args.directory, args.version, args.sha, args.channel)
+    elif args.command == "export-signature":
+        export_signature(args.directory)
     else:
         manifest = verify(args.directory, args.version, args.sha, validation=args.command == "verify" and args.channel == "validate")
         if args.command == "save-draft":

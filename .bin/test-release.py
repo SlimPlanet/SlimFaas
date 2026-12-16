@@ -124,9 +124,55 @@ class Inventory(unittest.TestCase):
                 (self.directory / sbom).write_text('{"test": true}')
         image_fixture(self.directory / "slimfaas.oci.tar")
         self.manifest = lib.make_inventory(self.directory, VERSION, SOURCE, "alpha")
+        self.bundle = self.directory / "SHA256SUMS.sigstore.json"
+        self.detached = self.directory / "SHA256SUMS.sig"
+        lib.write_json(self.bundle, {"messageSignature": {"signature": "c2lnbmF0dXJl"}})
+        lib.export_signature(self.directory)
 
     def test_complete_candidate(self):
+        self.assertEqual(self.detached.read_bytes(), b"c2lnbmF0dXJl\n")
+        self.assertEqual(self.manifest["detached_signature"], self.detached.name)
+        self.assertNotIn(self.detached.name, (self.directory / "SHA256SUMS").read_text())
         self.assertEqual(lib.verify_inventory(self.directory, VERSION, SOURCE), self.manifest)
+
+    def test_detached_signature_must_match_the_bundle(self):
+        self.detached.write_bytes(b"b3RoZXI=\n")
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS.sig"):
+            lib.verify_inventory(self.directory, VERSION, SOURCE)
+        self.detached.unlink()
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS.sig"):
+            lib.verify_inventory(self.directory, VERSION, SOURCE)
+
+    def test_export_rejects_missing_empty_or_invalid_signatures(self):
+        self.detached.unlink()
+        for message in (None, {}, {"signature": ""}, {"signature": "not base64!"}):
+            with self.subTest(message=message):
+                lib.write_json(self.bundle, {"messageSignature": message})
+                with self.assertRaises(ValueError):
+                    lib.export_signature(self.directory)
+                self.assertFalse(self.detached.exists())
+
+    def test_detached_signature_cannot_be_a_symlink(self):
+        self.detached.unlink()
+        self.detached.symlink_to(self.bundle)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            lib.export_signature(self.directory)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            lib.verify_inventory(self.directory, VERSION, SOURCE)
+
+    def test_legacy_manifest_verifies_without_a_detached_signature(self):
+        self.manifest.pop("detached_signature")
+        metadata = self.directory / "release.json"
+        sums = self.directory / "SHA256SUMS"
+        original = lib.sha256(metadata)
+        lib.write_json(metadata, self.manifest)
+        sums.write_text(sums.read_text().replace(original, lib.sha256(metadata)))
+        with self.assertRaisesRegex(ValueError, "Unexpected detached signature"):
+            lib.verify_inventory(self.directory, VERSION, SOURCE)
+        self.detached.unlink()
+        with patch.object(release, "run") as command:
+            self.assertEqual(release.verify(self.directory, VERSION, SOURCE), self.manifest)
+        self.assertEqual([c.args[:2] for c in command.call_args_list], [("cosign", "verify-blob"), ("gh", "attestation")])
 
     def test_validation_candidate_requires_explicit_permission(self):
         manifest = lib.make_inventory(self.directory, VERSION, SOURCE, "validate")
