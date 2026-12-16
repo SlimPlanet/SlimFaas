@@ -5,6 +5,10 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using SlimFaas;
+using SlimFaas.Kubernetes;
+using SlimData;
+using SlimData.Commands;
+using System.Collections.Immutable;
 
 namespace SlimFaasBenchmark;
 
@@ -14,6 +18,9 @@ internal static class AdmissionPeerProbe
 {
     internal static async Task<int> RunAsync(CommandArguments args)
     {
+        if (args.GetOptional("saturated") is not null)
+            return MeasureSaturation(args.GetInt("saturated", 100, 1, 200),
+                args.GetInt("workers", 8, 1, 32), args.GetInt("rounds", 64, 4, 1000));
         if (args.GetOptional("samples") is not null)
             return await MeasureSamplesAsync(args.GetInt("samples", 5000, 1, 10000), args.GetInt("rounds", 8, 1, 100));
         bool duplex = args.Get("mode", "poll") switch
@@ -204,6 +211,79 @@ internal static class AdmissionPeerProbe
             AgeP95Ms = Statistics.Percentile(ages.ToArray(), .95), AgeP99Ms = Statistics.Percentile(ages.ToArray(), .99),
             PublishP99Ms = Statistics.Percentile(publication.ToArray(), .99)
         }));
+        return 0;
+    }
+
+    // Reproduce the old per-pod lookup and the current selection on the same
+    // serialized follower view. No request should reach Raft in either arm.
+    private static int MeasureSaturation(int pods, int workers, int rounds)
+    {
+        const string name = "worker";
+        var replicas = Enumerable.Range(1, pods).Select(i =>
+            new PodInformation($"pod-{i}", true, true, $"10.0.0.{i}", name, [80]) { Uid = $"uid-{i}" }).ToArray();
+        var function = new DeploymentInformation(name, "default", replicas, new(), pods, EndpointReady: true,
+            NumberParallelRequest: pods * 10, Admission: new() { Sync = new(AdmissionMode.Strict) });
+        var state = new AdmissionState();
+        var load = state.Load(name);
+        var budget = new HttpBudget
+        {
+            Maximum = pods * 10,
+            Pods = replicas.Select(p => new PodBudget(Proxy.RoutingTarget(p), p.Uid!, 10, true, true)).ToArray()
+        };
+        foreach (var pod in budget.Pods)
+            for (int i = 0; i < 10; i++)
+                budget.Slots.Add(new("peer", pod.Incarnation, pod.Target, $"{pod.Incarnation}-{i}"));
+        var image = new SlimDataPayload
+        {
+            KeyValues = ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty.Add(HttpAdmissionStore.Prefix + name,
+                MemoryPackPayload.Serialize(budget)),
+            Hashsets = ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty
+        };
+        void Select(bool baseline)
+        {
+            var view = HttpAdmissionStore.Read(image, name)!;
+            long now = DateTime.UtcNow.Ticks;
+            if (baseline)
+            {
+                if (load.TryStart(function, state, p =>
+                {
+                    var policy = view.Pods.FirstOrDefault(b => b.Incarnation == AdmissionState.Identity(p));
+                    return policy is { Sync: true } && policy.Target == Proxy.RoutingTarget(p) &&
+                        HttpAdmissionStore.Available(image, name, view, policy, now) > 0;
+                }) is not null) throw new InvalidOperationException("Unexpected legacy grant");
+            }
+            else if (HttpAdmission.Candidates(image, name, view, now, false).Count != 0)
+                throw new InvalidOperationException("Unexpected candidate grant");
+        }
+
+        for (int i = 0; i < 32; i++) { Select(true); Select(false); }
+        foreach (bool baseline in new[] { true, false, false, true })
+        {
+            using var start = new Barrier(workers + 1);
+            var durations = new double[workers * rounds];
+            long allocated = 0;
+            var tasks = Enumerable.Range(0, workers).Select(worker => Task.Factory.StartNew(() =>
+            {
+                start.SignalAndWait();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < rounds; i++)
+                {
+                    long begin = Stopwatch.GetTimestamp();
+                    Select(baseline);
+                    durations[worker * rounds + i] = Stopwatch.GetElapsedTime(begin).TotalMicroseconds;
+                }
+                Interlocked.Add(ref allocated, GC.GetAllocatedBytesForCurrentThread() - before);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+            start.SignalAndWait();
+            Task.WaitAll(tasks);
+            Array.Sort(durations);
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                pods, slots = budget.Maximum, workers, rounds, baseline, rejections = durations.Length,
+                allocationBytesPerSelection = allocated / durations.Length,
+                p50Us = durations[durations.Length / 2], p99Us = durations[(int)(durations.Length * .99)]
+            }));
+        }
         return 0;
     }
 }

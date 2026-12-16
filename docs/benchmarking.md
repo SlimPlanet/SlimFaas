@@ -119,7 +119,16 @@ for samples in 5000 10000
 do
   dotnet "$driver" peer-probe --samples "$samples" --rounds 8
 done
+for pods in 100 200
+do
+  for workers in 1 8
+  do
+    dotnet "$driver" peer-probe --saturated "$pods" --workers "$workers" --rounds 64
+  done
+done
 ```
+
+The saturated follower probe compares the original per-pod lookup under the load lock with the current single occupancy calculation. It deserializes the same budget on each selection. Ten claims per pod are held by peers, so both arms must reject all requests before consensus. The four blocks run in reference, candidate, candidate, reference order after warmup. The one-thread control and eight concurrent callers report elapsed selection p50 and p99 including contention, in microseconds, and allocated bytes per selection.
 
 The grant probe checks commits and final idle slots in one state machine.
 The transport probe runs two reporters and a Kestrel endpoint on loopback.
