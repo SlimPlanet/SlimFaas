@@ -295,7 +295,7 @@ namespace SlimFaas.Tests.Workers
             int delayMs = 10_000,
             MetricsScrapingOptions? metricsScrapingOptions = null,
             IMasterService? masterService = null,
-            ExternalMetricsSourceStore? externalSources = null) // le scraping se fait avant le premier Delay
+            ExternalMetricsSourceStore? externalSources = null, AdmissionState? admission = null) // le scraping se fait avant le premier Delay
         {
             // IReplicasService
             var replicas = new Mock<IReplicasService>();
@@ -339,8 +339,45 @@ namespace SlimFaas.Tests.Workers
                 logger: logger,
                 slimFaasOptions: slimFaasOptions,
                 delay: delayMs,
-                externalSources: externalSources
+                externalSources: externalSources, admission: admission
             );
+        }
+
+        [Fact]
+        public async Task Admission_pressure_keeps_the_shared_queue_and_regular_autoscaler_targets_due()
+        {
+            const string metric = "slimfaas_function_queue_ready_items";
+            var a = BuildDeploymentsForScrape().Functions[0] with
+            {
+                Admission = new()
+                {
+                    Sync = new(AdmissionMode.Local),
+                    Shared = new() { MaxConcurrencyQuery = "max(limit)", ScrapeMs = new(50, 50, 50) }
+                }
+            };
+            var b = a with
+            {
+                Deployment = "dep-b", Admission = null, Pods = [Pod("b", "10.1.0.3", "dep-b", PromAnns())],
+                Scale = new() { Triggers = [new(Query: "max(" + metric + ")", Threshold: 1)] }
+            };
+            var gateway = Pod("slimfaas-0", "10.9.0.1", "slimfaas", PromAnns());
+            var deployments = new DeploymentsInformations([a, b], new(1, [gateway]), []);
+            var seen = new ConcurrentDictionary<string, int>();
+            using var client = new HttpClient(new DelegateHttpHandler(async (message, token) =>
+            {
+                await Task.Delay(100, token);
+                seen.AddOrUpdate(message.RequestUri!.Host, 1, (_, count) => count + 1);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("limit 1\n" + metric + " 1\n")
+                };
+            }));
+            var store = CreateStore(out var registry, "limit", metric);
+            using var worker = NewWorker(deployments, client, true, store, registry, scrapingEnabled: false,
+                metricsScrapingOptions: new() { MaxConcurrentTargets = 1 }, admission: new());
+            await RunUntilAndStopAsync(worker, () => seen.Count == 4, TimeSpan.FromSeconds(5));
+            Assert.Contains("10.9.0.1", seen.Keys);
+            Assert.Contains("10.1.0.3", seen.Keys);
         }
 
         private static async Task StartRunOnceAndStopAsync(BackgroundService svc, int settleMs = 250)

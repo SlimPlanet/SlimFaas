@@ -22,6 +22,9 @@ public class MetricsWorker(
         "slimfaas_function_queue_retry_pending_items"
     ];
 
+    internal static bool NeedsQueueMetrics(IReadOnlyCollection<string> names) =>
+        QueueMetricNames.Any(names.Contains);
+
     private readonly int _delay = workersOptions.Value.ScaleReplicasDelayMilliseconds;
     private readonly HashSet<string> _publishedFunctions = new(StringComparer.Ordinal);
 

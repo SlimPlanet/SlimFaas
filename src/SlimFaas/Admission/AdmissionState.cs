@@ -48,7 +48,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     internal SlimDataQueueSignal Changed { get; } = new(timeProvider);
     internal string Owner { get; } = Guid.NewGuid().ToString("N");
     internal FunctionLoad Load(string function) => _loads.GetOrAdd(function, static _ => new());
-    internal long NextSequence() => Interlocked.Increment(ref _sequence);
+    private readonly Lock _publication = new();
     internal static string Identity(PodInformation pod) => pod.Uid ?? Proxy.RoutingTarget(pod);
     internal static bool Ready(PodInformation pod) => pod.Ready == true && !pod.IsTerminating &&
         (!string.IsNullOrEmpty(pod.EndpointUrl) || !string.IsNullOrEmpty(pod.Ip) && pod.Ports is { Count: > 0 });
@@ -78,8 +78,11 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     {
         _peers[report.Node] = (Now, report);
         long cursor = report.Term == term ? report.Cursor : 0;
-        var samples = _samples.Values.Where(s => s.Term == term && s.Sequence > cursor).ToArray();
-        return new(term, samples.Length == 0 ? cursor : samples.Max(s => s.Sequence), samples);
+        lock (_publication)
+        {
+            var samples = _samples.Values.Where(s => s.Term == term && s.Sequence > cursor).ToArray();
+            return new(term, samples.Length == 0 ? cursor : samples.Max(s => s.Sequence), samples);
+        }
     }
 
     internal void Retain(DeploymentsInformations snapshot, long term)
@@ -91,6 +94,11 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
                 _samples.TryRemove(key, out _);
         foreach (var (node, peer) in _peers)
             if (Now - peer.Seen >= 3000) _peers.TryRemove(node, out _);
+    }
+
+    internal bool PublishLocal(PodSample sample)
+    {
+        lock (_publication) return Publish(sample with { Sequence = ++_sequence });
     }
 
     internal bool Publish(PodSample sample)
@@ -183,6 +191,15 @@ internal sealed class FunctionLoad
         }
     }
 
+    internal void StartDefault()
+    {
+        lock (_gate)
+        {
+            _active[string.Empty] = _active.GetValueOrDefault(string.Empty) + 1;
+            _executing++;
+        }
+    }
+
     internal void Finish(string uid, bool waiting = false)
     {
         lock (_gate)
@@ -218,6 +235,8 @@ internal sealed class PodEvaluator
         foreach (var rule in policy.Rules) registry.RegisterFromQuery(rule.Query);
         _queries = policy.Rules.Select(r => PromQlQueryCompiler.Compile(r.Query)).ToArray();
         _blocked = new bool[_queries.Length];
+        // An unknown previous state cannot reopen a pod in the hysteresis band.
+        Array.Fill(_blocked, true);
     }
 
     internal PodSample Evaluate(string function, string uid, long term, long sequence, long timestampMs,

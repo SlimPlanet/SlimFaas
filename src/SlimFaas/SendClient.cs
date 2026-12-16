@@ -232,6 +232,8 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
             using var targetRequestMessage = CreateTargetMessage(httpContext, new Uri(targetUrl));
 
             slimFaasSyncConfiguration.Transport.Apply(targetRequestMessage, functionName);
+            finalToken.ThrowIfCancellationRequested();
+            if (httpContext.Features.Get<DispatchLease>() is { } lease) lease.TransportStarted = true;
             HttpResponseMessage responseMessage = await httpClient.SendAsync(
                 targetRequestMessage,
                 HttpCompletionOption.ResponseHeadersRead,

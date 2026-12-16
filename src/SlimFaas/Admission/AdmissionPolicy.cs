@@ -52,6 +52,13 @@ public sealed record AdmissionPolicy
 
     private static void ValidateQuery(string query)
     {
+        bool quoted = false;
+        foreach (var c in query ?? string.Empty)
+        {
+            if (c == '"') quoted = !quoted;
+            if (!quoted && c == '[')
+                throw new FormatException("SlimFaas/Admission supports instant queries only.");
+        }
         if (string.IsNullOrWhiteSpace(query) || PromQlQueryCompiler.Compile(query).ReferencedMetricNames.Count == 0)
             throw new FormatException("SlimFaas/Admission requires a per-pod PromQL metric.");
     }

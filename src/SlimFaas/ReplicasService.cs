@@ -84,6 +84,9 @@ public class ReplicasService(
         return deployments;
     }
 
+    internal static ScaleTrigger HttpTrigger(int perPod) =>
+        new(ScaleMetricType.AverageValue, "http_demand", "", perPod);
+
     public async Task CheckScaleAsync(string kubeNamespace)
     {
         var currentDeployments = _deployments;
@@ -137,8 +140,7 @@ public class ReplicasService(
             if (http.TryGetValue(deploymentInformation.Deployment, out var demand))
             {
                 context = context with { HttpDemand = demand.Total, ActiveHttp = demand.Executing };
-                var trigger = new ScaleTrigger(ScaleMetricType.Value, "http_demand", "",
-                    deploymentInformation.NumberParallelRequestPerPod);
+                var trigger = HttpTrigger(deploymentInformation.NumberParallelRequestPerPod);
                 var config = combined.Function.Scale ?? new ScaleConfig();
                 combined = (combined.Function with { Scale = config with { Triggers = config.Triggers.Append(trigger).ToArray() } },
                     new ScalerEvaluation((combined.Evaluation?.Triggers ?? []).Append(new ScalerTriggerResult(trigger,

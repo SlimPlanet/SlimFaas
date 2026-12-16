@@ -1,3 +1,8 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using SlimData;
+using SlimFaas.Database;
+using SlimFaas.Scaling;
 using SlimFaas.Kubernetes;
 using SlimFaas.Workers;
 
@@ -40,6 +45,8 @@ public sealed class AdmissionTests
     [InlineData("""{"Shared":{"MaxConcurrencyQuery":"max("}}""")]
     [InlineData("""{"Shared":{"ScrapeMs":{"Pressure":0}}}""")]
     [InlineData("""{"Async":{"UseMetric":true}}""")]
+    [InlineData("""{"Shared":{"MaxConcurrencyQuery":"rate(requests_total[30s])"}}""")]
+    [InlineData("""{"Shared":{"Rules":[{"Query":"max_over_time(depth[60s])","StopAt":5,"ResumeAt":1}]}}""")]
     [InlineData("null")]
     public void Rejects_invalid_policy(string json) =>
         Assert.Throws<FormatException>(() => FunctionMetadataParser.Parse(
@@ -159,5 +166,82 @@ public sealed class AdmissionTests
         Assert.Equal(250, MetricsScrapingWorker.Interval(times, new(1, 0), null));
         Assert.Equal(250, MetricsScrapingWorker.Interval(times, new(0, 0),
             new("worker", "A", 1, 1, 1000, 250, 7, true, true)));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void Global_demand_divides_by_capacity_once(int replicas)
+    {
+        var result = MetricsScalingCalculator.DescribeTrigger(ReplicasService.HttpTrigger(10),
+            new(ScalerState.Valid, 20, true), 0, replicas);
+        Assert.Equal(2, result.RawTarget);
+    }
+
+    [Fact]
+    public void An_election_keeps_an_unknown_rule_closed_until_resume()
+    {
+        var policy = new SharedAdmission { Rules = [new("max(depth)", 5, 1)] };
+        static bool? Read(PodEvaluator evaluator, int term, int depth) =>
+            evaluator.Evaluate("worker", "A", term, 0, 10000, 250, new Dictionary<string, double>
+            {
+                ["depth"] = depth
+            }).Eligible;
+        Assert.False(Read(new(policy), 1, 5));
+        var promoted = new PodEvaluator(policy);
+        Assert.False(Read(promoted, 2, 3));
+        Assert.True(Read(promoted, 2, 1));
+    }
+
+    [Fact]
+    public void Publication_cursor_follows_completion_order_even_if_evaluation_started_earlier()
+    {
+        var state = new AdmissionState();
+        var slow = new PodSample("worker", "A", 1, 0, state.Now, 250, 7, true, false);
+        var report = new AdmissionReport("gateway", new(), 1, 0);
+        state.PublishLocal(slow with { Incarnation = "B" });
+        var first = state.Exchange(report, 1);
+        Assert.Equal("B", Assert.Single(first.Samples).Incarnation);
+        state.PublishLocal(slow);
+        var second = state.Exchange(report with { Cursor = first.Cursor }, 1);
+        Assert.Equal("A", Assert.Single(second.Samples).Incarnation);
+        Assert.True(second.Cursor > first.Cursor);
+    }
+
+    [Fact]
+    public async Task Default_routing_tracks_an_active_stream_for_async_metric_scaling()
+    {
+        var f = Function(AdmissionMode.Default, true) with { Replicas = 2 };
+        var replicas = new Mock<IReplicasService>();
+        replicas.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations([f], new(1, []), []));
+        var state = new AdmissionState();
+        var service = new HttpAdmission(state, replicas.Object, null!, null!, null!, null!, NullLogger<HttpAdmission>.Instance);
+        var lease = await service.EnterAsync(f, CancellationToken.None);
+        Assert.Null(lease.BaseUrl);
+        int Target()
+        {
+            var demand = state.Demand("worker");
+            var context = new ScalingFunctionContext(f, DateTime.UtcNow, 0, null, 0, 1, false, true, null,
+                HttpDemand: demand.Total, ActiveHttp: demand.Executing);
+            return ScalingDecisionCalculator.Calculate(context, null, new(1, 1, 1, 1, 1, false, [])).Target;
+        }
+        Assert.Equal(2, Target());
+        await service.FinishAsync("worker", lease, false);
+        Assert.Equal(1, Target());
+    }
+
+    [Fact]
+    public async Task Confirmed_release_retries_the_original_claim_after_queue_saturation()
+    {
+        var db = new Mock<IDatabaseService>();
+        var claim = new HttpAdmissionMutation { Id = "once", Owner = "gateway", Function = "worker", Incarnation = "A" };
+        var release = claim with { Action = HttpAdmissionAction.Release };
+        db.SetupSequence(d => d.ExecuteHttpAdmissionAsync(release))
+            .ThrowsAsync(new BatchQueueFullException("commands"))
+            .ReturnsAsync(new SlimDataBatchOperationResult { Applied = true });
+        var service = new HttpAdmission(new(), null!, db.Object, null!, null!, null!, NullLogger<HttpAdmission>.Instance);
+        await service.FinishAsync("worker", new(null, "A", claim), false);
+        db.Verify(d => d.ExecuteHttpAdmissionAsync(release), Times.Exactly(2));
     }
 }

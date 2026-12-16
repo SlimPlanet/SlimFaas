@@ -382,7 +382,10 @@ public class SlimQueuesWorker(
                 // next dequeue timestamp. Keep the HTTP exchange and its result
                 // instead of overwriting the owner or starting a parallel send.
                 if (message.TryNumber > owned.TryNumber)
-                    GetOrAdd(_supersedingReservations, functionName)[message.Id] = message;
+                {
+                    if (strict) await admission!.ReturnUnsentAsync(functionName, message);
+                    else GetOrAdd(_supersedingReservations, functionName)[message.Id] = message;
+                }
                 logger.LogAsyncDeliveryStage("reservation-already-locally-owned", functionName, message.Id,
                     message.TryNumber, owned.Generation, message.ReservedIp, null);
                 continue;
@@ -551,22 +554,34 @@ public class SlimQueuesWorker(
                 TrackedHttpRequest request = completed.Request;
                 if (request.StrictToken is not null)
                 {
-                    bool accepted = await admission!.CompleteAsync(request.FunctionName, request.Id,
-                        completed.StatusCode, request.StrictToken, completed.Error is OperationCanceledException
-                            ? "DeliveryTimeout" : completed.Error is not null ? "Transport" : "Http");
-                    _completedRequests.TryDequeue(out _);
-                    if (processingRequests.TryGetValue(request.FunctionName, out var owned) &&
-                        owned.TryGetValue(request.Id, out var current) && ReferenceEquals(request, current))
-                        owned.Remove(request.Id);
-                    if (accepted && completed.StatusCode == 202)
-                        GetOrAdd(awaiting202Requests, request.FunctionName).Add(new(request.Id, request.TargetIp, request.ActivityId));
-                    else
+                    if (callbacks.Count != 0) break;
+                    // One reader. Leave the prefix intact until persistence succeeds.
+                    List<Task<SlimDataBatchOperationResult>> pending = [];
+                    foreach (var next in _completedRequests)
                     {
-                        RecordCompletion(request.FunctionName, request.TargetIp, request.ActivityId);
-                        if (accepted && deadLetters?.IsManaged(request.FunctionName) != true &&
-                            !request.HttpStatusRetries.Contains(completed.StatusCode) &&
-                            request.CustomRequest.OffloadedFileId is { Length: > 0 } fileId)
-                            terminalOffloads.Add(fileId);
+                        var owner = next.Request;
+                        if (pending.Count == 128 || owner.StrictToken is null || owner.FunctionName != request.FunctionName)
+                            break;
+                        pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
+                            owner.StrictToken, next.Error is OperationCanceledException ? "DeliveryTimeout" :
+                                next.Error is not null ? "Transport" : "Http"));
+                    }
+                    foreach (var result in await Task.WhenAll(pending))
+                    {
+                        if (!_completedRequests.TryDequeue(out var settled)) break;
+                        var owner = settled.Request;
+                        if (processingRequests.TryGetValue(owner.FunctionName, out var owned) &&
+                            owned.TryGetValue(owner.Id, out var current) && ReferenceEquals(owner, current))
+                            owned.Remove(owner.Id);
+                        if (result.Applied && settled.StatusCode == 202)
+                            GetOrAdd(awaiting202Requests, owner.FunctionName).Add(new(owner.Id, owner.TargetIp, owner.ActivityId));
+                        else
+                        {
+                            RecordCompletion(owner.FunctionName, owner.TargetIp, owner.ActivityId);
+                            if (result.ElementId == owner.Id && deadLetters?.IsManaged(owner.FunctionName) != true &&
+                                owner.CustomRequest.OffloadedFileId is { Length: > 0 } fileId)
+                                terminalOffloads.Add(fileId);
+                        }
                     }
                     continue;
                 }

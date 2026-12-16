@@ -668,6 +668,11 @@ public static class SlimDataInterpreter
         var results = new SlimDataBatchOperationResult[request.Operations.Length];
         for (var i = 0; i < request.Operations.Length;)
         {
+            if (request.Operations[i].Kind == SlimDataBatchOperationKind.HttpAdmission)
+            {
+                i = HttpAdmissionStore.ApplyRun(request.Operations, i, results, state);
+                continue;
+            }
             if (request.Operations[i].Kind != SlimDataBatchOperationKind.ListLeftPush)
             {
                 results[i] = ApplyBatchOperation(request.Operations[i], state);
@@ -774,10 +779,6 @@ public static class SlimDataInterpreter
 
         switch (operation.Kind)
         {
-            case SlimDataBatchOperationKind.HttpAdmission:
-                HttpAdmissionStore.Apply(MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operation.Value)!,
-                    state, operation.NowTicks, result);
-                break;
             case SlimDataBatchOperationKind.FileAdmission:
                 var admissionResult = FileAdmissionStore.Apply(
                     MemoryPackPayload.Deserialize<FileAdmissionMutation>(operation.Value)!, state, operation.NowTicks);

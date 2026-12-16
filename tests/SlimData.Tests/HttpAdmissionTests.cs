@@ -133,7 +133,7 @@ public sealed class HttpAdmissionTests
         }
         var snapshot = state.Capture();
         state = new(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
-        Apply(state, Policy with { Term = 2 }, now);
+        Apply(state, Policy with { Term = 2, Maximum = 0, Pods = [] }, now);
         if (retry)
         {
             Assert.False(Apply(state, callback, now).Applied);
@@ -207,8 +207,114 @@ public sealed class HttpAdmissionTests
             Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 200,
             ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
         };
-        Assert.True(Apply(state, response, late).Applied);
+        var settled = Apply(state, response, late);
+        Assert.True(settled.Applied);
+        Assert.Null(settled.ElementId);
+        Assert.Equal(42, state.Queue("Queue:worker").Find("job")!.Value.Span[0]);
         Assert.False(Apply(state, response, late).Applied);
         Assert.True(Apply(state, Claim(4) with { Term = 2 }, late).Applied);
+    }
+
+    [Fact]
+    public async Task Legacy_callback_is_still_valid_when_the_gateway_switches_to_strict()
+    {
+        var state = Create();
+        await EnqueueAsync(state);
+        await SlimDataInterpreter.DoListRightPopAsync(new()
+        {
+            Key = "Queue:worker", NowTicks = Now, Count = 1, IdTransaction = "legacy", ReservedIps = []
+        }, state);
+        Apply(state, Policy);
+        var callback = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.Callback, Source = "Callback", Id = "job", Function = "worker", Status = 200
+        };
+        Assert.True(Apply(state, callback).Applied);
+        Assert.Empty(state.Queues["Queue:worker"]);
+    }
+
+    [Fact]
+    public async Task Expired_non_retryable_callback_is_removed_even_when_pop_returns_nothing()
+    {
+        var state = Create();
+        Apply(state, Policy);
+        await SlimDataInterpreter.DoListLeftPushBatchAsync(new()
+        {
+            Items = [new() { Key = "Queue:worker", Identifier = "job", NowTicks = Now, Value = new byte[] { 42 },
+                RetryTimeout = 10, Retries = [1], HttpStatusCodesWorthRetrying = [500] }]
+        }, state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Apply(state, pop);
+        Apply(state, new()
+        {
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 202,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        });
+        var result = Apply(state, pop with { Id = "second" }, Now + 12 * TimeSpan.TicksPerSecond);
+        Assert.Empty(result.QueueItems!);
+        Assert.Empty(state.Queues["Queue:worker"]);
+        Assert.Empty(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Awaiting);
+    }
+
+    [Fact]
+    public async Task Returning_a_superseding_attempt_keeps_the_next_delivery_and_rejects_the_original_proof()
+    {
+        var state = Create();
+        Apply(state, Policy);
+        await EnqueueAsync(state);
+        await EnqueueAsync(state, "B");
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Apply(state, pop);
+        long now = Now + 12 * TimeSpan.TicksPerSecond;
+        var next = Apply(state, pop with { Id = "new", Count = 2 }, now);
+        Assert.Equal(["job", "B"], next.QueueItems!.Select(x => x.Id));
+        var release = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.ReturnUnsent, Id = "job", Function = "worker",
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 1, "new"))
+        };
+        Assert.True(Apply(state, release, now).Applied);
+        Assert.False(Apply(state, release, now).Applied);
+        Assert.True(state.Queue("Queue:worker").Find("B")!.IsRunning(now));
+        Assert.Equal(QueueElementState.Available, state.Queue("Queue:worker").Find("job")!.GetState(now));
+    }
+
+    [Fact]
+    public async Task Contiguous_operations_respect_policy_barriers_committed_times_and_producer_replay()
+    {
+        var state = Create();
+        await EnqueueAsync(state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        var response = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 202,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        };
+        var callback = response with { Action = HttpAdmissionAction.Callback, Source = "Callback", Status = 200 };
+        var policy = Policy with { Batched = true, Maximum = 1 };
+        HttpAdmissionMutation[] operations = [policy, Claim(1), Claim(2),
+            Claim(1) with { Action = HttpAdmissionAction.Release }, pop, response,
+            callback with { ProofHash = "bad" }, callback, policy with { Revision = 2 }, Claim(3)];
+        var request = new SlimDataCommandBatchRequest
+        {
+            ProducerId = "producer", GenerationId = "generation", Sequence = 1, RequestId = "request",
+            Operations = operations.Select((m, i) => new SlimDataBatchOperation
+            {
+                Kind = SlimDataBatchOperationKind.HttpAdmission, Key = "Queue:worker", RequestId = $"op-{i}",
+                NowTicks = Now + i, Value = MemoryPackPayload.Serialize(m)
+            }).ToArray()
+        };
+        var command = new ExecuteBatchCommand { Payload = SlimDataRaftBatchEnvelopeCodec.Serialize(new() { Requests = [request] }) };
+        foreach (bool duplicate in new[] { false, true })
+        {
+            var context = new SlimDataCommandBatchContext();
+            await SlimDataInterpreter.DoExecuteBatchAsync(command, state, context);
+            var batch = Assert.Single(context.Responses);
+            Assert.Equal(duplicate, batch.Duplicate);
+            Assert.Equal([true, true, false, true, true, true, false, true, true, false], batch.Results.Select(r => r.Applied));
+            Assert.Equal(Now + 4, Assert.Single(batch.Results[4].QueueItems!).LastRetryTimeTicks);
+            Assert.Equal("job", batch.Results[7].ElementId);
+            Assert.Empty(state.Queues["Queue:worker"]);
+        }
     }
 }

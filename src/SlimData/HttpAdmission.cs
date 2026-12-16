@@ -82,28 +82,77 @@ internal static class HttpAdmissionStore
 
     internal static void Apply(HttpAdmissionMutation m, SlimDataState state, long now, SlimDataBatchOperationResult result)
     {
-        // Use the replicated entry, never a follower's local clock. A command
-        // retried against a different leader cannot recreate an older grant.
+        var staged = state.Fork();
+        var budget = Read(staged.CapturePayload(), m.Function) ?? new();
+        ApplyCore(m, staged, budget, now, result);
+        if (!result.Applied) return;
+        Save(staged, m.Function, budget);
+        state.Replace(staged.Capture());
+    }
+
+    // One producer request, one queue, one kind of transition. Keep each
+    // operation's original time, reply and position, including rejected proofs.
+    internal static int ApplyRun(SlimDataBatchOperation[] operations, int start,
+        SlimDataBatchOperationResult[] results, SlimDataState state)
+    {
+        var staged = state.Fork();
+        var first = operations[start];
+        var mutation = MemoryPackPayload.Deserialize<HttpAdmissionMutation>(first.Value)!;
+        string function = mutation.Function;
+        var budget = Read(staged.CapturePayload(), function) ?? new();
+        int family = Family(mutation.Action, budget.Batched);
+        int i = start;
+        bool changed = false;
+        while (true)
+        {
+            var op = operations[i];
+            var result = new SlimDataBatchOperationResult { Kind = op.Kind, RequestId = op.RequestId };
+            ApplyCore(mutation, staged, budget, op.NowTicks, result);
+            results[i++] = result;
+            changed |= result.Applied;
+            if (family == 0 || i == operations.Length || operations[i].Kind != first.Kind ||
+                operations[i].Key != first.Key) break;
+            mutation = MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operations[i].Value)!;
+            if (mutation.Function != function || Family(mutation.Action, budget.Batched) != family) break;
+        }
+        if (changed)
+        {
+            Save(staged, function, budget);
+            state.Replace(staged.Capture());
+        }
+        return i;
+    }
+
+    private static int Family(HttpAdmissionAction action, bool batched) => action switch
+    {
+        HttpAdmissionAction.Callback or HttpAdmissionAction.Response or HttpAdmissionAction.ReturnUnsent => 1,
+        HttpAdmissionAction.Acquire or HttpAdmissionAction.Release or HttpAdmissionAction.Uncertain when batched => 2,
+        _ => 0
+    };
+
+    internal static void ReclaimIdle(SlimDataState state, string function)
+    {
+        var budget = Read(state.CapturePayload(), function);
+        if (budget is not null && budget.Slots.RemoveAll(s => s.Id.Length == 0) > 0)
+            Save(state, function, budget);
+    }
+
+    private static void Save(SlimDataState state, string function, HttpBudget budget)
+    {
+        string key = Prefix + function;
+        state.KeyValues = budget.Maximum == 0 && budget.Slots.Count == 0 && budget.Awaiting.Count == 0
+            ? state.KeyValues.Remove(key)
+            : state.KeyValues.SetItem(key, MemoryPackPayload.Serialize(budget));
+    }
+
+    private static void ApplyCore(HttpAdmissionMutation m, SlimDataState state, HttpBudget budget,
+        long now, SlimDataBatchOperationResult result)
+    {
         result.Applied = false;
         if (state.ApplyingTerm != 0 && m.Term != state.ApplyingTerm &&
             m.Action is HttpAdmissionAction.Configure or HttpAdmissionAction.Acquire or HttpAdmissionAction.Dequeue)
             return;
-        // Publish queue changes, callback proofs and permits as a single snapshot.
-        if (m.Action is HttpAdmissionAction.Dequeue or HttpAdmissionAction.Callback or
-            HttpAdmissionAction.Response or HttpAdmissionAction.ReturnUnsent)
-        {
-            var staged = state.Fork();
-            ApplyCore(m, staged, now, result);
-            if (result.Applied) state.Replace(staged.Capture());
-        }
-        else ApplyCore(m, state, now, result);
-    }
-
-    private static void ApplyCore(HttpAdmissionMutation m, SlimDataState state, long now, SlimDataBatchOperationResult result)
-    {
         var payload = state.CapturePayload();
-        var budget = Read(payload, m.Function) ?? new();
-        string key = Prefix + m.Function;
         switch (m.Action)
         {
             case HttpAdmissionAction.Configure:
@@ -144,12 +193,18 @@ internal static class HttpAdmissionStore
                         state.SetQueue(operation.Key, queue);
                     }
                     SlimDataInterpreter.Pop(operation, state, result);
-                    if (result.QueueItems is not { Length: > 0 }) return;
+                    var current = state.Queue(operation.Key);
+                    foreach (string id in budget.Awaiting.Keys.ToArray())
+                        if (current.Find(id)?.IsRunning(now) != true) budget.Awaiting.Remove(id);
+                    // Expiry can be the only effect of a dequeue.
+                    if (result.QueueItems is not { Length: > 0 }) break;
                     foreach (var item in result.QueueItems)
                     {
-                        budget.Awaiting.Remove(item.Id);
                         string proof = StreamPublication.HashText(StreamPublication.Token(m.Function,
                             item.Id, item.TryNumber, m.Id));
+                        // Persist the dispatch contract independently of later configuration.
+                        // A bare hash denotes a committed 202, including older snapshots.
+                        budget.Awaiting[item.Id] = Pending + proof;
                         budget.Slots.Add(new("", pod.Incarnation, pod.Target, proof,
                             CountFromTicks: item.LastRetryTimeTicks + item.HttpTimeoutTicks));
                     }
@@ -179,7 +234,7 @@ internal static class HttpAdmissionStore
             case HttpAdmissionAction.ReturnUnsent:
             case HttpAdmissionAction.Callback:
             case HttpAdmissionAction.Response:
-                bool completed = Complete(m, budget, state, now);
+                bool completed = Complete(m, budget, state, now, result);
                 if (m.Action != HttpAdmissionAction.Callback && m.ProofHash is not null)
                 {
                     int attempt = budget.Slots.FindIndex(s => s.Owner.Length == 0 && s.Id == m.ProofHash);
@@ -200,16 +255,6 @@ internal static class HttpAdmissionStore
                 return;
         }
 
-        if (budget.Awaiting.Count > 0)
-        {
-            var queue = state.Queue("Queue:" + m.Function);
-            foreach (string id in budget.Awaiting.Keys.ToArray())
-                if (queue.Find(id)?.IsRunning(now) != true)
-                    budget.Awaiting.Remove(id);
-        }
-        state.KeyValues = budget.Maximum == 0 && budget.Slots.Count == 0 && budget.Awaiting.Count == 0
-            ? state.KeyValues.Remove(key)
-            : state.KeyValues.SetItem(key, MemoryPackPayload.Serialize(budget));
         result.Applied = true;
     }
 
@@ -236,7 +281,10 @@ internal static class HttpAdmissionStore
                 budget.Slots.Add(slot with { Id = "" });
     }
 
-    private static bool Complete(HttpAdmissionMutation m, HttpBudget budget, SlimDataState state, long now)
+    private const string Pending = "pending:";
+
+    private static bool Complete(HttpAdmissionMutation m, HttpBudget budget, SlimDataState state, long now,
+        SlimDataBatchOperationResult result)
     {
         string key = "Queue:" + m.Function;
         var queue = state.Queue(key);
@@ -244,16 +292,22 @@ internal static class HttpAdmissionStore
         {
             string expected = StreamPublication.HashText(StreamPublication.Token(m.Function, m.Id,
                 item.GetTryNumber(), item.RetryQueueElements[^1].IdTransaction));
+            string? contract = budget.Awaiting.GetValueOrDefault(m.Id);
+            bool awaitingCallback = contract == expected;
+            bool pending = contract == Pending + expected ||
+                budget.Slots.Any(s => s.Owner.Length == 0 && s.Id == expected);
             if (m.Action == HttpAdmissionAction.Callback)
             {
-                if (budget.Awaiting.GetValueOrDefault(m.Id) != expected ||
-                    (m.ProofHash is null ? item.NumberOfTries() != 1 : m.ProofHash != expected))
-                    return false;
+                if (pending || (awaitingCallback && m.ProofHash is null && item.NumberOfTries() != 1) ||
+                    m.ProofHash is not null && m.ProofHash != expected) return false;
+                // Legacy attempts have neither a pending proof nor a strict 202.
+                if (awaitingCallback) result.ElementId = item.Id;
             }
-            else if (m.ProofHash != expected || budget.Awaiting.ContainsKey(m.Id)) return false;
+            else if (!pending || awaitingCallback || m.ProofHash != expected) return false;
 
             if (m.Action == HttpAdmissionAction.ReturnUnsent)
             {
+                budget.Awaiting.Remove(m.Id);
                 state.SetQueue(key, queue.Set(item.WithAttempts(item.RetryQueueElements.RemoveAt(item.NumberOfTries() - 1))));
                 return true;
             }
@@ -272,6 +326,9 @@ internal static class HttpAdmissionStore
                 {
                     Key = key, NowTicks = now, CallbackElements = [new(m.Id, m.Status)]
                 }, state).AsTask().GetAwaiter().GetResult();
+            // A late response can settle an old slot without settling the message.
+            if (m.Action == HttpAdmissionAction.Response && state.Queue(key).Find(m.Id) is null)
+                result.ElementId = item.Id;
             return true;
         }
         return false;

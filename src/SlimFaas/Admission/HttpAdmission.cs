@@ -9,13 +9,15 @@ using SlimFaas.Options;
 
 namespace SlimFaas;
 
-internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmissionMutation? Reservation, int Error = 0);
+internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmissionMutation? Reservation, int Error = 0)
+{
+    internal bool TransportStarted { get; set; }
+}
 
 public sealed class HttpAdmission(AdmissionState state, IReplicasService replicas, IDatabaseService db,
     ISupplier<SlimDataPayload> data, IRaftCluster cluster, IOptions<SlimFaasOptions> options, ILogger<HttpAdmission> logger)
 {
     private long _nextWarning;
-    private static readonly DispatchLease Default = new(null, null, null);
 
     internal string Address(PodInformation pod) => pod.EndpointUrl ??
         SendClient.BuildPodTargetUrl(options.Value.BaseFunctionUrl, "", pod.Ip, pod.Ports!);
@@ -38,7 +40,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 if (f?.Admission is null) return Reject(503);
                 if (f.EndpointReady)
                 {
-                    if (f.Admission.Sync.Mode == AdmissionMode.Default && f.Pods.Any(p => p.Ready == true)) return Default;
+                    if (f.Admission.Sync.Mode == AdmissionMode.Default && f.Pods.Any(p => p.Ready == true))
+                    {
+                        if (f.Admission.Async.UseMetrics) load.StartDefault();
+                        return new(null, f.Admission.Async.UseMetrics ? string.Empty : null, null);
+                    }
                     if (f.Admission.Sync.Mode != AdmissionMode.Default)
                     {
                         var remaining = timeout - state.Clock.GetElapsedTime(started);
@@ -160,14 +166,23 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             AdmissionTelemetry.Unexpected.Add(1);
             logger.LogUncertainReservation(claim.Function, claim.Incarnation);
         }
-        try
+        var release = claim with { Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release };
+        int delayMs = 10;
+        while (true)
         {
-            await db.ExecuteHttpAdmissionAsync(claim with
+            try
             {
-                Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release
-            }).WaitAsync(TimeSpan.FromSeconds(2));
+                await db.ExecuteHttpAdmissionAsync(release).WaitAsync(TimeSpan.FromSeconds(2));
+                break;
+            }
+            catch (BatchQueueFullException)
+            {
+                // Rejected before publication. Keep the same owner and claim across retries.
+                await Task.Delay(delayMs);
+                delayMs = Math.Min(500, delayMs * 2);
+            }
+            catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); break; }
         }
-        catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); }
         state.Changed.Pulse();
     }
 
@@ -195,12 +210,15 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var payload = strict ? data.Invoke() : default;
         var budget = strict ? HttpAdmissionStore.Read(payload, f.Deployment) : null;
         if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.LeadershipToken.IsCancellationRequested)) return [];
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var reservation in running)
+            counts[reservation.ReservedIp] = counts.GetValueOrDefault(reservation.ReservedIp) + 1;
         foreach (var pod in f.Pods.Where(AdmissionState.Ready)
-                     .OrderBy(p => running.Count(r => r.ReservedIp == Proxy.RoutingTarget(p))))
+                     .OrderBy(p => counts.GetValueOrDefault(Proxy.RoutingTarget(p))))
         {
             string target = Proxy.RoutingTarget(pod);
             int limit = state.Limit(f, pod, true, out var sample);
-            int available = Math.Min(Math.Min(count, 1024), limit - running.Count(r => r.ReservedIp == target));
+            int available = Math.Min(Math.Min(count, 1024), limit - counts.GetValueOrDefault(target));
             if (available <= 0) continue;
             if (strict && sample is not null && sample.Term != budget!.Term) continue;
             if (!strict)
@@ -245,7 +263,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         return Address(selected);
     }
 
-    internal async Task<bool> CompleteAsync(string function, string id, int status, string? token, string source)
+    internal async Task<SlimDataBatchOperationResult> CompleteAsync(string function, string id, int status, string? token, string source)
     {
         var result = await db.ExecuteHttpAdmissionAsync(new()
         {
@@ -253,7 +271,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             Action = source == "Callback" ? HttpAdmissionAction.Callback : HttpAdmissionAction.Response,
             ProofHash = token is null ? null : StreamPublication.HashText(token)
         });
-        if (result.Applied && token is null && source == "Callback")
+        if (result.Applied && result.ElementId == id && token is null && source == "Callback")
         {
             long now = state.Now;
             long next = Volatile.Read(ref _nextWarning);
@@ -261,6 +279,6 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 logger.LogLegacyCallback(function);
         }
         if (result.Applied) state.Changed.Pulse();
-        return result.Applied;
+        return result;
     }
 }

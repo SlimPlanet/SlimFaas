@@ -130,8 +130,9 @@ class AdmissionCluster(Campaign):
             wait_until("exactly one async delivery", lambda: self.log.read_bytes().count(b"[fib] body:") == 1, 10)
             assert read(30123, PATH + "/tour/events?delay=10") == EVENTS
             aborted = subprocess.run(curl(30132, PATH + "/tour/events?truncate=true",
-                                          "--http2-prior-knowledge"), capture_output=True)
-            assert aborted.returncode and b"data: done" not in aborted.stdout
+                                          "--http2-prior-knowledge", "-N", "-w", "%{http_code}"), capture_output=True)
+            assert aborted.stdout == b"event: ready\ndata: hello\n\n200", aborted
+            assert aborted.returncode in (18, 92), aborted
         finally:
             for stream in streams:
                 if stream.poll() is None:

@@ -32,6 +32,7 @@ internal static class AdmissionTour
         await context.Response.Body.FlushAsync(context.RequestAborted);
         if (context.Request.Query["truncate"] == "true")
         {
+            await Task.Delay(150, context.RequestAborted);
             context.Abort();
             return;
         }

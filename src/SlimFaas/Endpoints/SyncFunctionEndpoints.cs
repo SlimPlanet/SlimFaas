@@ -102,7 +102,7 @@ public static class SyncFunctionEndpoints
                 : string.Empty, replicasService);
         HttpAdmission? admission = null;
         DispatchLease? lease = null;
-        bool sent = false, consumed = false;
+        bool consumed = false;
         var requestInId = activityTracker.Record(
             NetworkActivityTracker.EventTypes.RequestIn,
             activityCaller.Actor,
@@ -165,7 +165,7 @@ public static class SyncFunctionEndpoints
 
             var proxy = lease?.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
             ct.ThrowIfCancellationRequested();
-            sent = true;
+            if (lease?.Reservation is not null) context.Features.Set(lease);
             using var responseMessage = await sendClient.SendHttpRequestSync(
                 context,
                 functionName,
@@ -200,7 +200,7 @@ public static class SyncFunctionEndpoints
         finally
         {
             if (lease is not null && admission is not null)
-                await admission.FinishAsync(functionName, lease, sent && !consumed);
+                await admission.FinishAsync(functionName, lease, lease.TransportStarted && !consumed);
             if (function?.Namespace != "websocket-virtual")
             {
                 historyHttpService.EndActiveCall(functionName);

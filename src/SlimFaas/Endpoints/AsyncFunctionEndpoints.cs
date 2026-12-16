@@ -264,19 +264,19 @@ public static class AsyncFunctionEndpoints
             !string.Equals(status, "error", StringComparison.OrdinalIgnoreCase))
             return Results.BadRequest("Status must be success or error.");
 
-        if (function.Admission?.Strict == true)
+        var deadLetters = context.RequestServices.GetService<SlimFaas.DeadLetters.DeadLetterService>();
+        if (deadLetters is not null) await deadLetters.ConfigureAsync(function);
+        if (function.Namespace != "websocket-virtual" &&
+            context.RequestServices.GetService<HttpAdmission>() is { } admission)
         {
             string? token = context.Request.Headers.TryGetValue("SlimFaas-Producer-Token", out var value)
                 ? value.ToString() : null;
-            bool applied = await context.RequestServices.GetRequiredService<HttpAdmission>()
-                .CompleteAsync(function.Deployment, elementId, statusCode, token, "Callback");
-            return applied ? Results.Ok() : Results.Conflict();
+            var result = await admission.CompleteAsync(function.Deployment, elementId, statusCode, token, "Callback");
+            return result.Applied ? Results.Ok() : Results.Conflict();
         }
 
-        var deadLetters = context.RequestServices.GetService<SlimFaas.DeadLetters.DeadLetterService>();
         if (deadLetters is not null)
         {
-            await deadLetters.ConfigureAsync(function);
             if (deadLetters.IsManaged(function.Deployment))
             {
                 await deadLetters.MutateAsync(new()

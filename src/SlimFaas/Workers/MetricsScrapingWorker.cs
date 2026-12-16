@@ -147,7 +147,10 @@ public class MetricsScrapingWorker(
                 if (adaptive)
                 {
                     if (!scrapingGuard.IsEnabled)
+                    {
+                        if (MetricsWorker.NeedsQueueMetrics(requestedMetricNames)) scaledDeployments.Add("slimfaas");
                         dueTargets.RemoveAll(x => !scaledDeployments.Contains(x.Deployment) && !externalTargets.ContainsKey(x.Deployment));
+                    }
                     ScheduleAdaptive(deployments, targetsByDeployment, dueTargets, externalTargets, requestedMetricNames, stoppingToken);
                 }
                 else if (dueTargets.Count > 0)
@@ -296,7 +299,7 @@ public class MetricsScrapingWorker(
 
     private readonly Dictionary<string, AdaptiveTarget> _adaptive = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Task> _running = new(StringComparer.Ordinal);
-    private readonly HashSet<(string Deployment, string Url)> _historyDue = [];
+    private readonly Dictionary<(string Deployment, string Url), long> _historyDue = [];
 
     internal static int Interval(AdmissionIntervals times, HttpDemand demand, PodSample? sample) =>
         demand.Waiting > 0 || sample?.Pressure == true ||
@@ -312,7 +315,7 @@ public class MetricsScrapingWorker(
         long term = cluster?.AuditTrail.Term ?? 0;
         foreach (var url in _running.Where(x => x.Value.IsCompleted).Select(x => x.Key).ToArray())
             _running.Remove(url);
-        _historyDue.UnionWith(due);
+        foreach (var target in due) _historyDue.TryAdd(target, now);
         var candidates = new List<(string Name, string Url, AdaptiveTarget? Target, long Due)>();
         var live = new HashSet<string>(StringComparer.Ordinal);
         foreach (var function in deployments.Functions)
@@ -334,19 +337,19 @@ public class MetricsScrapingWorker(
                     int interval = Interval(config.Shared.ScrapeMs, demand, admission.Sample(function.Deployment, uid));
                     if (interval < item.Interval && item.Failures == 0) item.Due = now;
                     item.Interval = interval;
-                    if (item.Due <= now || _historyDue.Contains((function.Deployment, url)))
-                        candidates.Add((function.Deployment, url, item, item.Due));
+                    long deadline = Math.Min(item.Due, _historyDue.GetValueOrDefault((function.Deployment, url), long.MaxValue));
+                    if (deadline <= now) candidates.Add((function.Deployment, url, item, deadline));
                 }
             }
         }
         foreach (string url in _adaptive.Keys.Where(url => !live.Contains(url)).ToArray()) _adaptive.Remove(url);
-        foreach (var pair in _historyDue.ToArray())
+        foreach (var (pair, deadline) in _historyDue.ToArray())
         {
             if (live.Contains(pair.Url)) continue;
             if (deployments.FindFunction(pair.Deployment)?.Admission?.Collect == true ||
                 !targets.TryGetValue(pair.Deployment, out var urls) || !urls.Contains(pair.Url))
                 _historyDue.Remove(pair);
-            else candidates.Add((pair.Deployment, pair.Url, null, now));
+            else candidates.Add((pair.Deployment, pair.Url, null, deadline));
         }
         foreach (var item in candidates.OrderBy(c => c.Due))
         {
@@ -472,11 +475,11 @@ public class MetricsScrapingWorker(
             {
                 AdmissionTelemetry.Bytes.Add(parsed.BytesRead);
                 if (!masterService.IsMaster || target.Term != (cluster?.AuditTrail.Term ?? 0)) return;
-                var sample = target.Evaluator.Evaluate(deployment, target.Uid, target.Term, admission!.NextSequence(),
-                    admission.Now, target.Interval, parsed.Status == PrometheusStreamParseStatus.Success
+                var sample = target.Evaluator.Evaluate(deployment, target.Uid, target.Term, 0,
+                    admission!.Now, target.Interval, parsed.Status == PrometheusStreamParseStatus.Success
                         ? parsed.Metrics : new Dictionary<string, double>());
                 target.Success = parsed.Status == PrometheusStreamParseStatus.Success;
-                if (admission.Publish(sample)) queues?.Pulse();
+                if (admission.PublishLocal(sample)) queues?.Pulse();
             }
             if (parsed.Status != PrometheusStreamParseStatus.Success)
             {
