@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.92.0](https://github.com/SlimPlanet/SlimFaas/compare/0.91.0...0.92.0) (2026-12-15)
+
+
+### Features
+
+* **dashboard:** improve topology layout, message routing and zoom-adaptive labels ([#608](https://github.com/SlimPlanet/SlimFaas/issues/608)) ([01687b5](https://github.com/SlimPlanet/SlimFaas/commit/01687b5d19dfa5009dcd8b3464ae0b168c63e71b))
+
 ## [0.91.0](https://github.com/SlimPlanet/SlimFaas/compare/0.90.0...0.91.0) (2026-12-14)
 
 
