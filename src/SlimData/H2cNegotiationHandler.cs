@@ -11,6 +11,7 @@ internal sealed class DispatchInvalidatedException : InvalidOperationException
 
 internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long Ticks, long? Started = null)
 {
+    internal CancellationToken StopBeforeSend { get; init; }
     internal Func<bool>? IsCurrent { get; init; }
     internal static readonly HttpRequestOptionsKey<QueueDispatchDeadline> Option = new("SlimFaas.QueueDeadline");
 
@@ -22,7 +23,7 @@ internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long T
 
     internal void Check()
     {
-        if (IsCurrent?.Invoke() == false) throw new DispatchInvalidatedException();
+        if (StopBeforeSend.IsCancellationRequested || IsCurrent?.Invoke() == false) throw new DispatchInvalidatedException();
         if (Remaining <= TimeSpan.Zero) throw new TimeoutException("HTTP wait expired before dispatch.");
     }
 }
@@ -62,7 +63,19 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
             {
                 var remaining = deadline.Remaining;
                 if (remaining <= TimeSpan.Zero) throw new TimeoutException("HTTP wait expired before discovery.");
-                observation = await probe.WaitAsync(remaining, deadline.Clock, cancellationToken).ConfigureAwait(false);
+                // Stop cancels only this wait. The shared discovery and an
+                // already dispatched exchange have independent lifetimes.
+                using var wait = !probe.IsCompleted && deadline.StopBeforeSend.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.StopBeforeSend) : null;
+                try
+                {
+                    observation = await probe.WaitAsync(remaining, deadline.Clock, wait?.Token ?? cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (deadline.StopBeforeSend.IsCancellationRequested)
+                {
+                    throw new DispatchInvalidatedException();
+                }
                 deadline.Check();
             }
             else observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);

@@ -79,6 +79,10 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     internal void UpdateQueue(string name, QueueDispatchState state) =>
         _async[name] = new(state.Available, state.Running);
 
+    internal void Reserved(string name, int count) =>
+        _async.AddOrUpdate(name, static (_, n) => new(0, n),
+            static (_, current, n) => new(Math.Max(0, current.Waiting - n), current.Executing + n), count);
+
     internal sealed record PeerView(bool Incomplete, ImmutableDictionary<string, HttpDemand>[] Values);
     internal PeerView CapturePeers(DeploymentsInformations? inventory = null)
     {

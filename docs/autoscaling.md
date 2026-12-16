@@ -345,7 +345,7 @@ Then:
     - scale-up / scale-down policies,
     - stabilization windows.
 
-If all triggers are invalid (NaN, Inf, negative, invalid PromQL, etc.), the AutoScaler **keeps the current replica count**, only clamping it between `MinIdleReplicas` and `ReplicaMax`. With multiple triggers, a valid trigger may still scale up while any invalid trigger blocks scale-down. This prevents incomplete telemetry from removing capacity.
+If all triggers are invalid (NaN, Inf, negative, invalid PromQL, etc.), the AutoScaler **keeps the current replica count**, only clamping it between `MinIdleReplicas` and `ReplicaMax`. With multiple triggers, a valid trigger may still scale up while any invalid trigger blocks scale-down. This prevents incomplete telemetry from removing capacity. Before scaling, the leader checks whether a newer scrape superseded each external observation. A failure immediately invalidates an earlier zero even within its freshness window. Other healthy triggers can still request a scale-up.
 
 #### Interaction with scale-to-zero
 
@@ -871,7 +871,7 @@ replacement.
 
 [Per-pod admission](functions.md#per-pod-admission) reuses the leader's target discovery, query evaluator and HTTP fetch when scaling and admission are both due. It can run without a scaling trigger. Sleeping pods have no scrape. Ready targets use idle, active and pressure intervals in milliseconds (defaults 5000, 1000, 250). Set `50 ≤ Pressure ≤ Active ≤ Idle ≤ 300000`. Near a threshold or while work waits, collection accelerates. Jitter, per-target backoff and bounded parallelism limit repeated polling. Fast samples stay separate from the scaler's regular history.
 
-For modes selecting a sync pod, gateways report disjoint waiting and executing counts. Ready and running durable work comes from the shared queue once. Delayed retries enter demand when eligible. Pending requests remain visible even if every pod is blocked. Running streams protect active work during scale-down.
+For modes selecting a sync pod, gateways report disjoint waiting and executing counts. Ready and running durable work comes from the shared queue once. The worker moves each committed reservation from waiting to executing before fetching the body or visiting another function. This protects the serving replica from scale-down during a slow dispatch. Delayed retries enter demand when eligible. Pending requests remain visible even if every pod is blocked. Running streams protect active work during scale-down.
 
 When a pod and a named scaling source share a metrics URL, one fetch can serve both consumers. Each keeps its own history, timeout and eligibility state. A late response can update a slower local or external scaler while the admission sample expires. Each history stores only its selected metric families, including every matching label set. A named external debug query extends only that source. A change of leader term or scheduling mode invalidates outstanding reads and their errors. For fixed and adaptive scrapes, the series limit applies to the union of metric families requested on that target. Unrelated triggers on other URLs do not consume the limit. An invalid family affects only consumers that require it. This lets a sleeping function wake from a metric exposed by another function.
 

@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
+using SlimData;
 using SlimFaas.Jobs;
 using SlimFaas.Kubernetes;
 using SlimFaas.Local;
@@ -144,17 +145,23 @@ public static class SyncFunctionEndpoints
                 lease = await admission.EnterAsync(function, ct);
                 if (lease.Error != 0) return Results.StatusCode(lease.Error);
             }
-            else if (!functionWasReady)
+            else
             {
-                function = await WaitForAnyPodStartedAsync(
-                    logger,
-                    context,
-                    replicasService,
-                    functionName,
-                    function);
-                // The original cold-start wait already consumed its budget. Never
-                // bypass a policy introduced while waiting for the first pod.
-                if (function is null || function.Admission is { Sync.Mode: not AdmissionMode.Default }) return Results.StatusCode(503);
+                // Both readiness and discovery can outlive an admission change.
+                var clock = context.RequestServices?.GetService<TimeProvider>() ?? TimeProvider.System;
+                var deadline = new QueueDispatchDeadline(clock, TimeSpan.FromSeconds(syncConfiguration.HttpTimeout).Ticks,
+                    clock.GetTimestamp())
+                {
+                    IsCurrent = () => replicasService.Deployments.FindFunction(functionName) is { } current &&
+                        current.Admission is null or { Sync.Mode: AdmissionMode.Default }
+                };
+                if (!functionWasReady)
+                {
+                    function = await WaitForAnyPodStartedAsync(logger, context, replicasService, functionName, deadline);
+                    if (function is null || function.Admission is { Sync.Mode: not AdmissionMode.Default })
+                        return Results.StatusCode(503);
+                }
+                lease = new(null, null, null) { Deadline = deadline };
             }
 
             if (!functionWasReady)
@@ -166,16 +173,16 @@ public static class SyncFunctionEndpoints
                     sourcePod: activityCaller.SourcePod, correlationId: requestInId);
             }
 
-            var proxy = lease?.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
+            var proxy = lease.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
             ct.ThrowIfCancellationRequested();
-            if (lease is not null) context.Features.Set(lease);
+            context.Features.Set(lease);
             using var responseMessage = await sendClient.SendHttpRequestSync(
                 context,
                 functionName,
                 functionPath,
                 context.Request.QueryString.ToUriComponent(),
                 syncConfiguration,
-                lease?.BaseUrl,
+                lease.BaseUrl,
                 proxy,
                 NetworkActivityTracker.Actors.SlimFaas,
                 activityCaller.SourcePod, requestInId).ConfigureAwait(false);
@@ -335,14 +342,9 @@ public static class SyncFunctionEndpoints
         HttpContext context,
         IReplicasService replicasService,
         string functionName,
-        DeploymentInformation initialFunction)
+        QueueDispatchDeadline deadline)
     {
-        var function = initialFunction;
-
-        var timeout = TimeSpan.FromSeconds(function.Configuration.DefaultSync.HttpTimeout);
-        var clock = context.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
-        var started = clock.GetTimestamp();
-
+        DeploymentInformation? function = null;
         var basePoll = TimeSpan.FromMilliseconds(100);
 
         try
@@ -363,17 +365,17 @@ public static class SyncFunctionEndpoints
                     logger.LogPodReadyIP(pod.Name, pod.Ready, pod.Ip);
                 }
 
-                var remaining = timeout - clock.GetElapsedTime(started);
+                var remaining = deadline.Remaining;
                 if (remaining <= TimeSpan.Zero)
                 {
-                    logger.LogWaitForAnyPodStartedAsyncTimeoutAtteintPour(timeout.TotalSeconds, functionName);
+                    logger.LogWaitForAnyPodStartedAsyncTimeoutAtteintPour(TimeSpan.FromTicks(deadline.Ticks).TotalSeconds, functionName);
                     return function;
                 }
 
                 if (context.RequestAborted.IsCancellationRequested) return function;
 
                 var delay = remaining <= basePoll ? remaining : basePoll;
-                await Task.Delay(delay, clock, context.RequestAborted);
+                await Task.Delay(delay, deadline.Clock, context.RequestAborted);
             }
         }
         catch (OperationCanceledException)

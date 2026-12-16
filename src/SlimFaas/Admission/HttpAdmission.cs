@@ -330,20 +330,14 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             byUid[slot.Incarnation] = byUid.GetValueOrDefault(slot.Incarnation) + 1;
         }
         var targets = DurableStreamStore.CountRunning(payload, function, out int streams);
-        occupied += streams;
-        if (occupied >= budget.Maximum) return empty;
-        foreach (var attempt in payload.Queue("Queue:" + function).Active)
-        {
-            if (!attempt.IsRunning(now)) continue;
-            if (++occupied >= budget.Maximum) return empty;
-            string target = attempt.GetLastReservedIp();
-            targets[target] = targets.GetValueOrDefault(target) + 1;
-        }
+        var queue = payload.Queue("Queue:" + function);
+        if (occupied + streams + queue.Running(now) >= budget.Maximum) return empty;
         HashSet<(string Uid, string Target)> eligible = [];
         foreach (var policy in budget.Pods)
         {
             if (!(asyncPath ? policy.Async : policy.Sync)) continue;
-            if (byUid.GetValueOrDefault(policy.Incarnation) + targets.GetValueOrDefault(policy.Target) < policy.Capacity)
+            if (byUid.GetValueOrDefault(policy.Incarnation) + targets.GetValueOrDefault(policy.Target) +
+                queue.Running(now, policy.Target) < policy.Capacity)
                 eligible.Add((policy.Incarnation, policy.Target));
         }
         return eligible;
@@ -358,6 +352,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     };
 
     internal void UpdateQueue(string function, QueueDispatchState snapshot) => state.UpdateQueue(function, snapshot);
+    internal void Reserved(string function, int count) => state.Reserved(function, count);
 
     internal readonly record struct Leadership(long Term, CancellationToken Token);
     internal Leadership CaptureLeadership() => new(cluster.AuditTrail.Term, cluster.LeadershipToken);
@@ -371,14 +366,41 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var original = leadership ?? CaptureLeadership();
         if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
         bool strict = f.Admission!.Strict;
-        var payload = strict ? data.Invoke() : default;
-        var budget = strict ? state.Load(f.Deployment).ReadBudget(payload, f.Deployment)?.Budget : null;
-        if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.LeadershipToken.IsCancellationRequested)) return [];
-        var eligible = strict ? Candidates(payload, f.Deployment, budget!, state.Clock.GetUtcNow().Ticks, true) : null;
+        bool filtered = !strict && f.Admission.Async.UseMetrics;
+        var payload = strict || filtered ? data.Invoke() : default;
+        var budget = strict || filtered ? state.Load(f.Deployment).ReadBudget(payload, f.Deployment)?.Budget : null;
+        if (filtered && budget is { Maximum: > 0 }) return [];
+        if (strict && (budget?.Term != original.Term || cluster.LeadershipToken.IsCancellationRequested)) return [];
+        long now = state.Clock.GetUtcNow().Ticks;
+        var eligible = strict ? Candidates(payload, f.Deployment, budget!, now, true) : null;
         if (eligible is { Count: 0 }) return [];
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var reservation in running)
             counts[reservation.ReservedIp] = counts.GetValueOrDefault(reservation.ReservedIp) + 1;
+        if (filtered)
+        {
+            // Queue snapshots omit durable streams and live sync slots left
+            // behind after disabling Strict. Count them once for all targets.
+            var streams = DurableStreamStore.CountRunning(payload, f.Deployment, out int occupied);
+            var reservations = payload.Queue("Queue:" + f.Deployment);
+            occupied += Math.Max(running.Count, reservations.Running(now));
+            var slots = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (budget is not null)
+                foreach (var slot in budget.Slots)
+                    if (slot.CountsAt(now))
+                    {
+                        occupied++;
+                        slots[slot.Incarnation] = slots.GetValueOrDefault(slot.Incarnation) + 1;
+                    }
+            count = Math.Min(count, f.NumberParallelRequest - occupied);
+            if (count <= 0) return [];
+            foreach (var candidate in f.Pods)
+            {
+                string key = Proxy.RoutingTarget(candidate);
+                counts[key] = Math.Max(counts.GetValueOrDefault(key), reservations.Running(now, key)) +
+                    streams.GetValueOrDefault(key) + slots.GetValueOrDefault(AdmissionState.Identity(candidate));
+            }
+        }
         foreach (var pod in f.Pods.Where(AdmissionState.Ready)
                      .OrderBy(p => counts.GetValueOrDefault(Proxy.RoutingTarget(p))))
         {
@@ -403,7 +425,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 };
             if (request.Term != original.Term || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
             var result = await db.ExecuteHttpAdmissionAsync(request);
-            if (!result.Applied || result.QueueItems is null) return [];
+            if (!result.Applied || result.QueueItems is null)
+            {
+                if (filtered && !result.Applied) continue;
+                return [];
+            }
             foreach (var item in result.QueueItems)
                 item.ProducerToken = StreamPublication.Token(f.Deployment, item.Id, item.TryNumber, request.Id);
             return result.QueueItems;
@@ -412,14 +438,15 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     }
 
     internal QueueDispatchDeadline Deadline(QueueData item, DeploymentInformation function, string target, string? address,
-        Leadership? leadership = null) =>
+        Leadership? leadership = null, CancellationToken stoppingToken = default) =>
         new(state.Clock, item.LastRetryTimeTicks + item.HttpTimeoutTicks)
         {
-            IsCurrent = address is null
-                ? () => replicas.Deployments.FindFunction(function.Deployment) is { } latest &&
-                    latest.Admission is not ({ Strict: true } or { Async.UseMetrics: true })
-                : () => (leadership is null || IsLeader(leadership.Value)) &&
-                    OwnsAttempt(function.Deployment, item) && AsyncAddress(function, target) == address
+            StopBeforeSend = stoppingToken,
+            IsCurrent = () => (leadership is null || IsLeader(leadership.Value)) &&
+                (address is null
+                    ? replicas.Deployments.FindFunction(function.Deployment) is { } latest &&
+                        latest.Admission is not ({ Strict: true } or { Async.UseMetrics: true })
+                    : OwnsAttempt(function.Deployment, item) && AsyncAddress(function, target) == address)
         };
 
     internal Task ReturnUnsentAsync(string function, QueueData item, CancellationToken shutdown = default) =>
