@@ -27,8 +27,10 @@ public sealed class AdmissionScalingTests
     {
         internal readonly TaskCompletionSource Paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal IScalerProvider? Other;
         public async ValueTask<ScalerResult> GetAsync(ScalerContext context, CancellationToken cancellationToken)
         {
+            if (context.Function != "slow" && Other is not null) return await Other.GetAsync(context, cancellationToken);
             Paused.TrySetResult();
             await Resume.Task.WaitAsync(cancellationToken);
             return new(ScalerState.Valid, 0);
@@ -57,6 +59,56 @@ public sealed class AdmissionScalingTests
         await cycle.WaitAsync(TimeSpan.FromSeconds(3));
         fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "worker" && r.Replicas < 2)),
             streaming ? Times.Never() : Times.Once());
+    }
+
+    [Fact]
+    public async Task Losing_the_original_leadership_during_evaluation_prevents_every_write()
+    {
+        var provider = new PausedProvider();
+        var fixture = new ScalingTestFixture(provider: provider);
+        using var leader = new CancellationTokenSource();
+        Task Refresh() => fixture.SetFunctions(functions: [
+            new("slow", "default", [], new(), 1, Scale: fixture.Config),
+            new("worker", "default", [], new(), 2, Admission: Policy)
+        ]);
+        await Refresh();
+        var pass = fixture.Replicas.CheckScaleAsync("default", leader.Token);
+        await provider.Paused.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        leader.Cancel();
+        await Refresh();
+        provider.Resume.SetResult();
+        await pass.WaitAsync(TimeSpan.FromSeconds(3));
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.IsAny<ReplicaRequest>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, false, false)]
+    public async Task External_demand_survives_unrelated_churn_but_expired_zero_cannot_reduce(
+        bool waking, bool shorterInterval, bool elapsed)
+    {
+        var provider = new PausedProvider();
+        var fixture = new ScalingTestFixture(provider: provider);
+        provider.Other = new PrometheusScalerProvider(new(fixture.Metrics, TimeSpan.FromSeconds(6)), fixture.Sources);
+        fixture.Config = fixture.Config with { ScrapeIntervalMilliseconds = 5000 };
+        fixture.Scrape(waking ? 20 : 0);
+        fixture.Time.Now = fixture.Time.Now.AddSeconds(6);
+        Task Refresh(string version) => fixture.SetFunctions(functions: [
+            new(fixture.Name, "default", [], new(), waking ? 0 : 2, Scale: fixture.Config, ResourceVersion: version),
+            new("slow", "default", [new("pod", true, version == "2", "10.0.0.1", "slow", [80])], new(), 1, Scale: fixture.Config)
+        ]);
+        await Refresh("1");
+        var pass = fixture.Replicas.CheckScaleAsync("default");
+        await provider.Paused.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (shorterInterval) fixture.Config = fixture.Config with { ScrapeIntervalMilliseconds = 1000 };
+        if (elapsed) fixture.Time.Now = fixture.Time.Now.AddSeconds(9);
+        await Refresh(waking ? "2" : "1");
+        provider.Resume.SetResult();
+        await pass.WaitAsync(TimeSpan.FromSeconds(3));
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == fixture.Name &&
+            (waking ? r.Replicas > 0 : r.Replicas < 2))), shorterInterval || elapsed ? Times.Never() : Times.Once());
     }
 
     [Fact]

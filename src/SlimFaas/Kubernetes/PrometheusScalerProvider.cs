@@ -28,6 +28,7 @@ internal sealed class PrometheusScalerProvider(
                 return new(ScalerState.Misconfigured);
 
             double value;
+            double? expiresAt = null;
             if (context.Trigger.Source is { } name)
             {
                 var source = ExternalMetricsSource.Resolve(context.Namespace, context.Function, context.Configuration, name);
@@ -41,7 +42,8 @@ internal sealed class PrometheusScalerProvider(
 
                 var interval = context.Configuration.ScrapeIntervalMilliseconds ?? defaultScrapeIntervalMilliseconds;
                 var lookback = TimeSpan.FromMilliseconds(3L * interval);
-                if (context.NowUnixSeconds - observation.LastSuccess >= lookback.TotalSeconds)
+                expiresAt = observation.LastSuccess + lookback.TotalSeconds;
+                if (context.NowUnixSeconds >= expiresAt)
                     return new(ScalerState.Stale);
 
                 value = evaluator.EvaluateExternal(query, context.NowUnixSeconds, source.Identity,
@@ -53,7 +55,7 @@ internal sealed class PrometheusScalerProvider(
             }
 
             return double.IsFinite(value) && value >= 0
-                ? new(ScalerState.Valid, value, value > 0)
+                ? new(ScalerState.Valid, value, value > 0, expiresAt)
                 : new(ScalerState.InvalidMetric);
         }
         catch (Exception exception) when (exception is FormatException or InvalidOperationException or ArgumentException)
