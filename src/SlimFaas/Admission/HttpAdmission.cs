@@ -15,9 +15,16 @@ internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmission
 }
 
 public sealed class HttpAdmission(AdmissionState state, IReplicasService replicas, IDatabaseService db,
-    ISupplier<SlimDataPayload> data, IRaftCluster cluster, IOptions<SlimFaasOptions> options, ILogger<HttpAdmission> logger)
+    ISupplier<SlimDataPayload> data, IRaftCluster cluster, IOptions<SlimFaasOptions> options, ILogger<HttpAdmission> logger,
+    IHostApplicationLifetime? lifetime)
 {
+    public HttpAdmission(AdmissionState state, IReplicasService replicas, IDatabaseService db,
+        ISupplier<SlimDataPayload> data, IRaftCluster cluster, IOptions<SlimFaasOptions> options, ILogger<HttpAdmission> logger)
+        : this(state, replicas, db, data, cluster, options, logger, null) { }
+
     private long _nextWarning;
+    private readonly Lock _releaseGate = new();
+    private readonly Dictionary<string, Task> _releases = new(StringComparer.Ordinal);
 
     internal string Address(PodInformation pod) => pod.EndpointUrl ??
         SendClient.BuildPodTargetUrl(options.Value.BaseFunctionUrl, "", pod.Ip, pod.Ports!);
@@ -36,6 +43,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             {
                 token.ThrowIfCancellationRequested();
                 long version = state.Changed.Version;
+                var remaining = timeout - state.Clock.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero) return Reject(503);
                 var f = replicas.Deployments.FindFunction(name);
                 if (f?.Admission is null) return Reject(503);
                 if (f.EndpointReady)
@@ -47,8 +56,6 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                     }
                     if (f.Admission.Sync.Mode != AdmissionMode.Default)
                     {
-                        var remaining = timeout - state.Clock.GetElapsedTime(started);
-                        if (remaining <= TimeSpan.Zero) return Reject(503);
                         var lease = await TryStartAsync(f, load, remaining, waiting, token);
                         if (lease is not null)
                         {
@@ -161,29 +168,59 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
 
     private async Task ReleaseAsync(HttpAdmissionMutation claim, bool uncertain)
     {
-        if (uncertain)
+        // Each recovery owns one already-charged slot. Admission bounds this set by
+        // committed capacity. Repeated cleanup of the same claim shares its task.
+        Task release;
+        TaskCompletionSource? start = null;
+        lock (_releaseGate)
         {
-            AdmissionTelemetry.Unexpected.Add(1);
-            logger.LogUncertainReservation(claim.Function, claim.Incarnation);
+            if (!_releases.TryGetValue(claim.Id, out var existing))
+            {
+                start = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _releases.Add(claim.Id, release = start.Task);
+            }
+            else release = existing;
         }
-        var release = claim with { Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release };
-        int delayMs = 10;
-        while (true)
+        if (start is not null) _ = SettleAsync(claim, uncertain, start);
+        try { await release.WaitAsync(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false); }
+        catch (TimeoutException) { /* The same charged claim continues settling in the background. */ }
+    }
+
+    private async Task SettleAsync(HttpAdmissionMutation claim, bool uncertain, TaskCompletionSource completion)
+    {
+        var stopping = lifetime?.ApplicationStopping ?? CancellationToken.None;
+        try
         {
-            try
+            if (uncertain)
             {
-                await db.ExecuteHttpAdmissionAsync(release).WaitAsync(TimeSpan.FromSeconds(2));
-                break;
+                AdmissionTelemetry.Unexpected.Add(1);
+                logger.LogUncertainReservation(claim.Function, claim.Incarnation);
             }
-            catch (BatchQueueFullException)
+            var release = claim with { Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release };
+            int delayMs = 10;
+            while (!stopping.IsCancellationRequested)
             {
-                // Rejected before publication. Keep the same owner and claim across retries.
-                await Task.Delay(delayMs);
-                delayMs = Math.Min(500, delayMs * 2);
+                try
+                {
+                    await db.ExecuteHttpAdmissionAsync(release).WaitAsync(stopping).ConfigureAwait(false);
+                    break;
+                }
+                catch (BatchQueueFullException)
+                {
+                    // Only a rejection before publication is safe to resubmit.
+                    await Task.Delay(delayMs, stopping).ConfigureAwait(false);
+                    delayMs = Math.Min(500, delayMs * 2);
+                }
             }
-            catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); break; }
         }
-        state.Changed.Pulse();
+        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); }
+        finally
+        {
+            lock (_releaseGate) _releases.Remove(claim.Id);
+            state.Changed.Pulse();
+            completion.TrySetResult();
+        }
     }
 
     private bool CanUse(SlimDataPayload payload, HttpBudget budget, DeploymentInformation f, PodInformation p, bool asyncPath)
@@ -237,11 +274,13 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     internal async Task ReturnUnsentAsync(string function, QueueData item)
     {
         if (item.ProducerToken is null) return;
-        await db.ExecuteHttpAdmissionAsync(new()
+        var result = await db.ExecuteHttpAdmissionAsync(new()
         {
             Function = function, Id = item.Id, Action = HttpAdmissionAction.ReturnUnsent,
             ProofHash = StreamPublication.HashText(item.ProducerToken)
         });
+        if (result.Applied) state.Changed.Pulse();
+        else logger.LogUnsentAttemptRejected(function, item.Id, item.TryNumber);
     }
 
     internal string? AsyncAddress(DeploymentInformation original, string target)
@@ -268,10 +307,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var result = await db.ExecuteHttpAdmissionAsync(new()
         {
             Function = function, Id = id, Status = status, Source = source,
-            Action = source == "Callback" ? HttpAdmissionAction.Callback : HttpAdmissionAction.Response,
+            Action = source is "Callback" or "LegacyCallback" ? HttpAdmissionAction.Callback : HttpAdmissionAction.Response,
             ProofHash = token is null ? null : StreamPublication.HashText(token)
         });
-        if (result.Applied && result.ElementId == id && token is null && source == "Callback")
+        if (result.Applied && result.ElementId == id && token is null && source is "Callback" or "LegacyCallback")
         {
             long now = state.Now;
             long next = Volatile.Read(ref _nextWarning);

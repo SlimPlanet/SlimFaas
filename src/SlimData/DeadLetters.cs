@@ -146,6 +146,9 @@ internal static class DeadLetterStateMachine
     private static void Remove(SlimDataState state, string key, string field) =>
         state.Hashsets = state.Hashsets.SetItem(key, Get(state, key).Remove(field));
 
+    internal static bool IsAwaitingCallback(SlimDataState state, string function, string id) =>
+        Active(state, function, id).AwaitingCallback;
+
     private static DeadLetterActive Active(SlimDataState state, string function, string id) =>
         Get(state, DeadLetterKeys.Active(function)).TryGetValue(id, out var bytes)
             ? MemoryPackPayload.Deserialize<DeadLetterActive>(bytes.Span)!

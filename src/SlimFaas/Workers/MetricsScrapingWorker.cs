@@ -291,7 +291,7 @@ public class MetricsScrapingWorker(
         internal readonly long Term = term;
         internal readonly SharedAdmission Policy = policy;
         internal readonly PodEvaluator Evaluator = new(policy);
-        internal int Interval = policy.ScrapeMs.Idle;
+        internal int IntervalMs = policy.ScrapeMs.Idle;
         internal long Due;
         internal int Failures;
         internal bool Success;
@@ -301,9 +301,9 @@ public class MetricsScrapingWorker(
     private readonly Dictionary<string, Task> _running = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Deployment, string Url), long> _historyDue = [];
 
-    internal static int Interval(AdmissionIntervals times, HttpDemand demand, PodSample? sample) =>
+    internal static int Interval(AdmissionIntervals times, HttpDemand demand, PodSample? sample, int podRunning = 0) =>
         demand.Waiting > 0 || sample?.Pressure == true ||
-        sample?.Capacity is { } limit && demand.Executing >= limit ? times.Pressure :
+        sample?.Capacity is { } limit && podRunning >= limit ? times.Pressure :
         demand.Total != 0 ? times.Active : times.Idle;
 
     private void ScheduleAdaptive(DeploymentsInformations deployments, IDictionary<string, IList<string>> targets,
@@ -318,10 +318,11 @@ public class MetricsScrapingWorker(
         foreach (var target in due) _historyDue.TryAdd(target, now);
         var candidates = new List<(string Name, string Url, AdaptiveTarget? Target, long Due)>();
         var live = new HashSet<string>(StringComparer.Ordinal);
+        var peers = admission.CapturePeers();
         foreach (var function in deployments.Functions)
         {
             if (function.Admission is not { Collect: true } config || function.Replicas == 0) continue;
-            var demand = admission.Demand(function.Deployment);
+            var demand = admission.Demand(function.Deployment, peers);
             foreach (var pod in function.Pods)
             {
                 if (pod.Ready != true || pod.IsTerminating) continue;
@@ -334,9 +335,10 @@ public class MetricsScrapingWorker(
                         item.Policy.ScrapeMs != config.Shared.ScrapeMs || !item.Policy.Rules.SequenceEqual(config.Shared.Rules))
                         _adaptive[url] = item = new(uid, term, config.Shared);
                     if (_running.ContainsKey(url)) continue;
-                    int interval = Interval(config.Shared.ScrapeMs, demand, admission.Sample(function.Deployment, uid));
-                    if (interval < item.Interval && item.Failures == 0) item.Due = now;
-                    item.Interval = interval;
+                    int interval = Interval(config.Shared.ScrapeMs, demand, admission.Sample(function.Deployment, uid),
+                        admission.Load(function.Deployment).RunningOn(uid));
+                    if (interval < item.IntervalMs && item.Failures == 0) item.Due = now;
+                    item.IntervalMs = interval;
                     long deadline = Math.Min(item.Due, _historyDue.GetValueOrDefault((function.Deployment, url), long.MaxValue));
                     if (deadline <= now) candidates.Add((function.Deployment, url, item, deadline));
                 }
@@ -365,7 +367,7 @@ public class MetricsScrapingWorker(
             await ScrapeTargetAsync(name, url, now / 1000, names, token, external.GetValueOrDefault(name), target, history);
             if (target is null) return;
             target.Failures = target.Success ? 0 : Math.Min(5, target.Failures + 1);
-            int interval = target.Interval;
+            int interval = target.IntervalMs;
             int delayMs = target.Success ? interval : Math.Min(target.Policy.ScrapeMs.Idle, interval << target.Failures);
             target.Due = admission.Now + delayMs - Random.Shared.Next(delayMs / 10 + 1);
         }
@@ -440,7 +442,7 @@ public class MetricsScrapingWorker(
             using var scrapeTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var timeout = TimeSpan.FromSeconds(_metricsScrapingOptions.RequestTimeoutSeconds);
             if (target is not null) timeout = TimeSpan.FromMilliseconds(Math.Min(timeout.TotalMilliseconds,
-                Math.Clamp(target.Interval, 200, 1500)));
+                Math.Clamp(target.IntervalMs, 200, 1500)));
             scrapeTimeout.CancelAfter(timeout);
             if (source is null && protocols is not null)
                 await ApplyFunctionProtocolAsync(req, replicasService.Deployments.FindFunction(deployment), protocols, scrapeTimeout.Token);
@@ -476,7 +478,7 @@ public class MetricsScrapingWorker(
                 AdmissionTelemetry.Bytes.Add(parsed.BytesRead);
                 if (!masterService.IsMaster || target.Term != (cluster?.AuditTrail.Term ?? 0)) return;
                 var sample = target.Evaluator.Evaluate(deployment, target.Uid, target.Term, 0,
-                    admission!.Now, target.Interval, parsed.Status == PrometheusStreamParseStatus.Success
+                    admission!.Now, target.IntervalMs, parsed.Status == PrometheusStreamParseStatus.Success
                         ? parsed.Metrics : new Dictionary<string, double>());
                 target.Success = parsed.Status == PrometheusStreamParseStatus.Success;
                 if (admission.PublishLocal(sample)) queues?.Pulse();

@@ -3,6 +3,9 @@ namespace SlimFaas
 {
     internal static partial class ReplicasServiceLog
     {
+        [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Error, Message = "Skipping {Deployment}. SlimFaas/Admission requires a BaseFunctionUrl with a pod_ip placeholder.")]
+        internal static partial void LogInvalidAdmissionRouting(this global::Microsoft.Extensions.Logging.ILogger logger, string deployment);
+
         [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Debug, Message = "Time left without request for scale down {Deployment} is {TimeLeft}")]
         internal static partial void LogTimeLeftWithoutRequestForScale(this global::Microsoft.Extensions.Logging.ILogger logger, string deployment, global::System.TimeSpan timeLeft);
 

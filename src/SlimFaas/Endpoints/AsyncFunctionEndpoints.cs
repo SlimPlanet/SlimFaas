@@ -271,7 +271,8 @@ public static class AsyncFunctionEndpoints
         {
             string? token = context.Request.Headers.TryGetValue("SlimFaas-Producer-Token", out var value)
                 ? value.ToString() : null;
-            var result = await admission.CompleteAsync(function.Deployment, elementId, statusCode, token, "Callback");
+            var result = await admission.CompleteAsync(function.Deployment, elementId, statusCode, token,
+                function.Admission?.Strict == true ? "Callback" : "LegacyCallback");
             return result.Applied ? Results.Ok() : Results.Conflict();
         }
 

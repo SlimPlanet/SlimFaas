@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace SlimFaas.Kubernetes;
@@ -9,6 +12,12 @@ public sealed record AdmissionIntervals(int Idle = 5000, int Active = 1000, int 
 public sealed record AdmissionRule(string Query, double StopAt, double ResumeAt);
 public sealed record SharedAdmission
 {
+    // Equivalent policies on different gateways must produce the same identity.
+    // Key by instance so a record copy with changed rules never inherits a cached stamp.
+    private static readonly ConditionalWeakTable<SharedAdmission, string> Versions = new();
+    internal string Version => Versions.GetValue(this, static policy => Convert.ToHexStringLower(
+        SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(policy, AdmissionPolicyJson.Default.SharedAdmission))));
+
     public string? MaxConcurrencyQuery { get; init; }
     public AdmissionRule[] Rules { get; init; } = [];
     public AdmissionIntervals ScrapeMs { get; init; } = new();

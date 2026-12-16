@@ -26,6 +26,55 @@ public sealed class HttpAdmissionTests
         return result;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Earlier_stream_reservation_cannot_skip_a_later_uncertain_exchange(bool perPod)
+    {
+        var state = Create();
+        Apply(state, Policy with { Maximum = 2, Pods = [new("10.0.0.1", "pod1", 2, true, true)] });
+        await EnqueueAsync(state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Assert.True(Apply(state, pop).Applied);
+        Assert.True(Apply(state, new()
+        {
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker",
+            Status = 500, Source = "Transport",
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        }, Now + 1).Applied);
+        Assert.True(Apply(state, Claim(1), Now + 2).Applied);
+        var payload = state.CapturePayload();
+        Assert.False(DurableStreamStore.CanReserve(payload, "worker", "10.0.0.1", perPod ? 10 : 2, perPod ? 2 : 10, Now));
+        Assert.False(Apply(state, Claim(2), Now).Applied);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Legacy_success_after_timeout_and_a_retry_of_the_callback_are_idempotent(bool managed)
+    {
+        var state = Create();
+        if (managed)
+            DeadLetterStateMachine.Apply(new()
+            {
+                Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now,
+                Policy = new() { Enabled = true, MaxLength = 100, MaxAgeSeconds = 600 }
+            }, state);
+        await EnqueueAsync(state);
+        await SlimDataInterpreter.DoListRightPopAsync(new()
+        {
+            Key = "Queue:worker", NowTicks = Now, Count = 1, IdTransaction = "ordinary", ReservedIps = []
+        }, state);
+        var callback = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.Callback, Source = "LegacyCallback", Id = "job", Function = "worker", Status = 200
+        };
+        long late = Now + 11 * TimeSpan.TicksPerSecond;
+        Assert.True(Apply(state, callback, late).Applied);
+        Assert.Empty(state.Queues["Queue:worker"]);
+        Assert.True(Apply(state, callback, late + 1).Applied);
+    }
+
     private static HttpAdmissionMutation Claim(int i) => new()
     {
         Action = HttpAdmissionAction.Acquire, Function = "worker", Term = 1, Revision = 1,
@@ -127,6 +176,7 @@ public sealed class HttpAdmissionTests
         {
             now += TimeSpan.FromSeconds(11).Ticks;
             Assert.False(Apply(state, callback, now).Applied);
+            Assert.False(Apply(state, callback with { Source = "LegacyCallback" }, now).Applied);
             Assert.True(Apply(state, pop with { Id = "second" }, now).Applied);
             response = response with { ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 1, "second")) };
             Assert.True(Apply(state, response, now).Applied);

@@ -10,4 +10,7 @@ internal static partial class AdmissionWorkerLog
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Holding an uncertain HTTP reservation for {Function} on {Pod}.")]
     internal static partial void LogUncertainReservation(this ILogger logger, string function, string pod);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Unsent job {Job} attempt {Attempt} for {Function} could not be returned because its proof is no longer current")]
+    internal static partial void LogUnsentAttemptRejected(this ILogger logger, string function, string job, int attempt);
 }

@@ -85,8 +85,8 @@ public static partial class DurableStreamStore
         var running = ReservationRunning(payload, function, replica, now);
         if (HttpAdmissionStore.Read(payload, function) is { } budget)
         {
-            running.Total += budget.Slots.Count(slot => slot.Id.Length != 0 && slot.CountFromTicks <= now);
-            running.Replica += budget.Slots.Count(slot => slot.Id.Length != 0 && slot.CountFromTicks <= now && slot.Target == replica);
+            running.Total += budget.Slots.Count(slot => slot.CountsAt(now));
+            running.Replica += budget.Slots.Count(slot => slot.CountsAt(now) && slot.Target == replica);
         }
         return running.Total < maximum && running.Replica < perReplica;
     }

@@ -9,7 +9,7 @@ using SlimFaas.Workers;
 namespace SlimFaas;
 
 internal sealed record PodSample(string Function, string Incarnation, long Term, long Sequence,
-    long TimestampMs, int IntervalMs, int? Capacity, bool? Eligible, bool Pressure)
+    long TimestampMs, int IntervalMs, int? Capacity, bool? Eligible, bool Pressure, string Policy = "")
 {
     internal long ExpiresMs => TimestampMs + 2L * IntervalMs;
 }
@@ -54,8 +54,11 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     private string[] _expected = [];
     private long _term;
     private const int LifetimeMs = 3000;
-    internal bool Incomplete => _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
-        peer.Term != _term || !peer.Complete || Now - peer.Seen >= LifetimeMs);
+    internal bool Incomplete => CapturePeers().Incomplete;
+    private readonly SortedSet<(long Sequence, PodSample? Sample)> _ordered = new(
+        Comparer<(long Sequence, PodSample? Sample)>.Create(static (a, b) => a.Sequence.CompareTo(b.Sequence)));
+    private Dictionary<string, string>? _policies;
+    private DeploymentsInformations? _retained;
     internal IEnumerable<KeyValuePair<string, FunctionLoad>> Loads => _loads;
     private readonly ConcurrentDictionary<(string Function, string Pod), PodSample> _samples = new();
     private readonly ConcurrentDictionary<string, HttpDemand> _async = new(StringComparer.Ordinal);
@@ -73,15 +76,28 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     internal void UpdateQueue(string name, QueueDispatchState state) =>
         _async[name] = new(state.Available, state.Running);
 
-    internal HttpDemand Demand(string name)
+    internal sealed record PeerView(bool Incomplete, ImmutableDictionary<string, HttpDemand>[] Values);
+    internal PeerView CapturePeers()
+    {
+        lock (_publication)
+        {
+            long now = Now;
+            bool incomplete = _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
+                peer.Term != _term || !peer.Complete || now - peer.Seen >= LifetimeMs);
+            return new(incomplete, _peers.Values.Where(p => p.Term == _term && now - p.Seen < LifetimeMs)
+                .Select(p => p.Values).ToArray());
+        }
+    }
+
+    internal HttpDemand Demand(string name, PeerView? view = null)
     {
         var local = Load(name).Snapshot();
         var queue = _async.GetValueOrDefault(name);
         int waiting = local.Waiting + (queue?.Waiting ?? 0);
         int running = local.Executing + (queue?.Executing ?? 0);
         long recent = 0;
-        foreach (var peer in _peers.Values)
-            if (peer.Term == _term && Now - peer.Seen < LifetimeMs && peer.Values.TryGetValue(name, out var remote))
+        foreach (var values in (view ?? CapturePeers()).Values)
+            if (values.TryGetValue(name, out var remote))
             {
                 waiting += remote.Waiting;
                 running += remote.Executing;
@@ -101,6 +117,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
                 report.Demand.Count > AdmissionReport.Limit || term < _term)
                 return Reset();
 
+            if (term != _term) _retained = null;
             _term = term;
             _peers.TryGetValue(report.Node, out var previous);
             if (previous is not null && previous.Term == term &&
@@ -120,52 +137,98 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             _peers[report.Node] = new(term, report.Incarnation, report.Sequence,
                 Math.Min(now, report.ObservedMs), !report.More, values);
 
-            // There is one current sample per pod. Superseded sequence numbers
-            // are intentionally absent. Only acknowledge the page actually sent.
             long cursor = report.Cursor;
-            var page = _samples.Values.Where(s => s.Term == term && s.Sequence > cursor && s.ExpiresMs > now)
-                .OrderBy(s => s.Sequence).Take(AdmissionReport.Limit + 1).ToArray();
-            bool more = page.Length > AdmissionReport.Limit;
-            if (more) Array.Resize(ref page, AdmissionReport.Limit);
-            return new(term, page.Length == 0 ? cursor : page[^1].Sequence, page, report.Sequence, more);
+            if (_ordered.Count == 0 || cursor >= _sequence) return new(term, cursor, [], report.Sequence);
+            // Superseded sequence numbers are absent. Seek directly to the first unsent change.
+            List<PodSample> page = new(AdmissionReport.Limit);
+            bool more = false;
+            foreach (var entry in _ordered.GetViewBetween((cursor + 1, null), (long.MaxValue, null)))
+            {
+                var sample = entry.Sample!;
+                if (sample.Term != term || sample.ExpiresMs <= now) continue;
+                if (page.Count == AdmissionReport.Limit) { more = true; break; }
+                page.Add(sample);
+                cursor = sample.Sequence;
+            }
+            return new(term, more ? cursor : _sequence, page.ToArray(), report.Sequence, more);
         }
+    }
+
+    internal void UpdatePolicies(DeploymentsInformations snapshot)
+    {
+        var policies = snapshot.Functions.Where(f => f.Admission?.Collect == true)
+            .ToDictionary(f => f.Deployment, f => f.Admission!.Shared.Version, StringComparer.Ordinal);
+        lock (_publication)
+        {
+            if (_policies?.Count == policies.Count &&
+                policies.All(pair => _policies.GetValueOrDefault(pair.Key) == pair.Value)) return;
+            _policies = policies;
+            foreach (var entry in _samples)
+                if (policies.GetValueOrDefault(entry.Key.Function) != entry.Value.Policy)
+                    RemoveSample(entry.Key, entry.Value);
+        }
+    }
+
+    private void RemoveSample((string Function, string Pod) key, PodSample sample)
+    {
+        _samples.TryRemove(key, out _);
+        RemovePublished(sample);
+    }
+
+    private void RemovePublished(PodSample sample)
+    {
+        // A sample received as a follower may have the same sequence as a local publication.
+        if (_ordered.TryGetValue((sample.Sequence, sample), out var entry) && ReferenceEquals(entry.Sample, sample))
+            _ordered.Remove(entry);
     }
 
     internal void Retain(DeploymentsInformations snapshot, long term, string self)
     {
-        _term = term;
-        _expected = snapshot.SlimFaas.Pods.Where(p => p.Name != self && !p.IsTerminating).Select(p => p.Name).ToArray();
-        foreach (var key in _samples.Keys)
-            if (_samples.TryGetValue(key, out var sample) &&
-                (sample.Term != term || snapshot.FindFunction(key.Function)?.Pods.Any(p =>
-                    p.Ready == true && Identity(p) == key.Pod) != true))
-                _samples.TryRemove(new(key, sample));
-        foreach (var (node, peer) in _peers)
-            if (peer.Term != term || !_expected.Contains(node)) _peers.TryRemove(new(node, peer));
-        foreach (string key in _loads.Keys)
-            if (snapshot.FindFunction(key) is null && _loads[key].Snapshot().Total == 0) _loads.TryRemove(key, out _);
+        lock (_publication)
+        {
+            if (term < _term || (term == _term && ReferenceEquals(snapshot, _retained))) return;
+            _retained = snapshot;
+            _term = term;
+            _expected = snapshot.SlimFaas.Pods.Where(p => p.Name != self && !p.IsTerminating).Select(p => p.Name).ToArray();
+            if (!_samples.IsEmpty)
+            {
+                var ready = snapshot.Functions.Where(f => f.Admission?.Collect == true)
+                    .SelectMany(f => f.Pods.Where(Ready).Select(p => (f.Deployment, Identity(p)))).ToHashSet();
+                foreach (var entry in _samples)
+                    if (entry.Value.Term != term || !ready.Contains(entry.Key)) RemoveSample(entry.Key, entry.Value);
+            }
+            foreach (var (node, peer) in _peers)
+                if (peer.Term != term || !_expected.Contains(node)) _peers.TryRemove(new(node, peer));
+        }
+        var functions = snapshot.Functions.Select(f => f.Deployment).ToHashSet(StringComparer.Ordinal);
+        foreach (var pair in _loads)
+            if (!functions.Contains(pair.Key) && pair.Value.Snapshot().Total == 0) _loads.TryRemove(pair);
     }
 
     internal bool PublishLocal(PodSample sample)
     {
-        lock (_publication) return Publish(sample with { Sequence = ++_sequence });
+        lock (_publication) return PublishCore(sample with { Sequence = ++_sequence }, true);
     }
 
     internal bool Publish(PodSample sample)
     {
+        lock (_publication) return PublishCore(sample, false);
+    }
+
+    private bool PublishCore(PodSample sample, bool local)
+    {
+        if (sample.Term < _term || _policies is not null &&
+            _policies.GetValueOrDefault(sample.Function) != sample.Policy) return false;
         var key = (sample.Function, sample.Incarnation);
-        while (true)
+        if (_samples.TryGetValue(key, out var old))
         {
-            if (_samples.TryGetValue(key, out var old))
-            {
-                if (old.Term > sample.Term || old.Term == sample.Term && old.Sequence >= sample.Sequence)
-                    return false;
-                if (!_samples.TryUpdate(key, sample, old)) continue;
-            }
-            else if (!_samples.TryAdd(key, sample)) continue;
-            Changed.Pulse();
-            return true;
+            if (old.Term > sample.Term || old.Term == sample.Term && old.Sequence >= sample.Sequence) return false;
+            RemovePublished(old);
         }
+        _samples[key] = sample;
+        if (local) _ordered.Add((sample.Sequence, sample));
+        Changed.Pulse();
+        return true;
     }
 
     internal PodSample? Sample(string name, string uid) =>
@@ -179,7 +242,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         if (f.Admission is not { } config || !config.UsesRules(asyncPath) && !config.UsesCapacity(asyncPath))
             return limit;
         sample = Sample(f.Deployment, Identity(pod));
-        if (sample is null || config.UsesRules(asyncPath) && sample.Eligible != true) return 0;
+        if (sample is null || sample.Policy != config.Shared.Version || config.UsesRules(asyncPath) && sample.Eligible != true) return 0;
         return config.UsesCapacity(asyncPath) ? Math.Min(sample.Capacity ?? 0, limit) : limit;
     }
 }
@@ -239,6 +302,11 @@ internal sealed class FunctionLoad
             if (waiting) _claiming++;
             return selected;
         }
+    }
+
+    internal int RunningOn(string uid)
+    {
+        lock (_gate) return _active.GetValueOrDefault(uid);
     }
 
     internal void StartDefault()
@@ -325,6 +393,6 @@ internal sealed class PodEvaluator
             pressure |= _blocked[i] || value >= rule.StopAt - (rule.StopAt - rule.ResumeAt) * 0.2;
         }
         return new(function, uid, term, sequence, timestampMs, intervalMs, capacity,
-            valid ? !_blocked.Contains(true) : null, pressure);
+            valid ? !_blocked.Contains(true) : null, pressure, _shared.Version);
     }
 }

@@ -31,6 +31,7 @@ internal sealed class ScalingTestFixture
     public ReplicasService Replicas { get; }
     public ScalingSimulationService Simulation { get; }
     public StreamDemandStore StreamDemand { get; } = new();
+    public AdmissionState Admission { get; } = new();
     public ScaleConfig Config { get; set; } = new()
     {
         ReplicaMax = 20, ScaleFromZero = true, Sources = [new("jobs", "http://exporter/metrics")],
@@ -44,7 +45,7 @@ internal sealed class ScalingTestFixture
         Scaler = new(new PrometheusScalerProvider(new(Metrics, TimeSpan.FromSeconds(6)), Sources), History);
         Diagnostics = new(Options, Time); Diagnostics.SetLeadership(true);
         Replicas = new(Kubernetes.Object, Http, Scaler, NullLogger<ReplicasService>.Instance, Registry, Options,
-            () => Time.Now.UtcDateTime, diagnostics ? Diagnostics : null, Sources, StreamDemand);
+            () => Time.Now.UtcDateTime, diagnostics ? Diagnostics : null, Sources, StreamDemand, admission: Admission);
         Kubernetes.Setup(k => k.ScaleAsync(It.IsAny<ReplicaRequest>())).ReturnsAsync((ReplicaRequest r) => r);
         Simulation = new(Replicas, Scaler, Metrics, Sources, Options, Time);
     }

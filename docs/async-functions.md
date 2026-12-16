@@ -105,7 +105,7 @@ Retained DLQ payload references remain protected until their last owner is relea
 
 ### Admission before dequeue
 
-[Per-pod admission](functions.md#per-pod-admission) applies to initial deliveries and retries. The caller still receives 202 after durable enqueue. If a gateway loses contact with the backend before a response, the queue can retry according to policy. The unresolved exchange still occupies its strict slot until its outcome is known or that pod incarnation disappears. A saturated or ineligible pod leaves work queued without using an attempt. Sync wait limits never expire queued work. In either strict mode, a delivery occupies shared capacity through its response or, for a deferred 202, through callback or attempt timeout. With `Async.UseMetrics: false`, a queue-depth rule may block sync calls while an async delivery uses a free slot. An unavailable or zero dynamic capacity still blocks both paths.
+[Per-pod admission](functions.md#per-pod-admission) applies to initial deliveries and retries. The caller still receives 202 after durable enqueue. If a gateway loses contact with the backend before a response, the queue can retry according to policy. The unresolved exchange still occupies its strict slot until its outcome is known or that pod incarnation disappears. A saturated or ineligible pod leaves work queued without using an attempt. If the pod changes or becomes ineligible during preparation, the gateway returns the unsent delivery with its transaction proof. The next pop keeps the try number and issues a new proof. Sync wait limits never expire queued work. In either strict mode, a delivery occupies shared capacity through its response or, for a deferred 202, through callback or attempt timeout. With `Async.UseMetrics: false`, a queue-depth rule may block sync calls while an async delivery uses a free slot. An unavailable or zero dynamic capacity still blocks both paths.
 
 ## Deferred completion callbacks
 
@@ -137,6 +137,8 @@ POST /async-function-callback/billing/{elementId}/error
 ```
 
 In `Strict` and `StrictBatched`, copy the exact `SlimFaas-Producer-Token` received on this HTTP delivery into the callback request header of the same name. Keep the token private. Send the callback after SlimFaas records the backend's 202. An invalid, stale, premature or duplicate completion returns 409. For compatibility a missing token is accepted only for an unambiguous first attempt already awaiting its callback, with a rate-limited warning. Every retry requires its own token. These checks apply with and without a Dead Letter Queue. The dispatched attempt determines which checks apply. Switching a gateway to Local cannot downgrade a strict retry to an ID-only callback. An outstanding legacy attempt still accepts its original ID-only callback after a switch to Strict.
+
+For functions without strict admission, retrying a successful callback after losing its HTTP response returns 200 even if the item is already gone. A late success can still complete the original legacy attempt after timeout while it remains open and no retry has started.
 
 The callback reports completion to SlimFaas; it does not return a delayed
 application result to the original caller. Missing callbacks time out and

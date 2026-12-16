@@ -31,7 +31,10 @@ public sealed partial record HttpAdmissionMutation
 
 [MemoryPackable]
 internal sealed partial record HttpSlot(string Owner, string Incarnation, string Target, string Id, bool Uncertain = false,
-    long CountFromTicks = 0);
+    long CountFromTicks = 0)
+{
+    internal bool CountsAt(long now) => Id.Length != 0 && (Uncertain || CountFromTicks <= now);
+}
 
 [MemoryPackable]
 internal sealed partial class HttpBudget
@@ -73,7 +76,7 @@ internal static class HttpAdmissionStore
         int total = running.Total, local = running.Replica;
         foreach (var slot in budget.Slots)
         {
-            if (slot.Id.Length == 0 || slot.CountFromTicks > now) continue;
+            if (!slot.CountsAt(now)) continue;
             total++;
             if (slot.Incarnation == pod.Incarnation) local++;
         }
@@ -288,7 +291,10 @@ internal static class HttpAdmissionStore
     {
         string key = "Queue:" + m.Function;
         var queue = state.Queue(key);
-        if (queue.Find(m.Id) is { } item && item.IsRunning(now))
+        var item = queue.Find(m.Id);
+        if (item is null)
+            return m.Action == HttpAdmissionAction.Callback && m.Source == "LegacyCallback";
+        if (item.NumberOfTries() > 0 && item.RetryQueueElements[^1].EndTimeStamp == 0)
         {
             string expected = StreamPublication.HashText(StreamPublication.Token(m.Function, m.Id,
                 item.GetTryNumber(), item.RetryQueueElements[^1].IdTransaction));
@@ -296,22 +302,28 @@ internal static class HttpAdmissionStore
             bool awaitingCallback = contract == expected;
             bool pending = contract == Pending + expected ||
                 budget.Slots.Any(s => s.Owner.Length == 0 && s.Id == expected);
+            bool running = item.IsRunning(now);
             if (m.Action == HttpAdmissionAction.Callback)
             {
-                if (pending || (awaitingCallback && m.ProofHash is null && item.NumberOfTries() != 1) ||
+                // A late legacy success may still settle the original attempt until it is replaced.
+                // Strict proofs remain binding even after the annotation is removed.
+                if (pending || (awaitingCallback && !running) || (awaitingCallback && m.ProofHash is null && item.NumberOfTries() != 1) ||
                     m.ProofHash is not null && m.ProofHash != expected) return false;
                 // Legacy attempts have neither a pending proof nor a strict 202.
                 if (awaitingCallback) result.ElementId = item.Id;
             }
-            else if (!pending || awaitingCallback || m.ProofHash != expected) return false;
+            else if (!running || awaitingCallback || m.ProofHash != expected) return false;
 
             if (m.Action == HttpAdmissionAction.ReturnUnsent)
             {
+                // Metric-filtered Local and Default pops carry a transaction proof but no strict slot.
+                if (!pending && DeadLetterStateMachine.IsAwaitingCallback(state, m.Function, m.Id)) return false;
                 budget.Awaiting.Remove(m.Id);
                 state.SetQueue(key, queue.Set(item.WithAttempts(item.RetryQueueElements.RemoveAt(item.NumberOfTries() - 1))));
                 return true;
             }
 
+            if (m.Action == HttpAdmissionAction.Response && !pending) return false;
             bool awaiting = m.Status == 202;
             if (awaiting) budget.Awaiting[m.Id] = expected;
             else budget.Awaiting.Remove(m.Id);
@@ -319,7 +331,7 @@ internal static class HttpAdmissionStore
                 DeadLetterStateMachine.Apply(new DeadLetterMutation
                 {
                     Action = awaiting ? DeadLetterAction.AwaitingCallback : DeadLetterAction.Complete,
-                    Function = m.Function, ElementId = m.Id, HttpStatus = m.Status, Source = m.Source, NowTicks = now
+                    Function = m.Function, ElementId = m.Id, HttpStatus = m.Status, Source = m.Action == HttpAdmissionAction.Callback ? "Callback" : m.Source, NowTicks = now
                 }, state);
             else if (!awaiting)
                 SlimDataInterpreter.DoListCallbackAsync(new ListCallbackCommand

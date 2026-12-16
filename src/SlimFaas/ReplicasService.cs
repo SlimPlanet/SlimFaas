@@ -54,16 +54,25 @@ public class ReplicasService(
     {
         DeploymentsInformations deployments = await kubernetesService.ListFunctionsAsync(kubeNamespace, Deployments);
 
+        if (!slimFaasOptions.Value.BaseFunctionUrl.Contains("{pod_ip}", StringComparison.Ordinal) &&
+            deployments.Functions.Any(f => f.Admission?.SelectPod == true))
+        {
+            foreach (var invalid in deployments.Functions.Where(f => f.Admission?.SelectPod == true))
+                logger.LogInvalidAdmissionRouting(invalid.Deployment);
+            deployments = deployments with
+            {
+                Functions = deployments.Functions.Where(f => f.Admission?.SelectPod != true).ToArray()
+            };
+        }
+
         // 🔍 Enregistrer les métriques utilisées par les triggers
         foreach (var f in deployments.Functions)
         {
-            if (f.Admission is { SelectPod: true } admission)
+            if (f.Admission is { SelectPod: true } policy)
             {
-                if (!slimFaasOptions.Value.BaseFunctionUrl.Contains("{pod_ip}", StringComparison.Ordinal))
-                    throw new FormatException("SlimFaas/Admission requires individual pod routing via {pod_ip}.");
-                if (admission.Shared.MaxConcurrencyQuery is { } query)
+                if (policy.Shared.MaxConcurrencyQuery is { } query)
                     metricsRegistry.RegisterFromQuery(query);
-                foreach (var rule in admission.Shared.Rules)
+                foreach (var rule in policy.Shared.Rules)
                     metricsRegistry.RegisterFromQuery(rule.Query);
             }
             if (f.Scale?.Triggers is null)
@@ -78,6 +87,9 @@ public class ReplicasService(
 
         if (!ReferenceEquals(deployments, Deployments))
             protocols?.Update(deployments, slimFaasOptions.Value, kubeNamespace);
+
+        if (!ReferenceEquals(deployments, Deployments))
+            admission?.UpdatePolicies(deployments);
 
         // Remplacement atomique de l'instance.
         Interlocked.Exchange(ref _deployments, deployments);
@@ -94,6 +106,8 @@ public class ReplicasService(
         var nowUtc = _nowProvider();
         long nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
 
+        var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)
+            ? admission?.CapturePeers() : null;
         long maximumTicks = 0L;
         var ticksLastCall = new Dictionary<string, long>(StringComparer.Ordinal);
 
@@ -101,7 +115,7 @@ public class ReplicasService(
         {
             long tickLastCall = historyHttpService.GetTicksLastCall(deploymentInformation.Deployment);
             if (deploymentInformation.Admission?.SelectPod == true && admission is not null)
-                tickLastCall = Math.Max(tickLastCall, Math.Min(nowUtc.Ticks, admission.Demand(deploymentInformation.Deployment).RecentTicks));
+                tickLastCall = Math.Max(tickLastCall, Math.Min(nowUtc.Ticks, admission.Demand(deploymentInformation.Deployment, peers).RecentTicks));
             ticksLastCall.Add(deploymentInformation.Deployment, tickLastCall);
             maximumTicks = Math.Max(maximumTicks, tickLastCall);
         }
@@ -117,7 +131,7 @@ public class ReplicasService(
         }
         var streamWork = streamDemand?.Capture();
         var http = currentDeployments.Functions.Where(f => f.Admission?.SelectPod == true && admission is not null)
-            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment), StringComparer.Ordinal);
+            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
         var allWork = streamWork is null ? new Dictionary<string, long>(StringComparer.Ordinal)
             : new Dictionary<string, long>(streamWork, StringComparer.Ordinal);
         foreach (var (function, demand) in http)
@@ -139,17 +153,19 @@ public class ReplicasService(
             int currentScale = deploymentInformation.Replicas;
             evaluations.TryGetValue(deploymentInformation.Deployment, out var evaluation);
             var combined = StreamScaling.Include(context.Function, evaluation, streamWork);
+            var appliedScale = deploymentInformation.Scale;
             if (http.TryGetValue(deploymentInformation.Deployment, out var demand))
             {
                 context = context with
                 {
-                    HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = admission!.Incomplete
+                    HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = peers!.Incomplete
                 };
                 var trigger = HttpTrigger(deploymentInformation.NumberParallelRequestPerPod);
                 var config = combined.Function.Scale ?? new ScaleConfig();
                 combined = (combined.Function with { Scale = config with { Triggers = config.Triggers.Append(trigger).ToArray() } },
                     new ScalerEvaluation((combined.Evaluation?.Triggers ?? []).Append(new ScalerTriggerResult(trigger,
                         new ScalerResult(ScalerState.Valid, demand.Total, demand.Total > 0), config.Triggers.Count)).ToArray()));
+                appliedScale = combined.Function.Scale;
             }
             context = context with { Function = combined.Function };
             evaluation = combined.Evaluation;
@@ -181,7 +197,7 @@ public class ReplicasService(
             // scale-down budgets of #350 keep seeing it as an accepted addition; reductions
             // are never flagged.
             bool wakeUp = desiredReplicas > currentScale && (metrics is null || desiredReplicas != metrics.Target);
-            tasks.Add(ApplyScaleAsync(decision, deploymentInformation.Scale, diagnosticSession, wakeUp, new ReplicaRequest(
+            tasks.Add(ApplyScaleAsync(decision, appliedScale, diagnosticSession, wakeUp, new ReplicaRequest(
                 Replicas: desiredReplicas,
                 Deployment: deploymentInformation.Deployment,
                 Namespace: kubeNamespace,

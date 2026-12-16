@@ -90,7 +90,7 @@ public sealed class AdmissionTests
         var clock = new Clock();
         var state = new AdmissionState(clock);
         var f = Function(mode, useMetrics);
-        var sample = new PodSample("worker", "A", 2, 9, clock.Now, 250, 7, false, true);
+        var sample = new PodSample("worker", "A", 2, 9, clock.Now, 250, 7, false, true, f.Admission!.Shared.Version);
         Assert.True(state.Publish(sample));
         Assert.False(state.Publish(sample with { Sequence = 8, Eligible = true }));
         Assert.False(state.Publish(sample with { Term = 1, Sequence = 20 }));
@@ -118,7 +118,7 @@ public sealed class AdmissionTests
         var clock = new Clock();
         var state = new AdmissionState(clock);
         var f = Function(AdmissionMode.Local);
-        var sample = new PodSample("worker", "A", 1, 1, clock.Now, 250, 7, true, false);
+        var sample = new PodSample("worker", "A", 1, 1, clock.Now, 250, 7, true, false, f.Admission!.Shared.Version);
         state.Publish(sample);
         var load = state.Load("worker");
         Parallel.For(0, 50, _ => load.TryStart(f, state));
@@ -142,7 +142,7 @@ public sealed class AdmissionTests
         var state = new AdmissionState();
         var load = state.Load("worker");
         var f = Function(AdmissionMode.Local);
-        state.Publish(new("worker", "A", 1, 1, state.Now, 5000, 7, true, false));
+        state.Publish(new("worker", "A", 1, 1, state.Now, 5000, 7, true, false, f.Admission!.Shared.Version));
         Assert.True(load.TryWait(1));
         Assert.NotNull(load.TryStart(f, state, waiting: true));
         Assert.Equal(new HttpDemand(1, 0), load.Snapshot());
@@ -160,6 +160,64 @@ public sealed class AdmissionTests
             new Dictionary<string, double> { [key] = value });
         Assert.Equal(7, Read(10000, """limit{pool="old"}""", 7).Capacity);
         Assert.Equal(0, Read(10250, """limit{pool="new"}""", 0).Capacity);
+    }
+
+    [Fact]
+    public void Policy_change_requires_a_new_hysteresis_observation_even_on_the_same_pod()
+    {
+        var clock = new Clock();
+        var state = new AdmissionState(clock);
+        var current = Function(AdmissionMode.Strict);
+        var policy = current.Admission!.Shared;
+        var old = new PodEvaluator(policy with { Rules = [] });
+        var fresh = new PodEvaluator(policy);
+        PodSample Read(PodEvaluator evaluator, int depth) => evaluator.Evaluate("worker", "A", 1, 1, clock.Now, 250,
+            new Dictionary<string, double> { ["depth"] = depth, ["limit"] = 7 });
+        var previous = Read(old, 3);
+        Assert.True(state.PublishLocal(previous));
+        Assert.Equal(0, state.Limit(current, Pod, false, out _));
+        state.UpdatePolicies(new([current], new(1, []), []));
+        Assert.False(state.PublishLocal(Read(old, 0)));
+        Assert.False(state.Publish(previous with { Sequence = 99 }));
+        Assert.True(state.PublishLocal(Read(fresh, 3)));
+        Assert.Equal(0, state.Limit(current, Pod, false, out _));
+        Assert.True(state.PublishLocal(Read(fresh, 1)));
+        Assert.Equal(7, state.Limit(current, Pod, false, out _));
+    }
+
+    [Fact]
+    public void Scaling_view_keeps_the_same_incomplete_peer_versions_across_the_last_page()
+    {
+        var state = new AdmissionState();
+        var f = Function(AdmissionMode.Local) with { Replicas = 2 };
+        state.Retain(new([f], new(2, [Pod with { Name = "gateway" }]), []), 1, "leader");
+        var page = new AdmissionReport("gateway", Enumerable.Range(0, AdmissionReport.Limit)
+            .ToDictionary(i => $"other-{i}", _ => new HttpDemand(0, 1)), 1, 0, 1, 1, state.Now, true, true);
+        state.Exchange(page, 1);
+        var view = state.CapturePeers();
+        state.Exchange(page with { Sequence = 2, Reset = false, More = false,
+            Demand = new() { ["worker"] = new(0, 1) } }, 1);
+        Assert.False(state.Incomplete);
+        Assert.Equal(1, state.Demand("worker").Executing);
+        Assert.Equal(0, state.Demand("worker", view).Executing);
+        Assert.True(view.Incomplete);
+        var context = new ScalingFunctionContext(f, DateTime.UtcNow, 0, null,
+            0, 2, false, true, null, IncompleteHttpView: view.Incomplete);
+        Assert.Equal(2, ScalingDecisionCalculator.Calculate(context, null, null).Target);
+    }
+
+    [Fact]
+    public void Ten_requests_do_not_put_a_hundred_ten_slot_pods_under_pressure()
+    {
+        var demand = new HttpDemand(0, 10);
+        var times = new AdmissionIntervals();
+        for (int i = 0; i < 100; i++)
+        {
+            var sample = new PodSample("worker", $"pod-{i}", 1, 1, 1, 1000, 10, true, false);
+            Assert.Equal(times.Active, MetricsScrapingWorker.Interval(times, demand, sample, i < 10 ? 1 : 0));
+            Assert.Equal(i == 0 ? times.Pressure : times.Active,
+                MetricsScrapingWorker.Interval(times, demand, sample, i == 0 ? 10 : 0));
+        }
     }
 
     [Fact]
@@ -291,6 +349,19 @@ public sealed class AdmissionTests
         var context = new ScalingFunctionContext(Function(AdmissionMode.Local), DateTime.UtcNow, 0, null,
             0, 1, false, true, null, IncompleteHttpView: leader.Incomplete);
         Assert.Equal(1, ScalingDecisionCalculator.Calculate(context, null, null).Target);
+    }
+
+    [Fact]
+    public void A_new_leader_keeps_its_local_publications_when_follower_sequences_overlap()
+    {
+        var state = new AdmissionState();
+        var sample = new PodSample("worker", "old", 1, 1, state.Now, 5000, 1, true, false);
+        Assert.True(state.Publish(sample));
+        Assert.True(state.PublishLocal(sample with { Incarnation = "new", Term = 2 }));
+        Assert.True(state.PublishLocal(sample with { Term = 2 }));
+        var page = state.Exchange(new("peer", [], 2, 0, 1, 1, state.Now, true), 2);
+        Assert.Equal(["new", "old"], page.Samples.Select(s => s.Incarnation));
+        Assert.Equal(2, page.Cursor);
     }
 
     [Fact]
