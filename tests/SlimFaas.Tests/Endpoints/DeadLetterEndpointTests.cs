@@ -12,6 +12,7 @@ using Moq;
 using SlimData;
 using SlimData.Commands;
 using SlimFaas.DeadLetters;
+using SlimFaas.Database;
 using SlimFaas.WebSocket;
 
 namespace SlimFaas.Tests.Endpoints;
@@ -47,12 +48,13 @@ public sealed class DeadLetterEndpointTests
         return new(payload, [new("billing", true, true, 3, Now, Now, 604800, 10000, Now, 3)], Now, 3);
     }
 
-    private static async Task<IHost> Start(Mock<IDeadLetterService> service)
+    private static async Task<IHost> Start(Mock<IDeadLetterService> service, IDatabaseService? database = null)
     {
         return await new HostBuilder().ConfigureWebHost(builder => builder.UseTestServer().ConfigureServices(services =>
         {
             services.AddRouting();
             services.AddSingleton(service.Object);
+            services.AddSingleton(database ?? Mock.Of<IDatabaseService>());
             services.AddSingleton<ISlimFaasPorts, SlimFaasPortsMock>();
             services.AddSingleton<IReplicasService, MemoryReplicasService>();
             services.AddSingleton<IWebSocketFunctionRepository, WebSocketFunctionRepositoryMock>();
@@ -76,6 +78,8 @@ public sealed class DeadLetterEndpointTests
     [Theory]
     [InlineData("GET", "")]
     [InlineData("GET", "/billing")]
+    [InlineData("GET", "/billing/quarantine")]
+    [InlineData("POST", "/billing/quarantine/original-0/requeue")]
     [InlineData("GET", "/billing/messages")]
     [InlineData("GET", "/billing/messages/dlq-0")]
     [InlineData("GET", "/billing/messages/dlq-0/body")]
@@ -91,6 +95,84 @@ public sealed class DeadLetterEndpointTests
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         service.Verify(value => value.ReadAsync(It.IsAny<CancellationToken>()), Times.Never);
         service.Verify(value => value.MutateAsync(It.IsAny<DeadLetterMutation>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Lost_owner_after_snapshot_restore_can_be_replayed_once_only_after_retirement(bool disabled)
+    {
+        const string key = "Queue:billing";
+        const string url = "http://localhost:5000/data/dead-letters/billing/quarantine";
+        var snapshot = Snapshot();
+        var state = new SlimDataState(snapshot.State.Hashsets, snapshot.State.KeyValues, snapshot.State.Queues);
+        long now = Now.UtcTicks - TimeSpan.TicksPerMinute;
+        if (disabled)
+            DeadLetterStateMachine.Apply(new()
+            {
+                Action = DeadLetterAction.Policy, Function = "billing", Policy = new() { Enabled = false }, NowTicks = now
+            }, state);
+        await SlimDataInterpreter.DoListLeftPushBatchAsync(new()
+        {
+            Items = [new() { Key = key, Identifier = "job", NowTicks = now, Value = new byte[] { 42 },
+                RetryTimeout = 10, Retries = [1], HttpStatusCodesWorthRetrying = [504] }]
+        }, state);
+        SlimDataBatchOperationResult Commit(HttpAdmissionMutation mutation)
+        {
+            HttpAdmissionStore.Validate(mutation);
+            var outcome = new SlimDataBatchOperationResult();
+            HttpAdmissionStore.Apply(mutation, state, now, outcome);
+            return outcome;
+        }
+        var config = new HttpAdmissionMutation { Function = "billing", Term = 1, Revision = 1, Maximum = 1,
+            Pods = [new("pod", "uid", 1, true, true)] };
+        Assert.True(Commit(config).Applied);
+        var pop = config with { Action = HttpAdmissionAction.Dequeue, Id = "lost-pop", Incarnation = "uid" };
+        Assert.Single(Commit(pop).QueueItems!);
+        var saved = state.CapturePayload();
+        state = new SlimDataState(saved.Hashsets, saved.KeyValues, saved.Queues);
+        now = Now.UtcTicks;
+        var service = Service(true);
+        service.Setup(s => s.ReadAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            snapshot with { State = state.CapturePayload() });
+        var database = new Mock<IDatabaseService>();
+        database.Setup(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>())).ReturnsAsync((HttpAdmissionMutation command) => Commit(command));
+        using var host = await Start(service, database.Object);
+        var client = host.GetTestClient();
+        async Task<QuarantinedAttempt> Read()
+        {
+            string body = await client.GetStringAsync(url);
+            Assert.DoesNotContain("lost-pop", body, StringComparison.Ordinal);
+            return Assert.Single(JsonSerializer.Deserialize(body, DeadLetterJsonContext.Default.QuarantinePage)!.Items);
+        }
+        var held = await Read();
+        Assert.False(held.CanReplay);
+        async Task<HttpStatusCode> Replay(string version)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url + "/job/requeue");
+            request.Headers.IfMatch.Add(new("\"" + version + "\""));
+            using var response = await client.SendAsync(request);
+            return response.StatusCode;
+        }
+        Assert.Equal(HttpStatusCode.BadRequest, await Replay(new string('Z', 64)));
+        Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
+        Assert.True(Commit(config with { Term = 2, Revision = 2, Retired = ["uid"],
+            Pods = [new("pod", "new", 1, true, true)], ValidUntilTicks = now }).Applied);
+        Assert.True((await Read()).CanReplay);
+        Assert.Contains("slimfaas_http_quarantined_attempts{function=\"billing\"} 1",
+            await client.GetStringAsync("http://localhost:5000/data/dead-letters/-/metrics"), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Conflict, await Replay(new string('F', 64)));
+        Assert.Equal(HttpStatusCode.Accepted, await Replay(held.Version));
+        Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
+        var job = Assert.Single(Commit(pop with { Term = 2, Revision = 2, Id = "fresh", Incarnation = "new" }).QueueItems!);
+        Assert.Equal(0, job.TryNumber);
+        Assert.Equal(42, job.Data[0]);
+        Assert.False(Commit(new()
+        {
+            Action = HttpAdmissionAction.ReturnUnsent, Function = "billing", Id = job.Id,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("billing", job.Id, 0, "lost-pop"))
+        }).Applied);
+        Assert.Single(state.Queue(key).Find(job.Id)!.RetryQueueElements);
     }
 
     [Fact]

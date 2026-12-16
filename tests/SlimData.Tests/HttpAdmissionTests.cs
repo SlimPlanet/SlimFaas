@@ -460,7 +460,8 @@ public sealed class HttpAdmissionTests
             })
         }).ToArray();
         var results = new SlimDataBatchOperationResult[commands.Length];
-        Assert.Equal(commands.Length, HttpAdmissionStore.ApplyRun(commands, 0, results, state));
+        Assert.Equal(commands.Length, HttpAdmissionStore.ApplyRun(commands, 0, results, state, out int visits));
+        Assert.Equal(1, visits);
         Assert.Equal([true, true, false, true], results.Select(r => r.Applied));
         Assert.Equal(4, original.Queue("Queue:worker").Count);
         Assert.Equal("held", Assert.Single(state.Queue("Queue:worker").Items).Id);
@@ -468,6 +469,43 @@ public sealed class HttpAdmissionTests
         Assert.Single(current.Slots);
         Assert.Single(current.Awaiting);
         Assert.True(HttpAdmissionStore.PendingReturn(current, "held"));
+    }
+
+    [Fact]
+    public async Task Staged_sweep_revisits_only_a_newly_settled_proof_and_new_deadlines()
+    {
+        var state = Create();
+        Apply(state, Policy);
+        DeadLetterStateMachine.Apply(new()
+        {
+            Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now, Policy = new() { Enabled = false }
+        }, state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        foreach (string id in new[] { "hold", "late", "later", "one", "two", "three" })
+        {
+            await EnqueueAsync(state, id);
+            int seconds = id switch { "hold" or "late" => 0, "later" => 3, _ => 5 };
+            Apply(state, pop with { Id = id }, Now + seconds * TimeSpan.TicksPerSecond);
+        }
+        var entries = new[] { ("one", 11), ("late", 12), ("two", 10), ("three", 14) };
+        var commands = entries.Select(pair => new SlimDataBatchOperation
+        {
+            Key = "Queue:worker", Kind = SlimDataBatchOperationKind.HttpAdmission,
+            NowTicks = Now + pair.Item2 * TimeSpan.TicksPerSecond, RequestId = pair.Item1,
+            Value = MemoryPackPayload.Serialize(new HttpAdmissionMutation
+            {
+                Function = "worker", Action = HttpAdmissionAction.Response, Id = pair.Item1, Status = 200,
+                ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", pair.Item1, 0, pair.Item1))
+            })
+        }).ToArray();
+        var results = new SlimDataBatchOperationResult[commands.Length];
+        Assert.Equal(4, HttpAdmissionStore.ApplyRun(commands, 0, results, state, out int visits));
+        Assert.Equal(4, visits);
+        Assert.All(results, result => Assert.True(result.Applied));
+        var queue = state.Queue("Queue:worker");
+        Assert.Equal(504, Assert.Single(queue.Find("late")!.RetryQueueElements).HttpCode);
+        Assert.Equal(0, Assert.Single(queue.Find("hold")!.RetryQueueElements).EndTimeStamp);
+        Assert.Equal(0, Assert.Single(queue.Find("later")!.RetryQueueElements).EndTimeStamp);
     }
 
     [Fact]

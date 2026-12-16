@@ -285,37 +285,56 @@ public sealed class HttpAdmissionGatewayTests
     [InlineData(AdmissionMode.Local)]
     public async Task Unsent_metric_filtered_work_can_be_popped_again_without_losing_a_try(AdmissionMode mode)
     {
-        var gateway = new Gateway(mode);
+        var clock = new ManualClock();
+        var gateway = new Gateway(mode, clock: clock);
         var function = gateway.Function;
         gateway.Function = function = function with { Admission = function.Admission! with { Async = new(true) } };
         await SlimDataInterpreter.DoListLeftPushBatchAsync(new()
         {
-            Items = [new() { Key = "Queue:worker", Identifier = "job", NowTicks = DateTime.UtcNow.Ticks,
-                Value = new byte[] { 42 }, RetryTimeout = 30, Retries = [], HttpStatusCodesWorthRetrying = [] }]
+            Items = [new() { Key = "Queue:worker", Identifier = "job", NowTicks = clock.Utc.Ticks,
+                Value = new byte[] { 42 }, RetryTimeout = 2, Retries = [], HttpStatusCodesWorthRetrying = [] },
+                new() { Key = "Queue:worker", Identifier = "sibling", NowTicks = clock.Utc.Ticks,
+                Value = new byte[] { 43 }, RetryTimeout = 2, Retries = [], HttpStatusCodesWorthRetrying = [] }]
         }, gateway.Data);
-        gateway.Database.Setup(d => d.ListRightPopAsync("Queue:worker", It.IsAny<string>(), 1, It.IsAny<IList<string>>()))
-            .Returns(async (string key, string transaction, int count, IList<string> targets) =>
-            {
-                await SlimDataInterpreter.DoListRightPopAsync(new()
-                {
-                    Key = key, NowTicks = DateTime.UtcNow.Ticks, Count = count,
-                    IdTransaction = transaction, ReservedIps = [.. targets]
-                }, gateway.Data);
-                var item = gateway.Data.Queue(key).Find("job")!;
-                Assert.Equal(transaction, item.RetryQueueElements[^1].IdTransaction);
-                return new List<QueueData> { new("job", [42], item.GetTryNumber(), true, 0, 0, Pod.Ip) };
-            });
-        var queue = new SlimFaasQueue(gateway.Database.Object);
+        var queue = gateway.Queue.Object;
         var first = Assert.Single(await gateway.Service.DequeueAsync(function, queue, [], 1));
+        Assert.Empty(gateway.Budget.Slots);
         gateway.Function = function with { Pods = [Pod with { Uid = "replacement" }] };
         Assert.Null(gateway.Service.AsyncAddress(function, first.ReservedIp));
+        var allow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.Is<HttpAdmissionMutation>(
+            m => m.Action == HttpAdmissionAction.ReturnUnsent))).Returns((HttpAdmissionMutation command) =>
+        {
+            if (!allow.Task.IsCompleted) throw new BatchQueueFullException("full");
+            var result = gateway.Apply(command);
+            returned.TrySetResult();
+            return Task.FromResult(result);
+        });
         await gateway.Service.ReturnUnsentAsync("worker", first);
-        gateway.Function = function;
-        var second = Assert.Single(await gateway.Service.DequeueAsync(function, queue, [], 1));
+        clock.Utc = clock.Utc.AddSeconds(3);
+        gateway.State.Publish(new("worker", "replacement", 1, 2, gateway.State.Now, 5000,
+            1, true, false, function.Admission!.Shared.Version));
+        try
+        {
+            var sibling = Assert.Single(await gateway.Service.DequeueAsync(gateway.Function, queue, [], 1));
+            Assert.Equal("sibling", sibling.Id);
+            Assert.True((await gateway.Service.CompleteAsync("worker", sibling.Id, 200,
+                sibling.ProducerToken, "Http", worker: true)).Applied);
+            Assert.True(gateway.Data.Queue("Queue:worker").Find("job")!.IsTimeout(clock.Utc.Ticks));
+        }
+        finally { allow.TrySetResult(); }
+        await returned.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = Assert.Single(await gateway.Service.DequeueAsync(gateway.Function, queue, [], 1));
+        Assert.Equal("job", second.Id);
         Assert.Equal(0, second.TryNumber);
         Assert.NotEqual(first.ProducerToken, second.ProducerToken);
         await gateway.Service.ReturnUnsentAsync("worker", first);
         Assert.Equal(1, gateway.Data.Queue("Queue:worker").Find("job")!.NumberOfTries());
+        Assert.True((await gateway.Service.CompleteAsync("worker", second.Id, 202,
+            second.ProducerToken, "Http", worker: true)).Applied);
+        Assert.True((await gateway.Service.CompleteAsync("worker", second.Id, 200, null, "LegacyCallback")).Applied);
+        Assert.Null(HttpAdmissionStore.Read(gateway.Data.CapturePayload(), "worker"));
     }
 
     [Theory]
@@ -458,14 +477,17 @@ public sealed class HttpAdmissionGatewayTests
     public async Task Local_selection_cannot_skip_a_new_strict_budget()
     {
         var gateway = new Gateway(AdmissionMode.Strict);
-        var holder = await gateway.Enter();
+        var other = new Gateway(AdmissionMode.Strict);
+        var holder = await other.Enter();
+        gateway.Data.Replace(other.Data.Capture());
         var local = gateway.Function with { Admission = gateway.Function.Admission! with { Sync = new(AdmissionMode.Local, 0) } };
         gateway.Replicas.SetupSequence(r => r.Deployments)
             .Returns(new DeploymentsInformations([local], new(1, []), []))
             .Returns(new DeploymentsInformations([gateway.Function], new(1, []), []));
         Assert.Equal(429, (await gateway.Service.EnterAsync(local, CancellationToken.None)).Error);
-        Assert.Equal(1, gateway.State.Demand("worker").Executing);
-        await gateway.Service.FinishAsync("worker", holder, false);
+        Assert.Equal(0, gateway.State.Demand("worker").Executing);
+        Assert.Equal(holder.Reservation!.Id, Assert.Single(gateway.Budget.Slots).Id);
+        await other.Service.FinishAsync("worker", holder, false);
     }
 
     [Theory]

@@ -33,6 +33,16 @@ internal sealed class IndexedQueue
         }
     }
 
+    // A contiguous completion run never inserts new attempts. Seek past
+    // deadlines already inspected, including ties on protected siblings.
+    internal IEnumerable<QueueElement> ExpiredSince(long after, long now)
+    {
+        if (now <= after || !HasExpired(now) || _timeouts.Max.At <= after) yield break;
+        int index = _timeouts.IndexOf((after, long.MaxValue));
+        for (int i = index < 0 ? ~index : index + 1; i < _timeouts.Count && _timeouts[i].At <= now; i++)
+            yield return _items[_timeouts[i].Ordinal];
+    }
+
     // A removed cursor resumes at the insertion point. Ordinals disambiguate equal deadlines.
     internal List<QueueElement> ExpiredPage(long now, ref (long At, long Ordinal)? after, int limit)
     {

@@ -375,10 +375,18 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             int available = Math.Min(Math.Min(count, 1024), limit - counts.GetValueOrDefault(target));
             if (available <= 0) continue;
             if (sample is not null && sample.Term != cluster.AuditTrail.Term) continue;
-            if (!strict)
+            if (!strict && !f.Admission.Async.UseMetrics)
                 return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
-            if (!eligible!.Contains((AdmissionState.Identity(pod), target))) continue;
-            var request = Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available };
+            if (strict && !eligible!.Contains((AdmissionState.Identity(pod), target))) continue;
+            var request = strict
+                ? Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available }
+                : new HttpAdmissionMutation
+                {
+                    Action = HttpAdmissionAction.DequeueFiltered, Function = f.Deployment,
+                    Id = Guid.NewGuid().ToString("N"), Term = sample?.Term ?? cluster.AuditTrail.Term, Count = available,
+                    Pods = [new(target, AdmissionState.Identity(pod), limit, false, true)],
+                    ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
+                };
             var result = await db.ExecuteHttpAdmissionAsync(request);
             if (!result.Applied || result.QueueItems is null) return [];
             foreach (var item in result.QueueItems)

@@ -3,7 +3,7 @@ using SlimData.Commands;
 
 namespace SlimData;
 
-public enum HttpAdmissionAction : byte { Configure, Acquire, Release, Dequeue, Response, Callback, Uncertain, ReturnUnsent, ExpireCallback, WorkerResponse }
+public enum HttpAdmissionAction : byte { Configure, Acquire, Release, Dequeue, Response, Callback, Uncertain, ReturnUnsent, ExpireCallback, WorkerResponse, DequeueFiltered, ReplayQuarantined }
 
 [MemoryPackable]
 public sealed partial record PodBudget(string Target, string Incarnation, int Capacity, bool Sync, bool Async);
@@ -50,6 +50,8 @@ internal sealed partial class HttpBudget
     public long LastGrantTicks { get; set; }
     public PodBudget[] Pods { get; set; } = [];
     public List<HttpSlot> Slots { get; set; } = [];
+    [MemoryPackIgnore]
+    internal CompletionSweep? Sweep { get; set; }
     public Dictionary<string, string> Awaiting { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -100,7 +102,11 @@ internal static class HttpAdmissionStore
     // One producer request, one queue, one kind of transition. Keep each
     // operation's original time, reply and position, including rejected proofs.
     internal static int ApplyRun(SlimDataBatchOperation[] operations, int start,
-        SlimDataBatchOperationResult[] results, SlimDataState state)
+        SlimDataBatchOperationResult[] results, SlimDataState state) =>
+        ApplyRun(operations, start, results, state, out _);
+
+    internal static int ApplyRun(SlimDataBatchOperation[] operations, int start,
+        SlimDataBatchOperationResult[] results, SlimDataState state, out int expiryVisits)
     {
         var staged = state.Fork();
         var first = operations[start];
@@ -111,6 +117,8 @@ internal static class HttpAdmissionStore
         // Completion runs only settle existing transports. Keep their indexes
         // stable and compact released slots once, preserving the original order.
         Dictionary<string, int>? transports = null;
+        if (family == 1 && start + 1 < operations.Length && DeadLetterStateMachine.IsManaged(staged, first.Key))
+            budget.Sweep = new();
         if (family == 1 && start + 1 < operations.Length && budget.Slots.Count > 0)
         {
             transports = new(StringComparer.Ordinal);
@@ -137,6 +145,7 @@ internal static class HttpAdmissionStore
             Save(staged, function, budget);
             state.Replace(staged.Capture());
         }
+        expiryVisits = budget.Sweep?.Visits ?? 0;
         return i;
     }
 
@@ -167,7 +176,7 @@ internal static class HttpAdmissionStore
     {
         result.Applied = false;
         if (state.ApplyingTerm != 0 && m.Term != state.ApplyingTerm &&
-            m.Action is HttpAdmissionAction.Configure or HttpAdmissionAction.Acquire or HttpAdmissionAction.Dequeue)
+            m.Action is HttpAdmissionAction.Configure or HttpAdmissionAction.Acquire or HttpAdmissionAction.Dequeue or HttpAdmissionAction.DequeueFiltered)
             return;
         var payload = state.CapturePayload();
         switch (m.Action)
@@ -184,6 +193,14 @@ internal static class HttpAdmissionStore
                 budget.Slots.RemoveAll(s => s.Id.Length == 0 ||
                     m.Retired.Contains(s.Incarnation) && s.Predates(m.ValidUntilTicks, budget.LastGrantTicks));
                 break;
+            case HttpAdmissionAction.DequeueFiltered:
+                if (budget.Maximum > 0 || now >= m.ValidUntilTicks || m.Pods is not [var selected] ||
+                    !selected.Async || m.Count > selected.Capacity) return;
+                Dequeue(m, state, budget, now, result, selected, m.Count, strict: false);
+                break;
+            case HttpAdmissionAction.ReplayQuarantined:
+                if (!Replay(m, state, budget, now)) return;
+                break;
             case HttpAdmissionAction.Acquire:
             case HttpAdmissionAction.Dequeue:
                 if (m.Term != budget.Term || m.Revision != budget.Revision || now >= m.ValidUntilTicks) return;
@@ -195,25 +212,7 @@ internal static class HttpAdmissionStore
                 if (asyncPath)
                 {
                     budget.Slots.RemoveAll(s => s.Id.Length == 0);
-                    var operation = new SlimDataBatchOperation
-                    {
-                        Key = "Queue:" + m.Function, NowTicks = now, TransactionId = m.Id,
-                        Count = Math.Min(available, m.Count)
-                    };
-                    operation.ReservedIps = Enumerable.Repeat(pod.Target, operation.Count).ToArray();
-                    SlimDataInterpreter.Pop(operation, state, result, budget);
-                    // Expiry can be the only effect of a dequeue.
-                    if (result.QueueItems is not { Length: > 0 }) break;
-                    foreach (var item in result.QueueItems)
-                    {
-                        string proof = StreamPublication.HashText(StreamPublication.Token(m.Function,
-                            item.Id, item.TryNumber, m.Id));
-                        // Persist the dispatch contract independently of later configuration.
-                        // A bare hash denotes a committed 202, including older snapshots.
-                        budget.Awaiting[item.Id] = Pending + proof;
-                        budget.Slots.Add(new("", pod.Incarnation, pod.Target, proof,
-                            CountFromTicks: item.LastRetryTimeTicks + item.HttpTimeoutTicks));
-                    }
+                    Dequeue(m, state, budget, now, result, pod, Math.Min(available, m.Count), strict: true);
                 }
                 else
                 {
@@ -265,8 +264,12 @@ internal static class HttpAdmissionStore
                         budget.Awaiting.GetValueOrDefault(m.Id) == Pending + m.ProofHash;
                     if (late)
                     {
-                        if (IsOpen(state.Queue("Queue:" + m.Function).Find(m.Id), m.Function, m.ProofHash))
+                        var open = state.Queue("Queue:" + m.Function).Find(m.Id);
+                        if (IsOpen(open, m.Function, m.ProofHash))
+                        {
                             budget.Awaiting[m.Id] = Settled + m.ProofHash;
+                            budget.Sweep?.Released(open!);
+                        }
                         else budget.Awaiting.Remove(m.Id);
                     }
                     if (attempt >= 0)
@@ -292,6 +295,27 @@ internal static class HttpAdmissionStore
         }
 
         result.Applied = true;
+    }
+
+    private static void Dequeue(HttpAdmissionMutation m, SlimDataState state, HttpBudget budget, long now,
+        SlimDataBatchOperationResult result, PodBudget pod, int count, bool strict)
+    {
+        SlimDataInterpreter.Pop(new()
+        {
+            Key = "Queue:" + m.Function, NowTicks = now, TransactionId = m.Id,
+            Count = count, ReservedIps = Enumerable.Repeat(pod.Target, count).ToArray()
+        }, state, result, budget);
+        if (result.QueueItems is not { Length: > 0 }) return;
+        foreach (var item in result.QueueItems)
+        {
+            string proof = StreamPublication.HashText(StreamPublication.Token(m.Function, item.Id, item.TryNumber, m.Id));
+            // The pop and its return protection must commit together, even
+            // when the policy doesn't charge a strict transport slot.
+            budget.Awaiting[item.Id] = (strict ? Pending : Filtered) + proof;
+            if (strict)
+                budget.Slots.Add(new("", pod.Incarnation, pod.Target, proof,
+                    CountFromTicks: item.LastRetryTimeTicks + item.HttpTimeoutTicks));
+        }
     }
 
     private static void Acquire(HttpBudget budget, PodBudget pod, HttpAdmissionMutation m, int available, long now)
@@ -322,6 +346,7 @@ internal static class HttpAdmissionStore
         Proof(function, item) == proof;
 
     private const string Pending = "pending:";
+    private const string Filtered = "filtered:";
     private const string Settled = "settled:";
 
     // The transaction contract is the return index. Retiring a backend releases
@@ -329,7 +354,37 @@ internal static class HttpAdmissionStore
     // window without making an expired attempt eligible for a legacy callback.
     internal static bool PendingReturn(HttpBudget? budget, string id) =>
         budget?.Awaiting.TryGetValue(id, out var contract) == true &&
-        contract.StartsWith(Pending, StringComparison.Ordinal);
+        (contract.StartsWith(Pending, StringComparison.Ordinal) || contract.StartsWith(Filtered, StringComparison.Ordinal));
+
+    // The operator sees an opaque version, never a producer token. This view
+    // also covers pending contracts restored from pre-quarantine snapshots.
+    internal static string ReplayVersion(string contract) => StreamPublication.HashText("replay:" + contract);
+
+    internal static bool CaptureEnabled(SlimDataPayload payload, string function) =>
+        payload.KeyValues.TryGetValue(DeadLetterKeys.Policy(function), out var bytes) &&
+        MemoryPackPayload.Deserialize<DeadLetterPolicy>(bytes.Span)?.Enabled == true;
+
+    private static bool Replay(HttpAdmissionMutation m, SlimDataState state, HttpBudget budget, long now)
+    {
+        string key = "Queue:" + m.Function;
+        var queue = state.Queue(key);
+        if (!PendingReturn(budget, m.Id) || CaptureEnabled(state.CapturePayload(), m.Function) ||
+            queue.Find(m.Id) is not { } item || !item.IsTimeout(now)) return false;
+        string contract = budget.Awaiting[m.Id];
+        string proof = Proof(m.Function, item);
+        if (m.ProofHash != ReplayVersion(contract) || contract != Pending + proof && contract != Filtered + proof ||
+            TransportIndex(budget, null, proof) >= 0) return false;
+        // A late owner and explicit replay race on the same contract. Only the
+        // first commit restores the original position, body and retry number.
+        RestoreAttempt(state, key, queue, item, budget);
+        return true;
+    }
+
+    private static void RestoreAttempt(SlimDataState state, string key, IndexedQueue queue, QueueElement item, HttpBudget budget)
+    {
+        budget.Awaiting.Remove(item.Id);
+        state.SetQueue(key, queue.Set(item.WithAttempts(item.RetryQueueElements.RemoveAt(item.NumberOfTries() - 1))));
+    }
 
     private static int TransportIndex(HttpBudget budget, Dictionary<string, int>? transports, string proof) =>
         transports?.GetValueOrDefault(proof, -1) ??
@@ -376,7 +431,7 @@ internal static class HttpAdmissionStore
             {
                 // A late legacy success may still settle the original attempt until it is replaced.
                 // Strict proofs remain binding even after the annotation is removed.
-                if (pending || (awaitingCallback && !running) || (awaitingCallback && m.ProofHash is null && item.NumberOfTries() != 1) ||
+                if (pending || contract == Filtered + expected || (awaitingCallback && !running) || (awaitingCallback && m.ProofHash is null && item.NumberOfTries() != 1) ||
                     m.ProofHash is not null && m.ProofHash != expected) return false;
                 // Legacy attempts have neither a pending proof nor a strict 202.
                 if (awaitingCallback) result.ElementId = item.Id;
@@ -393,8 +448,7 @@ internal static class HttpAdmissionStore
             {
                 // Metric-filtered Local and Default pops carry a transaction proof but no strict slot.
                 if (!pending && DeadLetterStateMachine.IsAwaitingCallback(state, m.Function, m.Id)) return false;
-                budget.Awaiting.Remove(m.Id);
-                state.SetQueue(key, queue.Set(item.WithAttempts(item.RetryQueueElements.RemoveAt(item.NumberOfTries() - 1))));
+                RestoreAttempt(state, key, queue, item, budget);
                 return true;
             }
 

@@ -810,8 +810,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         if (!data.Queue(key).HasExpired(now) || !key.StartsWith("Queue:", StringComparison.Ordinal)) return null;
         string function = key["Queue:".Length..];
         if (!data.KeyValues.ContainsKey(HttpAdmissionStore.Prefix + function) ||
-            data.KeyValues.TryGetValue(DeadLetterKeys.Policy(function), out var policy) &&
-            MemoryPackPayload.Deserialize<DeadLetterPolicy>(policy.Span)?.Enabled == true) return null;
+            HttpAdmissionStore.CaptureEnabled(data, function)) return null;
         return services?.GetService<AdmissionState>()?.Load(function).ReadBudget(data, function)?.Budget ??
             HttpAdmissionStore.Read(data, function);
     }

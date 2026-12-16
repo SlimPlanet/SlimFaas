@@ -28,6 +28,7 @@ internal sealed record TrackedHttpRequest(
     string? DispatchToken = null)
 {
     internal volatile bool OwnershipCancelled;
+    internal bool PreserveOnDemotion { get; init; }
 }
 
 internal readonly record struct CompletedHttpRequest(
@@ -402,7 +403,10 @@ public class SlimQueuesWorker(
                 offloadedStream,
                 requestCancellation,
                 function.Configuration.DefaultAsync.HttpStatusRetries.ToHashSet(),
-                function.Admission?.Strict == true ? message.ProducerToken : null, message.ProducerToken);
+                function.Admission?.Strict == true ? message.ProducerToken : null, message.ProducerToken)
+            {
+                PreserveOnDemotion = selectPod && message.ProducerToken is not null
+            };
             active[message.Id] = tracked;
             _ = ObserveCompletionAsync(responseTask, tracked);
         }
@@ -991,7 +995,7 @@ public class SlimQueuesWorker(
             {
                 // A proof-bound response can still be forwarded after failover.
                 // Keep observing the backend until its own HTTP deadline.
-                if (request.StrictToken is not null) continue;
+                if (request.StrictToken is not null || request.PreserveOnDemotion) continue;
                 logger.LogAsyncDeliveryStage("ownership-cancel-request", request.FunctionName, request.Id,
                     request.TryNumber, request.Generation, request.TargetIp, null);
                 try

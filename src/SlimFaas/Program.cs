@@ -291,8 +291,6 @@ serviceCollectionSlimFaas.AddSingleton<AutoScaler>(sp =>
 serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<AdmissionState>());
 serviceCollectionSlimFaas.AddHostedService<AdmissionWorker>();
 serviceCollectionSlimFaas.AddSingleton<HttpAdmission>();
-serviceCollectionSlimFaas.AddHostedService(sp => sp.GetRequiredService<HttpAdmission>());
-serviceCollectionSlimFaas.AddHostedService<SlimQueuesWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimScheduleJobsWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimJobsWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimJobsConfigurationWorker>();
@@ -599,6 +597,11 @@ serviceCollectionSlimFaas.AddHostedService(sp =>
 
 builder.Configuration.AddInMemoryCollection(slimDataConfiguration!);
 builder.Host.JoinCluster();
+
+// Hosted services stop in reverse order. Drain delivery outcomes and releases
+// while the ordered publisher and Raft transport are still available.
+serviceCollectionSlimFaas.AddHostedService(sp => sp.GetRequiredService<HttpAdmission>());
+serviceCollectionSlimFaas.AddHostedService<SlimQueuesWorker>();
 
 Uri uri = new(publicEndPoint);
 var slimfaasPorts = serviceProviderStarter.GetRequiredService<ISlimFaasPorts>();

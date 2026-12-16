@@ -133,6 +133,40 @@ public static class DeadLetterKeys
     }
 }
 
+// Scoped to one staged run. Only protected timeouts remain in the index
+// behind the cursor. A late outcome can unprotect one of them mid-run.
+internal sealed class CompletionSweep
+{
+    private long _through = long.MinValue;
+    private PriorityQueue<string, long>? _released;
+    internal int Visits { get; private set; }
+
+    internal void Released(QueueElement item)
+    {
+        long deadline = item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks;
+        if (deadline <= _through) (_released ??= new()).Enqueue(item.Id, deadline);
+    }
+
+    internal IEnumerable<QueueElement> Expired(IndexedQueue queue, long now)
+    {
+        while (_released is not null && _released.TryPeek(out var id, out long deadline) && deadline <= now)
+        {
+            _released.Dequeue();
+            if (queue.Find(id) is { } item && item.IsTimeout(now))
+            {
+                Visits++;
+                yield return item;
+            }
+        }
+        foreach (var item in queue.ExpiredSince(_through, now))
+        {
+            Visits++;
+            yield return item;
+        }
+        _through = Math.Max(_through, now);
+    }
+}
+
 internal static class DeadLetterStateMachine
 {
     private static T? Read<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(SlimDataState state, string key) where T : class, IMemoryPackable<T> =>
@@ -341,7 +375,9 @@ internal static class DeadLetterStateMachine
         var budget = stagedBudget ?? (queue.HasExpired(now)
             ? HttpAdmissionStore.Read(state.CapturePayload(), function) : null);
         bool changed = false;
-        foreach (var original in queue.Expired(now).Concat(queue.Finished))
+        var expired = !policy.Enabled && stagedBudget?.Sweep is { } sweep
+            ? sweep.Expired(queue, now) : queue.Expired(now);
+        foreach (var original in expired.Concat(queue.Finished))
         {
             if (!policy.Enabled && HttpAdmissionStore.PendingReturn(budget, original.Id)) continue;
             // Only a transition of this attempt can close its contract. The
