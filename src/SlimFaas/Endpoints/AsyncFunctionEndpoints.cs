@@ -271,8 +271,10 @@ public static class AsyncFunctionEndpoints
         {
             string? token = context.Request.Headers.TryGetValue("SlimFaas-Producer-Token", out var value)
                 ? value.ToString() : null;
+            // The backend has reported an outcome. Losing its HTTP acknowledgement
+            // must not cancel the durable settlement.
             var result = await admission.CompleteAsync(function.Deployment, elementId, statusCode, token,
-                function.Admission?.Strict == true ? "Callback" : "LegacyCallback");
+                function.Admission?.Strict == true ? "Callback" : "LegacyCallback", shutdown: CancellationToken.None);
             return result.Applied ? Results.Ok() : Results.Conflict();
         }
 

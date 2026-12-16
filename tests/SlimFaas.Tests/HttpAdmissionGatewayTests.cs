@@ -1385,7 +1385,10 @@ public sealed class HttpAdmissionGatewayTests
         {
             var context = new DefaultHttpContext { RequestServices = services };
             if (token is not null) context.Request.Headers["SlimFaas-Producer-Token"] = token;
-            var result = await AsyncFunctionEndpoints.HandleAsyncCallback("worker", original.Id, token is null && exit == "error" ? "error" : "success", context,
+            bool lostAcknowledgement = token is null && exit == "error";
+            if (lostAcknowledgement) context.RequestAborted = new CancellationToken(canceled: true);
+            var result = await AsyncFunctionEndpoints.HandleAsyncCallback("worker", original.Id,
+                lostAcknowledgement ? "error" : "success", context,
                 NullLogger<AsyncFunction>.Instance, gateway.Replicas.Object, Mock.Of<IJobService>(), gateway.Queue.Object);
             return Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode;
         }

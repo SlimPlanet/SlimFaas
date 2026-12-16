@@ -155,7 +155,7 @@ public class SlimQueuesWorker(
             catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
             try { await _returning.WaitAsync(shutdown.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
-            await ClearLocalTrackingAsync(processingRequests, awaiting202Requests, shutdown.Token).ConfigureAwait(false);
+            await ClearLocalTrackingAsync(processingRequests, awaiting202Requests).ConfigureAwait(false);
             _terminalOffloadCleanup.Writer.TryComplete();
             await cleanupTask.ConfigureAwait(false);
         }
@@ -1012,7 +1012,7 @@ public class SlimQueuesWorker(
 
     private async Task ClearLocalTrackingAsync(
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
-        Dictionary<string, List<Awaiting202Request>> awaiting202Requests, CancellationToken shutdown = default)
+        Dictionary<string, List<Awaiting202Request>> awaiting202Requests)
     {
         _supersedingReservations.Clear();
         if (processingRequests.Values.All(active => active.Count == 0) &&
