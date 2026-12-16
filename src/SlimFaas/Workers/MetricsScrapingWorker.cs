@@ -297,7 +297,8 @@ public class MetricsScrapingWorker(
         internal bool Success;
     }
 
-    private readonly Dictionary<string, AdaptiveTarget> _adaptive = new(StringComparer.Ordinal);
+    private sealed record Consumer(string Name, AdaptiveTarget? Target, ExternalMetricsSource? Source, bool History);
+    private readonly Dictionary<(string Deployment, string Url), AdaptiveTarget> _adaptive = [];
     private readonly Dictionary<string, Task> _running = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Deployment, string Url), long> _historyDue = [];
 
@@ -317,7 +318,7 @@ public class MetricsScrapingWorker(
             _running.Remove(url);
         foreach (var target in due) _historyDue.TryAdd(target, now);
         var candidates = new List<(string Name, string Url, AdaptiveTarget? Target, long Due)>();
-        var live = new HashSet<string>(StringComparer.Ordinal);
+        var live = new HashSet<(string Deployment, string Url)>();
         var peers = admission.CapturePeers();
         foreach (var function in deployments.Functions)
         {
@@ -328,12 +329,13 @@ public class MetricsScrapingWorker(
                 if (pod.Ready != true || pod.IsTerminating) continue;
                 foreach (string url in pod.GetMetricsTargets())
                 {
-                    live.Add(url);
+                    var identity = (function.Deployment, url);
+                    if (!live.Add(identity)) continue;
                     string uid = AdmissionState.Identity(pod);
-                    if (!_adaptive.TryGetValue(url, out var item) || item.Uid != uid || item.Term != term ||
+                    if (!_adaptive.TryGetValue(identity, out var item) || item.Uid != uid || item.Term != term ||
                         item.Policy.MaxConcurrencyQuery != config.Shared.MaxConcurrencyQuery ||
                         item.Policy.ScrapeMs != config.Shared.ScrapeMs || !item.Policy.Rules.SequenceEqual(config.Shared.Rules))
-                        _adaptive[url] = item = new(uid, term, config.Shared);
+                        _adaptive[identity] = item = new(uid, term, config.Shared);
                     if (_running.ContainsKey(url)) continue;
                     int interval = Interval(config.Shared.ScrapeMs, demand, admission.Sample(function.Deployment, uid),
                         admission.Load(function.Deployment).RunningOn(uid));
@@ -344,32 +346,37 @@ public class MetricsScrapingWorker(
                 }
             }
         }
-        foreach (string url in _adaptive.Keys.Where(url => !live.Contains(url)).ToArray()) _adaptive.Remove(url);
+        foreach (var key in _adaptive.Keys.Where(key => !live.Contains(key)).ToArray()) _adaptive.Remove(key);
         foreach (var (pair, deadline) in _historyDue.ToArray())
         {
-            if (live.Contains(pair.Url)) continue;
+            if (live.Contains(pair)) continue;
             if (deployments.FindFunction(pair.Deployment)?.Admission?.Collect == true ||
                 !targets.TryGetValue(pair.Deployment, out var urls) || !urls.Contains(pair.Url))
                 _historyDue.Remove(pair);
             else candidates.Add((pair.Deployment, pair.Url, null, deadline));
         }
-        foreach (var item in candidates.OrderBy(c => c.Due))
+        foreach (var group in candidates.OrderBy(c => c.Due).GroupBy(c => c.Url, StringComparer.Ordinal))
         {
             if (_running.Count >= _metricsScrapingOptions.MaxConcurrentTargets) break;
-            if (_running.ContainsKey(item.Url)) continue;
-            bool history = _historyDue.Remove((item.Name, item.Url));
-            _running[item.Url] = RunAsync(item.Name, item.Url, item.Target, history);
+            if (_running.ContainsKey(group.Key)) continue;
+            var consumers = group.Select(c => new Consumer(c.Name, c.Target, external.GetValueOrDefault(c.Name),
+                _historyDue.Remove((c.Name, c.Url)))).ToArray();
+            _running[group.Key] = RunAsync(group.Key, consumers);
         }
 
-        async Task RunAsync(string name, string url, AdaptiveTarget? target, bool history)
+        async Task RunAsync(string url, Consumer[] consumers)
         {
-            if (target is not null) target.Success = false;
-            await ScrapeTargetAsync(name, url, now / 1000, names, token, external.GetValueOrDefault(name), target, history);
-            if (target is null) return;
-            target.Failures = target.Success ? 0 : Math.Min(5, target.Failures + 1);
-            int interval = target.IntervalMs;
-            int delayMs = target.Success ? interval : Math.Min(target.Policy.ScrapeMs.Idle, interval << target.Failures);
-            target.Due = admission.Now + delayMs - Random.Shared.Next(delayMs / 10 + 1);
+            foreach (var c in consumers)
+                if (c.Target is { } target) target.Success = false;
+            await ScrapeTargetAsync(url, now / 1000, names, consumers, token);
+            foreach (var c in consumers)
+            {
+                if (c.Target is not { } target) continue;
+                target.Failures = target.Success ? 0 : Math.Min(5, target.Failures + 1);
+                int interval = target.IntervalMs;
+                int delayMs = target.Success ? interval : Math.Min(target.Policy.ScrapeMs.Idle, interval << target.Failures);
+                target.Due = admission.Now + delayMs - Random.Shared.Next(delayMs / 10 + 1);
+            }
         }
     }
 
@@ -385,7 +392,7 @@ public class MetricsScrapingWorker(
         await concurrency.WaitAsync(stoppingToken);
         try
         {
-            await ScrapeTargetAsync(deployment, url, timestamp, requestedMetricNames, stoppingToken, source);
+            await ScrapeTargetAsync(url, timestamp, requestedMetricNames, [new(deployment, null, source, true)], stoppingToken);
         }
         finally
         {
@@ -412,19 +419,16 @@ public class MetricsScrapingWorker(
         }
     }
 
-    private async Task ScrapeTargetAsync(
-        string deployment,
-        string url,
-        long timestamp,
-        IReadOnlyCollection<string> requestedMetricNames,
-        CancellationToken stoppingToken,
-        ExternalMetricsSource? source = null,
-        AdaptiveTarget? target = null, bool history = true)
+    private async Task ScrapeTargetAsync(string url, long timestamp, IReadOnlyCollection<string> requestedMetricNames,
+        Consumer[] consumers, CancellationToken stoppingToken)
     {
         void RecordFailure(string reason, ScalerState state)
         {
-            if (source is null) MetricsScrapingTelemetry.RecordFailure(deployment, reason);
-            else _externalSources.Record(source, state, timestamp);
+            foreach (var c in consumers)
+            {
+                if (c.Source is null) MetricsScrapingTelemetry.RecordFailure(c.Name, reason);
+                else _externalSources.Record(c.Source, state, timestamp);
+            }
         }
 
         var started = Stopwatch.GetTimestamp();
@@ -441,11 +445,12 @@ public class MetricsScrapingWorker(
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             using var scrapeTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var timeout = TimeSpan.FromSeconds(_metricsScrapingOptions.RequestTimeoutSeconds);
-            if (target is not null) timeout = TimeSpan.FromMilliseconds(Math.Min(timeout.TotalMilliseconds,
-                Math.Clamp(target.IntervalMs, 200, 1500)));
+            foreach (var consumer in consumers)
+                if (consumer.Target is { } target)
+                    timeout = TimeSpan.FromMilliseconds(Math.Min(timeout.TotalMilliseconds, Math.Clamp(target.IntervalMs, 200, 1500)));
             scrapeTimeout.CancelAfter(timeout);
-            if (source is null && protocols is not null)
-                await ApplyFunctionProtocolAsync(req, replicasService.Deployments.FindFunction(deployment), protocols, scrapeTimeout.Token);
+            if (protocols is not null && consumers.FirstOrDefault(c => c.Source is null) is { } local)
+                await ApplyFunctionProtocolAsync(req, replicasService.Deployments.FindFunction(local.Name), protocols, scrapeTimeout.Token);
             using var resp = await http.SendAsync(
                 req,
                 HttpCompletionOption.ResponseHeadersRead,
@@ -467,19 +472,17 @@ public class MetricsScrapingWorker(
             await using var body = await resp.Content
                 .ReadAsStreamAsync(scrapeTimeout.Token)
                 .ConfigureAwait(false);
-            var parsed = await PrometheusStreamParser.ParseAsync(
-                body,
-                requestedMetricNames,
-                _metricsScrapingOptions,
-                scrapeTimeout.Token,
-                rejectInvalidSamples: source is not null || target is not null);
-            if (target is not null)
+            bool adaptive = consumers.Any(c => c.Target is not null);
+            var invalid = adaptive ? new HashSet<string>(StringComparer.Ordinal) : null;
+            var parsed = await PrometheusStreamParser.ParseAsync(body, requestedMetricNames, _metricsScrapingOptions,
+                scrapeTimeout.Token, rejectInvalidSamples: !adaptive && consumers.Any(c => c.Source is not null),
+                invalidMetrics: invalid);
+            if (adaptive) AdmissionTelemetry.Bytes.Add(parsed.BytesRead);
+            foreach (var c in consumers)
             {
-                AdmissionTelemetry.Bytes.Add(parsed.BytesRead);
-                if (!masterService.IsMaster || target.Term != (cluster?.AuditTrail.Term ?? 0)) return;
-                var sample = target.Evaluator.Evaluate(deployment, target.Uid, target.Term, 0,
-                    admission!.Now, target.IntervalMs, parsed.Status == PrometheusStreamParseStatus.Success
-                        ? parsed.Metrics : new Dictionary<string, double>());
+                if (c.Target is not { } target || !masterService.IsMaster || target.Term != (cluster?.AuditTrail.Term ?? 0)) continue;
+                var sample = target.Evaluator.Evaluate(c.Name, target.Uid, target.Term, 0,
+                    admission!.Now, target.IntervalMs, parsed.Metrics);
                 target.Success = parsed.Status == PrometheusStreamParseStatus.Success;
                 if (admission.PublishLocal(sample)) queues?.Pulse();
             }
@@ -490,30 +493,17 @@ public class MetricsScrapingWorker(
                 return;
             }
 
-            if (source is not null)
+            foreach (var c in consumers)
             {
-                // Do not publish a response received after losing leadership.
-                if (!masterService.IsMaster)
+                if (c.Source is { } source)
+                    PublishExternal(source, targetIdentity, parsed.Metrics, invalid);
+                else
                 {
-                    _externalSources.Reset();
-                    return;
+                    if (c.History && parsed.Metrics.Count > 0)
+                        metricsStore.Add(timestamp, c.Name, targetIdentity, parsed.Metrics);
+                    MetricsScrapingTelemetry.RecordSuccess(c.Name);
                 }
-                if (parsed.Metrics.Count == 0)
-                {
-                    RecordFailure("missing_metric", ScalerState.InvalidMetric);
-                    return;
-                }
-                timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             }
-            if (source is not null && !metricsStore.TryAddComplete(timestamp, deployment, targetIdentity, parsed.Metrics))
-            {
-                RecordFailure("store_capacity", ScalerState.InvalidMetric);
-                return;
-            }
-            if (history && source is null && parsed.Metrics.Count > 0)
-                metricsStore.Add(timestamp, deployment, targetIdentity, parsed.Metrics);
-            if (source is null) MetricsScrapingTelemetry.RecordSuccess(deployment);
-            else _externalSources.Record(source, ScalerState.Valid, timestamp);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
@@ -531,9 +521,29 @@ public class MetricsScrapingWorker(
         }
         finally
         {
-            if (source is null)
-                MetricsScrapingTelemetry.RecordDuration(deployment, Stopwatch.GetElapsedTime(started));
+            foreach (var c in consumers)
+                if (c.Source is null) MetricsScrapingTelemetry.RecordDuration(c.Name, Stopwatch.GetElapsedTime(started));
         }
+    }
+
+    private void PublishExternal(ExternalMetricsSource source, string target, IReadOnlyDictionary<string, double> metrics,
+        HashSet<string>? invalid)
+    {
+        if (!masterService.IsMaster)
+        {
+            _externalSources.Reset();
+            return;
+        }
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (metrics.Count == 0 || invalid is { Count: > 0 } &&
+            replicasService.Deployments.FindFunction(source.Function)?.Scale?.Triggers
+                .Any(t => t.Source == source.Name && PromQlQueryCompiler.Compile(t.Query).ReferencedMetricNames.Any(invalid.Contains)) == true)
+        {
+            _externalSources.Record(source, ScalerState.InvalidMetric, now);
+            return;
+        }
+        bool complete = metricsStore.TryAddComplete(now, source.Identity, target, metrics);
+        _externalSources.Record(source, complete ? ScalerState.Valid : ScalerState.InvalidMetric, now);
     }
 
     private async Task PersistMetricsSnapshotIfDueAsync(CancellationToken stoppingToken)

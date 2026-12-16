@@ -343,6 +343,72 @@ namespace SlimFaas.Tests.Workers
             );
         }
 
+        [Theory]
+        [InlineData("latency NaN", 7, 7)]
+        [InlineData("depth{worker=\"a\"} NaN", 0, 7)]
+        [InlineData("slots{worker=\"a\"} NaN", 0, 0)]
+        public async Task Invalid_families_only_block_the_consumers_that_require_them(string invalid, int sync, int queued)
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0] with { Uid = "A" };
+            a = a with { Pods = [pod], Replicas = 1, NumberParallelRequestPerPod = 10, Admission = new()
+            {
+                Sync = new(AdmissionMode.Strict), Shared = new()
+                {
+                    MaxConcurrencyQuery = "max(slots)", Rules = [new("max(depth)", 5, 1)]
+                }
+            } };
+            var state = new AdmissionState();
+            var store = CreateStore(out var registry, "slots", "depth", "latency");
+            using var http = new HttpClient(new DelegateHttpHandler((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent("slots 7\ndepth 0\n" + invalid + "\n") })));
+            using var worker = NewWorker(new([a], new(1, []), []), http, true, store, registry,
+                scrapingEnabled: false, admission: state);
+            await RunUntilAndStopAsync(worker, () => state.Sample(a.Deployment, "A") is not null, TimeSpan.FromSeconds(5));
+            Assert.Equal(sync, state.Limit(a, pod, false, out _));
+            Assert.Equal(queued, state.Limit(a, pod, true, out _));
+        }
+
+        [Fact]
+        public async Task One_fetch_serves_a_live_pod_and_an_external_trigger_on_a_sleeping_function()
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0] with { Uid = "A" };
+            a = a with { Pods = [pod], Replicas = 1, Admission = new()
+            {
+                Sync = new(AdmissionMode.Local), Shared = new() { MaxConcurrencyQuery = "max(slots)" }
+            } };
+            string url = Assert.Single(pod.GetMetricsTargets());
+            var config = new ScaleConfig
+            {
+                ScaleFromZero = true, ReplicaMax = 10, Sources = [new("jobs", url)],
+                Triggers = [new(Query: "max(backlog)", Threshold: 10, Source: "jobs")]
+            };
+            var b = new DeploymentInformation("sleeping", "ns", [], new(), 0, Scale: config);
+            var health = new ExternalMetricsSourceStore();
+            var source = ExternalMetricsSource.Resolve("ns", b.Deployment, config, "jobs")!;
+            int reads = 0;
+            using var http = new HttpClient(new DelegateHttpHandler((_, _) =>
+            {
+                Interlocked.Increment(ref reads);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent("slots 7\nbacklog 20\n") });
+            }));
+            var state = new AdmissionState();
+            var store = CreateStore(out var registry, "slots", "backlog");
+            using var worker = NewWorker(new([a, b], new(1, []), []), http, true, store, registry,
+                externalSources: health, scrapingEnabled: false, admission: state);
+            await RunUntilAndStopAsync(worker, () => health.Get(source.Identity).State == ScalerState.Valid &&
+                state.Sample(a.Deployment, "A")?.Capacity == 7, TimeSpan.FromSeconds(5));
+            Assert.Equal(1, reads);
+            var engine = new AutoScaler(new PrometheusScalerProvider(new PromQlMiniEvaluator(store), health),
+                new InMemoryAutoScalerStore());
+            long time = health.Get(source.Identity).LastSuccess;
+            var evaluation = await engine.EvaluateAsync(b, time, externalOnly: true);
+            Assert.True(engine.ComputeDesiredReplicas(b, time, evaluation) > 0);
+        }
+
         [Fact]
         public async Task Admission_pressure_keeps_the_shared_queue_and_regular_autoscaler_targets_due()
         {

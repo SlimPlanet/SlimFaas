@@ -364,6 +364,63 @@ public sealed class AdmissionTests
         Assert.Equal(2, page.Cursor);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_high_series_beyond_the_history_default_always_blocks_the_pod(bool highFirst)
+    {
+        var policy = new SharedAdmission { Rules = [new("max(depth)", 5, 1)] };
+        var metrics = new Dictionary<string, double>();
+        if (highFirst) metrics["depth{pod=\"busy\"}"] = 9;
+        for (int i = 0; i < 10000; i++) metrics[$"depth{{pod=\"{i}\"}}"] = 0;
+        if (!highFirst) metrics["depth{pod=\"busy\"}"] = 9;
+        var sample = new PodEvaluator(policy).Evaluate("worker", "A", 1, 1, 10000, 250, metrics);
+        Assert.False(sample.Eligible);
+    }
+
+    [Fact]
+    public void Expired_peer_allows_a_lower_clock_reset_and_fences_displaced_sessions()
+    {
+        var clock = new Clock();
+        var state = new AdmissionState(clock);
+        var original = new AdmissionReport("gateway", new() { ["function"] = new(0, 3) }, 1, 0, 100, 1, clock.Now, true);
+        Assert.Equal(1, state.Exchange(original, 1).Ack);
+        var restart = original with { Incarnation = 99, Demand = new() { ["function"] = new(0, 1) } };
+        Assert.Equal(0, state.Exchange(restart, 1).Ack);
+        clock.Now += 3001;
+        Assert.Equal(0, state.Exchange(restart with { ObservedMs = clock.Now, Reset = false }, 1).Ack);
+        Assert.Equal(1, state.Exchange(restart with { ObservedMs = clock.Now }, 1).Ack);
+        foreach (bool reset in new[] { true, false })
+            Assert.Equal(0, state.Exchange(original with { Sequence = 2, Reset = reset, ObservedMs = clock.Now }, 1).Ack);
+        Assert.Equal(1, state.Demand("function").Executing);
+        Assert.False(state.Incomplete);
+    }
+
+    [Fact]
+    public void Busy_first_page_cannot_starve_the_last_function_or_its_zero()
+    {
+        var state = new AdmissionState();
+        var leader = new AdmissionState();
+        var reporter = new AdmissionReporter();
+        var history = new HistoryHttpMemoryService();
+        for (int i = 0; i <= AdmissionReport.Limit; i++) state.Load($"f-{i}").StartDefault();
+        var first = reporter.Next(state, history, "gateway", 1);
+        Assert.True(first.More);
+        reporter.Accept(first, leader.Exchange(first, 1));
+        string tail = state.Loads.Single(f => !first.Demand.ContainsKey(f.Key)).Key;
+        for (int i = 0; i < 4; i++)
+        {
+            foreach (var name in first.Demand.Keys) history.SetTickLastCall(name, DateTime.UtcNow.Ticks + i);
+            var page = reporter.Next(state, history, "gateway", 1);
+            reporter.Accept(page, leader.Exchange(page, 1));
+            if (i != 0) continue;
+            Assert.False(page.More);
+            Assert.Equal(1, leader.Demand(tail).Executing);
+            state.Load(tail).Finish("");
+        }
+        Assert.Equal(0, leader.Demand(tail).Total);
+    }
+
     [Fact]
     public void A_slow_peer_receives_bounded_pages_and_old_incarnations_cannot_overwrite_a_restart()
     {

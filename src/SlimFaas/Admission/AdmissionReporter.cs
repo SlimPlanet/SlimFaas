@@ -1,10 +1,11 @@
 namespace SlimFaas;
 
-// A single in-flight exchange per follower. Recompute absolute values after
-// every acknowledgement so a slow leader cannot accumulate an event backlog.
+// One in-flight page per follower. Finish one finite set of absolute changes
+// before recomputing deltas, so hot functions cannot starve the tail.
 internal sealed class AdmissionReporter
 {
     private readonly Dictionary<string, HttpDemand> _sent = new(StringComparer.Ordinal);
+    private readonly Queue<KeyValuePair<string, HttpDemand>> _pending = new();
     private readonly long _incarnation = DateTime.UtcNow.Ticks;
     private long _sequence;
     private long _cursor;
@@ -15,37 +16,36 @@ internal sealed class AdmissionReporter
     {
         _cursor = 0;
         _reconcileAt = 0;
+        _pending.Clear();
         _sent.Clear();
     }
 
     internal AdmissionReport Next(AdmissionState state, HistoryHttpMemoryService history, string node, long term)
     {
         long now = state.Now;
-        bool reset = now >= _reconcileAt;
+        bool reset = _pending.Count == 0 && now >= _reconcileAt;
         if (reset)
         {
             _sent.Clear();
             _cursor = 0;
             _reconcileAt = now + 10000;
         }
-        var changes = new Dictionary<string, HttpDemand>(StringComparer.Ordinal);
-        bool more = false;
-        foreach (var (function, load) in state.Loads)
+        if (_pending.Count == 0)
         {
-            var value = load.Snapshot();
-            long ticks = history.GetTicksLastCall(function);
-            if (ticks > state.Clock.GetUtcNow().Ticks - 3 * TimeSpan.TicksPerSecond)
-                value = value with { RecentTicks = ticks };
-            if (_sent.TryGetValue(function, out var sent) ? value == sent : value.Total == 0 && value.RecentTicks == 0)
-                continue;
-            if (changes.Count == AdmissionReport.Limit)
+            long recent = state.Clock.GetUtcNow().Ticks - 3 * TimeSpan.TicksPerSecond;
+            foreach (var (function, load) in state.Loads)
             {
-                more = true;
-                break;
+                var value = load.Snapshot();
+                long ticks = history.GetTicksLastCall(function);
+                if (ticks > recent) value = value with { RecentTicks = ticks };
+                if (_sent.TryGetValue(function, out var sent) ? value != sent : value.Total != 0 || value.RecentTicks != 0)
+                    _pending.Enqueue(new(function, value));
             }
-            changes.Add(function, value);
         }
-        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, more);
+        var changes = new Dictionary<string, HttpDemand>(Math.Min(AdmissionReport.Limit, _pending.Count), StringComparer.Ordinal);
+        while (changes.Count < AdmissionReport.Limit && _pending.TryDequeue(out var pair))
+            changes.Add(pair.Key, pair.Value);
+        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, _pending.Count > 0);
     }
 
     internal int Accept(AdmissionReport sent, AdmissionSnapshot received)

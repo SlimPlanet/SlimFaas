@@ -48,7 +48,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
 {
     private readonly ConcurrentDictionary<string, FunctionLoad> _loads = new(StringComparer.Ordinal);
     private sealed record Peer(long Term, long Incarnation, long Sequence, long Seen, bool Complete,
-        ImmutableDictionary<string, HttpDemand> Values);
+        ImmutableDictionary<string, HttpDemand> Values, ImmutableHashSet<long> Retired);
 
     private readonly ConcurrentDictionary<string, Peer> _peers = new(StringComparer.Ordinal);
     private string[] _expected = [];
@@ -120,10 +120,24 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             if (term != _term) _retained = null;
             _term = term;
             _peers.TryGetValue(report.Node, out var previous);
-            if (previous is not null && previous.Term == term &&
-                (previous.Incarnation > report.Incarnation ||
-                 previous.Incarnation == report.Incarnation && previous.Sequence >= report.Sequence))
-                return Reset();
+            var retired = ImmutableHashSet<long>.Empty;
+            if (previous is not null && previous.Term == term)
+            {
+                retired = previous.Retired;
+                if (previous.Incarnation == report.Incarnation)
+                {
+                    if (previous.Sequence >= report.Sequence) return Reset();
+                }
+                else
+                {
+                    // Startup ticks can move backwards. A fresh reset can take over
+                    // an expired peer, but no frame can revive a displaced session.
+                    if (!report.Reset || retired.Contains(report.Incarnation) ||
+                        previous.Incarnation > report.Incarnation && now - previous.Seen < LifetimeMs)
+                        return Reset();
+                    retired = retired.Add(previous.Incarnation);
+                }
+            }
             if (!report.Reset && (previous is null || previous.Term != term ||
                 report.Incarnation != previous.Incarnation || report.Sequence != previous.Sequence + 1 ||
                 now - previous.Seen >= LifetimeMs))
@@ -135,7 +149,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             foreach (var (name, value) in report.Demand)
                 values = value.Total == 0 && value.RecentTicks == 0 ? values.Remove(name) : values.SetItem(name, value);
             _peers[report.Node] = new(term, report.Incarnation, report.Sequence,
-                Math.Min(now, report.ObservedMs), !report.More, values);
+                Math.Min(now, report.ObservedMs), !report.More, values, retired);
 
             long cursor = report.Cursor;
             if (_ordered.Count == 0 || cursor >= _sequence) return new(term, cursor, [], report.Sequence);
@@ -364,7 +378,8 @@ internal sealed class PodEvaluator
         // A missing series must never be supplied by an earlier scrape.
         // Label sets can change twice within one second. A second-resolution
         // history would retain disappeared series for the rest of that second.
-        var store = new InMemoryMetricsStore(_registry, maxPointsPerSeries: 1);
+        // The parser already bounded this scrape. Do not truncate a valid selection at the history default.
+        var store = new InMemoryMetricsStore(_registry, maxSeries: Math.Max(1, metrics.Count), maxPointsPerSeries: 1);
         store.Add(seconds, function, uid, metrics);
         var evaluator = new PromQlMiniEvaluator(store);
         double? Value(CompiledPromQlQuery query)

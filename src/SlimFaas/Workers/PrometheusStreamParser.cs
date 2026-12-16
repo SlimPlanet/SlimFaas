@@ -29,7 +29,7 @@ internal static class PrometheusStreamParser
         IReadOnlyCollection<string> requestedMetricNames,
         MetricsScrapingOptions options,
         CancellationToken cancellationToken,
-        bool rejectInvalidSamples = false)
+        bool rejectInvalidSamples = false, HashSet<string>? invalidMetrics = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(requestedMetricNames);
@@ -90,7 +90,7 @@ internal static class PrometheusStreamParser
                             lineBuffer.AsSpan(0, lengthWithoutCarriageReturn),
                             requestedMetricNames,
                             metrics,
-                            options.MaxSelectedSeriesPerTarget, rejectInvalidSamples, ref invalidSample))
+                            options.MaxSelectedSeriesPerTarget, rejectInvalidSamples, ref invalidSample, invalidMetrics))
                     {
                         return Rejected(invalidSample ? PrometheusStreamParseStatus.InvalidSample : PrometheusStreamParseStatus.TooManySeries, metrics, bytesRead, linesRead);
                     }
@@ -108,12 +108,21 @@ internal static class PrometheusStreamParser
                         lineBuffer.AsSpan(0, lengthWithoutCarriageReturn),
                         requestedMetricNames,
                         metrics,
-                        options.MaxSelectedSeriesPerTarget, rejectInvalidSamples, ref invalidSample))
+                        options.MaxSelectedSeriesPerTarget, rejectInvalidSamples, ref invalidSample, invalidMetrics))
                 {
                     return Rejected(invalidSample ? PrometheusStreamParseStatus.InvalidSample : PrometheusStreamParseStatus.TooManySeries, metrics, bytesRead, linesRead);
                 }
             }
 
+            if (invalidMetrics is { Count: > 0 })
+            {
+                // A partially valid family could change max/sum. Drop all its series for this scrape.
+                foreach (string key in metrics.Keys.ToArray())
+                {
+                    int brace = key.IndexOf('{', StringComparison.Ordinal);
+                    if (invalidMetrics.Contains(brace < 0 ? key : key[..brace])) metrics.Remove(key);
+                }
+            }
             return new(PrometheusStreamParseStatus.Success, metrics, bytesRead, linesRead);
         }
         finally
@@ -141,7 +150,7 @@ internal static class PrometheusStreamParser
         ReadOnlySpan<byte> line,
         IReadOnlyCollection<string> requestedMetricNames,
         Dictionary<string, double> metrics,
-        int maxSelectedSeries, bool rejectInvalidSamples, ref bool invalidSample)
+        int maxSelectedSeries, bool rejectInvalidSamples, ref bool invalidSample, HashSet<string>? invalidMetrics)
     {
         var index = SkipWhitespace(line, 0);
         if (index >= line.Length || line[index] == (byte)'#' || !IsMetricNameStart(line[index]))
@@ -161,26 +170,26 @@ internal static class PrometheusStreamParser
         {
             index = FindLabelSetEnd(line, index);
             if (index < 0)
-                return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample);
+                return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample, invalidMetrics, line[nameStart..nameEnd]);
         }
 
         var keyEnd = index;
         if (index >= line.Length || !IsWhitespace(line[index]))
-            return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample);
+            return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample, invalidMetrics, line[nameStart..nameEnd]);
 
         index = SkipWhitespace(line, index);
         var valueStart = index;
         while (index < line.Length && !IsWhitespace(line[index]))
             index++;
         if (valueStart == index)
-            return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample);
+            return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample, invalidMetrics, line[nameStart..nameEnd]);
 
         var valueBytes = line[valueStart..index];
         if (!Utf8Parser.TryParse(valueBytes, out double value, out var consumed) ||
             consumed != valueBytes.Length ||
             !double.IsFinite(value))
         {
-            return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample);
+            return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample, invalidMetrics, line[nameStart..nameEnd]);
         }
 
         index = SkipWhitespace(line, index);
@@ -190,12 +199,12 @@ internal static class PrometheusStreamParser
             while (index < line.Length && !IsWhitespace(line[index]))
             {
                 if (line[index] is < (byte)'0' or > (byte)'9')
-                    return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample);
+                    return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample, invalidMetrics, line[nameStart..nameEnd]);
                 index++;
             }
 
             if (timestampStart == index || SkipWhitespace(line, index) != line.Length)
-                return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample);
+                return IgnoreInvalidSample(rejectInvalidSamples, ref invalidSample, invalidMetrics, line[nameStart..nameEnd]);
         }
 
         var key = Encoding.UTF8.GetString(line[nameStart..keyEnd]);
@@ -206,8 +215,10 @@ internal static class PrometheusStreamParser
         return true;
     }
 
-    private static bool IgnoreInvalidSample(bool reject, ref bool invalidSample)
+    private static bool IgnoreInvalidSample(bool reject, ref bool invalidSample, HashSet<string>? invalidMetrics,
+        ReadOnlySpan<byte> name)
     {
+        invalidMetrics?.Add(Encoding.UTF8.GetString(name));
         invalidSample |= reject;
         return !reject;
     }
