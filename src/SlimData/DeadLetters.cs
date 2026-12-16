@@ -140,9 +140,6 @@ internal static class DeadLetterStateMachine
 
     private static ImmutableDictionary<string, ReadOnlyMemory<byte>> Get(SlimDataState state, string key) =>
         state.Hashsets.GetValueOrDefault(key) ?? ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty;
-    private static ImmutableArray<QueueElement> Queue(SlimDataState state, string key) =>
-        state.Queues.TryGetValue(key, out var queue) ? queue : [];
-
     private static void Put(SlimDataState state, string key, string field, byte[] value) =>
         state.Hashsets = state.Hashsets.SetItem(key, Get(state, key).SetItem(field, value));
 
@@ -191,8 +188,7 @@ internal static class DeadLetterStateMachine
 
     internal static DeadLetterMutationResult Apply(DeadLetterMutation mutation, SlimDataState state)
     {
-        var snapshot = state.Capture();
-        var staged = new SlimDataState(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        var staged = state.Fork();
         var result = ApplyCore(mutation, staged);
         state.Replace(staged.Capture());
         return result;
@@ -201,22 +197,6 @@ internal static class DeadLetterStateMachine
     internal static bool IsManaged(SlimDataState state, string key) =>
         key.StartsWith("Queue:", StringComparison.Ordinal) &&
         state.KeyValues.ContainsKey(DeadLetterKeys.Policy(key["Queue:".Length..]));
-
-    internal static SlimDataState StageQueue(SlimDataState state, string key)
-    {
-        var snapshot = state.Capture();
-        var queues = snapshot.Queues;
-        if (queues.TryGetValue(key, out var queue))
-            queues = queues.SetItem(key, queue.AsValueEnumerable().Select(Clone).ToImmutableArray());
-        return new(snapshot.Hashsets, snapshot.KeyValues, queues);
-    }
-
-    private static QueueElement Clone(QueueElement original) =>
-        new(original.Value, original.Id, original.InsertTimeStamp, original.HttpTimeoutSeconds,
-            original.TimeoutRetriesSeconds,
-            original.RetryQueueElements.AsValueEnumerable().Select(static attempt => new QueueHttpTryElement(attempt.StartTimeStamp,
-                attempt.IdTransaction, attempt.EndTimeStamp, attempt.HttpCode, attempt.ReservedIp)).ToImmutableArray(),
-            original.HttpStatusRetries);
 
     private static DeadLetterMutationResult ApplyCore(DeadLetterMutation mutation, SlimDataState state)
     {
@@ -233,7 +213,7 @@ internal static class DeadLetterStateMachine
                 Increment(state, function, _ => { });
                 break;
             case DeadLetterAction.AwaitingCallback:
-                if (Queue(state, queueKey).Any(item => item.Id == mutation.ElementId))
+                if (state.Queue(queueKey).Find(mutation.ElementId) is not null)
                 {
                     var active = Active(state, function, mutation.ElementId);
                     active.AwaitingCallback = true;
@@ -249,7 +229,7 @@ internal static class DeadLetterStateMachine
                     Key = queueKey, NowTicks = now,
                     CallbackElements = [new CallbackElement(mutation.ElementId, mutation.HttpStatus)]
                 }, state).AsTask().GetAwaiter().GetResult();
-                if (!Queue(state, queueKey).Any(item => item.Id == mutation.ElementId))
+                if (state.Queue(queueKey).Find(mutation.ElementId) is null)
                     Remove(state, DeadLetterKeys.Active(function), mutation.ElementId);
                 break;
             case DeadLetterAction.Sweep:
@@ -281,8 +261,7 @@ internal static class DeadLetterStateMachine
                     return new() { Status = 409 };
                 var replay = new QueueElement(payload, mutation.NewElementId, now, mutation.RetryTimeoutSeconds,
                     mutation.Retries.ToImmutableArray(), [], mutation.HttpStatusRetries.ToImmutableHashSet());
-                var queue = Queue(state, queueKey);
-                state.Queues = state.Queues.SetItem(queueKey, queue.IsDefault ? [replay] : queue.Add(replay));
+                state.SetQueue(queueKey, state.Queue(queueKey).Set(replay));
                 Put(state, DeadLetterKeys.Active(function), replay.Id, MemoryPackSerializer.Serialize(new DeadLetterActive
                 {
                     ReplayOfDeadLetterId = entry.Id,
@@ -307,7 +286,7 @@ internal static class DeadLetterStateMachine
     {
         if (!IsManaged(state, key))
             return false;
-        var staged = StageQueue(state, key);
+        var staged = state.Fork();
         ApplyCallbacksCore(staged, key, callbacks, now);
         state.Replace(staged.Capture());
         return true;
@@ -316,34 +295,29 @@ internal static class DeadLetterStateMachine
     private static void ApplyCallbacksCore(SlimDataState state, string key, IList<CallbackElement> callbacks, long now)
     {
         string function = key["Queue:".Length..];
-        var queue = Queue(state, key);
-        if (queue.IsDefaultOrEmpty)
-            return;
-        var statuses = callbacks.ToLookup(callback => callback.Identifier, StringComparer.Ordinal);
-        var updated = ImmutableArray.CreateBuilder<QueueElement>(queue.Length);
-        foreach (var original in queue)
+        var queue = state.Queue(key);
+        if (queue.Count == 0) return;
+        foreach (var callback in callbacks)
         {
-            var element = Clone(original);
-            foreach (var callback in statuses[element.Id])
+            var element = queue.Find(callback.Identifier);
+            if (element is null || element.NumberOfTries() == 0 || element.RetryQueueElements[^1].EndTimeStamp != 0)
+                continue;
+            if (callback.HttpCode == 202)
             {
-                if (element.RetryQueueElements.IsDefaultOrEmpty)
-                    continue;
-                var last = element.RetryQueueElements[^1];
-                if (last.EndTimeStamp != 0)
-                    continue;
-                if (callback.HttpCode == 202)
-                {
-                    var active = Active(state, function, element.Id);
-                    active.AwaitingCallback = true;
-                    Put(state, DeadLetterKeys.Active(function), element.Id, MemoryPackSerializer.Serialize(active));
-                    continue;
-                }
-                last.EndTimeStamp = now;
-                last.HttpCode = callback.HttpCode;
+                var active = Active(state, function, element.Id);
+                active.AwaitingCallback = true;
+                Put(state, DeadLetterKeys.Active(function), element.Id, MemoryPackSerializer.Serialize(active));
+                continue;
             }
-            updated.Add(element);
+            var ended = element.End(now, callback.HttpCode);
+            if (callback.HttpCode is >= 200 and < 300 && !ended.IsFinished(now))
+            {
+                queue = queue.Remove(element.Id);
+                Remove(state, DeadLetterKeys.Active(function), element.Id);
+            }
+            else queue = queue.Set(ended);
         }
-        state.Queues = state.Queues.SetItem(key, updated.DrainToImmutable());
+        state.SetQueue(key, queue);
         SweepQueue(state, key, now);
     }
 
@@ -355,20 +329,15 @@ internal static class DeadLetterStateMachine
         var policy = Read<DeadLetterPolicy>(state, DeadLetterKeys.Policy(function));
         if (policy is null)
             return;
-        var queue = Queue(state, key);
-        if (queue.IsDefaultOrEmpty)
-            return;
-        var kept = ImmutableArray.CreateBuilder<QueueElement>(queue.Length);
-        foreach (var original in queue)
+        var queue = state.Queue(key);
+        if (queue.Count == 0) return;
+        foreach (var original in queue.Expired(now).Concat(queue.Finished))
         {
             var element = original;
             var active = Active(state, function, element.Id);
             if (element.IsTimeout(now))
             {
-                element = Clone(element);
-                var timedOutAttempt = element.RetryQueueElements[^1];
-                timedOutAttempt.EndTimeStamp = timedOutAttempt.StartTimeStamp + element.HttpTimeoutTicks;
-                timedOutAttempt.HttpCode = 504;
+                element = element.End(element.GetLastRetryTimeTicks() + element.HttpTimeoutTicks, 504);
                 active.Source = active.AwaitingCallback ? "CallbackTimeout" : "DeliveryTimeout";
                 Put(state, DeadLetterKeys.Active(function), element.Id, MemoryPackSerializer.Serialize(active));
             }
@@ -378,9 +347,10 @@ internal static class DeadLetterStateMachine
                 element.RetryQueueElements[^1].HttpCode != 202;
             if (!success && !element.IsFinished(now))
             {
-                kept.Add(element);
+                queue = queue.Set(element);
                 continue;
             }
+            queue = queue.Remove(element.Id);
             var last = element.RetryQueueElements[^1];
             bool timedOut = active.Source is "DeliveryTimeout" or "CallbackTimeout";
             if (policy.Enabled && !success && last.HttpCode != SlimDataInterpreter.DeleteFromQueueCode)
@@ -414,7 +384,7 @@ internal static class DeadLetterStateMachine
             }
             Remove(state, DeadLetterKeys.Active(function), element.Id);
         }
-        state.Queues = state.Queues.SetItem(key, kept.DrainToImmutable());
+        state.SetQueue(key, queue);
         Prune(state, function, now);
     }
 

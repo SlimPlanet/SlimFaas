@@ -92,9 +92,7 @@ public static class FileAdmissionStore
             return false;
         if (!string.IsNullOrEmpty(entry.QueueKey))
         {
-            if (payload.Queues.TryGetValue(entry.QueueKey, out var queue))
-                foreach (var item in queue)
-                    if (item.Id == entry.ElementId) return true;
+            if (payload.Queue(entry.QueueKey).Find(entry.ElementId) is not null) return true;
             foreach (string owner in DeadLetterKeys.GetPayloadOwnerIds(payload))
                 if (owner == entry.ElementId) return true;
         }
@@ -150,8 +148,7 @@ public static class FileAdmissionStore
         Validate(mutation);
         if (nowTicks <= 0 || nowTicks > DateTime.MaxValue.Ticks)
             throw new InvalidDataException("Invalid file admission leader timestamp.");
-        var snapshot = state.Capture();
-        var staged = new SlimDataState(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        var staged = state.Fork();
         long floor = 0;
         if (staged.KeyValues.TryGetValue(ClockKey, out var clock))
         {
@@ -231,12 +228,11 @@ public static class FileAdmissionStore
                     return Reject("The physical file metadata already exists.", entry);
                 if (mutation.Action == FileAdmissionAction.CommitQueue)
                 {
-                    var queue = state.Queues.GetValueOrDefault(mutation.QueueKey, []);
-                    foreach (var item in queue)
-                        if (item.Id == mutation.ElementId) return Reject("The queue element already exists.", entry);
+                    var queue = state.Queue(mutation.QueueKey);
+                    if (queue.Find(mutation.ElementId) is not null) return Reject("The queue element already exists.", entry);
                     var element = new QueueElement(mutation.Value, mutation.ElementId, now, mutation.RetryTimeoutSeconds,
                         mutation.Retries.ToImmutableArray(), [], mutation.HttpStatusRetries.ToImmutableHashSet());
-                    state.Queues = state.Queues.SetItem(mutation.QueueKey, queue.Add(element));
+                    state.SetQueue(mutation.QueueKey, queue.Set(element));
                     entry.QueueKey = mutation.QueueKey;
                     entry.ElementId = mutation.ElementId;
                 }

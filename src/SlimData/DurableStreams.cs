@@ -280,18 +280,9 @@ public static partial class DurableStreamStore
             total++;
             if (delivery.Replica == replica) perReplica++;
         }
-        if (payload.Queues.TryGetValue("Queue:" + function, out var queue))
-        {
-            foreach (var item in queue)
-            {
-                if (item.RetryQueueElements.Length == 0) continue;
-                var last = item.RetryQueueElements[^1];
-                if (last.EndTimeStamp != 0 || last.StartTimeStamp + item.HttpTimeoutSeconds * TimeSpan.TicksPerSecond <= now)
-                    continue;
-                total++;
-                if (last.ReservedIp == replica) perReplica++;
-            }
-        }
+        var queue = payload.Queue("Queue:" + function);
+        total += queue.Running(now);
+        perReplica += queue.Running(now, replica);
         return (total, perReplica);
     }
 
@@ -337,7 +328,7 @@ public static partial class DurableStreamStore
         Validate(mutation);
         // All indexes, lease changes and the shared ACK become visible in one snapshot.
         var snapshot = state.Capture();
-        var staged = new SlimDataState(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        var staged = state.Fork();
         var result = ApplyCore(mutation, staged);
         var updated = staged.Capture();
         if (updated.Hashsets != snapshot.Hashsets || updated.KeyValues != snapshot.KeyValues)
@@ -637,10 +628,5 @@ public static partial class DurableStreamStore
     }
 
     private static int QueueRunning(SlimDataPayload payload, string function, long now, string? replica = null) =>
-        payload.Queues.TryGetValue("Queue:" + function, out var queue)
-            ? queue.Count(item => item.RetryQueueElements.Length > 0 &&
-                item.RetryQueueElements[^1].EndTimeStamp == 0 &&
-                item.RetryQueueElements[^1].StartTimeStamp + item.HttpTimeoutSeconds * TimeSpan.TicksPerSecond > now &&
-                (replica is null || item.RetryQueueElements[^1].ReservedIp == replica))
-            : 0;
+        payload.Queue("Queue:" + function).Running(now, replica);
 }

@@ -92,7 +92,7 @@ internal static class HttpAdmissionStore
         if (m.Action is HttpAdmissionAction.Dequeue or HttpAdmissionAction.Callback or
             HttpAdmissionAction.Response or HttpAdmissionAction.ReturnUnsent)
         {
-            var staged = DeadLetterStateMachine.StageQueue(state, "Queue:" + m.Function);
+            var staged = state.Fork();
             ApplyCore(m, staged, now, result);
             if (result.Applied) state.Replace(staged.Capture());
         }
@@ -136,15 +136,13 @@ internal static class HttpAdmissionStore
                     operation.ReservedIps = Enumerable.Repeat(pod.Target, operation.Count).ToArray();
                     // Preserve the original retry deadline even when capacity
                     // was unavailable for longer than the entire backoff.
-                    if (!DeadLetterStateMachine.IsManaged(state, operation.Key) &&
-                        state.Queues.TryGetValue(operation.Key, out var queue))
-                        foreach (var item in queue)
-                            if (item.IsTimeout(now))
-                            {
-                                var last = item.RetryQueueElements[^1];
-                                last.EndTimeStamp = last.StartTimeStamp + item.HttpTimeoutTicks;
-                                last.HttpCode = 504;
-                            }
+                    if (!DeadLetterStateMachine.IsManaged(state, operation.Key))
+                    {
+                        var queue = state.Queue(operation.Key);
+                        foreach (var item in queue.Expired(now))
+                            queue = queue.Set(item.End(item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks, 504));
+                        state.SetQueue(operation.Key, queue);
+                    }
                     SlimDataInterpreter.Pop(operation, state, result);
                     if (result.QueueItems is not { Length: > 0 }) return;
                     foreach (var item in result.QueueItems)
@@ -204,9 +202,9 @@ internal static class HttpAdmissionStore
 
         if (budget.Awaiting.Count > 0)
         {
-            var queue = state.Queues.GetValueOrDefault("Queue:" + m.Function);
+            var queue = state.Queue("Queue:" + m.Function);
             foreach (string id in budget.Awaiting.Keys.ToArray())
-                if (queue.IsDefaultOrEmpty || !queue.Any(e => e.Id == id && e.IsRunning(now)))
+                if (queue.Find(id)?.IsRunning(now) != true)
                     budget.Awaiting.Remove(id);
         }
         state.KeyValues = budget.Maximum == 0 && budget.Slots.Count == 0 && budget.Awaiting.Count == 0
@@ -241,10 +239,9 @@ internal static class HttpAdmissionStore
     private static bool Complete(HttpAdmissionMutation m, HttpBudget budget, SlimDataState state, long now)
     {
         string key = "Queue:" + m.Function;
-        if (!state.Queues.TryGetValue(key, out var queue)) return false;
-        foreach (var item in queue)
+        var queue = state.Queue(key);
+        if (queue.Find(m.Id) is { } item && item.IsRunning(now))
         {
-            if (item.Id != m.Id || !item.IsRunning(now)) continue;
             string expected = StreamPublication.HashText(StreamPublication.Token(m.Function, m.Id,
                 item.GetTryNumber(), item.RetryQueueElements[^1].IdTransaction));
             if (m.Action == HttpAdmissionAction.Callback)
@@ -257,7 +254,7 @@ internal static class HttpAdmissionStore
 
             if (m.Action == HttpAdmissionAction.ReturnUnsent)
             {
-                item.RetryQueueElements = item.RetryQueueElements.RemoveAt(item.NumberOfTries() - 1);
+                state.SetQueue(key, queue.Set(item.WithAttempts(item.RetryQueueElements.RemoveAt(item.NumberOfTries() - 1))));
                 return true;
             }
 

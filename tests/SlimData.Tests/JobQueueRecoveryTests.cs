@@ -36,8 +36,10 @@ public sealed class JobQueueRecoveryTests
             NowTicks = expired + policy.TimeoutRetries[0] * TimeSpan.TicksPerSecond + 1,
             IdTransaction = "replacement-2", ReservedIps = []
         }, state);
-        Assert.Equal(2, retained.NumberOfTries());
-        Assert.Equal("replacement-2", retained.RetryQueueElements[^1].IdTransaction);
+        Assert.Single(retained.RetryQueueElements);
+        var retried = Assert.Single(state.Queues["Queue:worker"]);
+        Assert.Equal(2, retried.NumberOfTries());
+        Assert.Equal("replacement-2", retried.RetryQueueElements[^1].IdTransaction);
     }
 
     [Fact]
@@ -75,6 +77,7 @@ public sealed class JobQueueRecoveryTests
             IdTransaction = "replacement-2", ReservedIps = []
         }, state);
         Assert.Equal("replacement-2", Assert.Single(state.Queues["Job:task"]).RetryQueueElements[^1].IdTransaction);
-        Assert.Equal(2, retained.NumberOfTries());
+        Assert.Single(retained.RetryQueueElements);
+        Assert.Equal(2, Assert.Single(state.Queues["Job:task"]).NumberOfTries());
     }
 }

@@ -173,8 +173,8 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
             snapshot.KeyValues.Count,
             snapshot.Hashsets.Count,
             snapshot.Hashsets.Values.AsValueEnumerable().Sum(static hashset => hashset.Count),
-            snapshot.Queues.Count,
-            snapshot.Queues.Values.AsValueEnumerable().Sum(static queue => queue.Length),
+            snapshot.Indexes.Count,
+            snapshot.Indexes.Values.AsValueEnumerable().Sum(static queue => queue.Count),
             snapshot.PayloadBytes);
     }
 
@@ -482,7 +482,7 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
         {
             if (_logger?.IsEnabled(LogLevel.Information) == true)
             {
-                _logger?.LogPersistingSlimDataSnapshotKeyValuesHashsetsQueues(snapshot.KeyValues.Count, snapshot.Hashsets.Count, snapshot.Queues.Count, payloadBytes, GC.GetTotalMemory(forceFullCollection: false));
+                _logger?.LogPersistingSlimDataSnapshotKeyValuesHashsetsQueues(snapshot.KeyValues.Count, snapshot.Hashsets.Count, snapshot.Indexes.Count, payloadBytes, GC.GetTotalMemory(forceFullCollection: false));
             }
         }
 

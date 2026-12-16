@@ -718,8 +718,8 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
-        if (!data.Queues.TryGetValue(key, out var value) ||
-            value.IsDefaultOrEmpty ||
+        var value = data.Queue(key).Items.ToImmutableArray();
+        if (value.IsDefaultOrEmpty ||
             countTypes.Count == 0)
         {
             return [];
@@ -755,14 +755,13 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
-        if (!data.Queues.TryGetValue(key, out var value) ||
-            value.IsDefaultOrEmpty ||
-            countTypes.Count == 0)
-        {
-            return 0;
-        }
-
-        return CountQueueElements(value, countTypes, maximum, DateTime.UtcNow.Ticks);
+        var queue = data.Queue(key);
+        if (queue.Count == 0 || countTypes.Count == 0) return 0;
+        long now = DateTime.UtcNow.Ticks;
+        var (available, waiting) = queue.Counts(now);
+        return (countTypes.Contains(CountType.Available) ? Math.Clamp(maximum, 0, available) : 0) +
+            (countTypes.Contains(CountType.Running) ? queue.Running(now) : 0) +
+            (countTypes.Contains(CountType.WaitingForRetry) ? waiting : 0);
     }
 
     internal static long CountQueueElements(
@@ -804,9 +803,14 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
-        if (!data.Queues.TryGetValue(key, out var queue) || queue.IsDefaultOrEmpty)
-            return QueueDispatchState.Empty;
-        return BuildQueueDispatchState(queue, DateTime.UtcNow.Ticks);
+        var queue = data.Queue(key);
+        if (queue.Count == 0) return QueueDispatchState.Empty;
+        long now = DateTime.UtcNow.Ticks;
+        var (available, waiting) = queue.Counts(now);
+        List<QueueRunningReservation> reservations = [];
+        foreach (var item in queue.Active)
+            if (item.IsRunning(now)) reservations.Add(new(item.Id, item.GetLastReservedIp()));
+        return new(available, reservations.Count, waiting, reservations);
     }
 
     internal static QueueDispatchState BuildQueueDispatchState(

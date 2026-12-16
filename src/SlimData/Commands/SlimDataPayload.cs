@@ -7,7 +7,14 @@ public record struct SlimDataPayload
 {
     public ImmutableDictionary<string, ReadOnlyMemory<byte>> KeyValues { get; set; }
     
-    public ImmutableDictionary<string, ImmutableArray<QueueElement>> Queues { get; set; }
+    internal ImmutableDictionary<string, IndexedQueue>? Indexes { get; set; }
+    internal readonly IndexedQueue Queue(string key) => Indexes?.GetValueOrDefault(key) ?? IndexedQueue.Empty;
+
+    public ImmutableDictionary<string, ImmutableArray<QueueElement>> Queues
+    {
+        readonly get => IndexedQueue.Export(Indexes ?? ImmutableDictionary<string, IndexedQueue>.Empty);
+        set => Indexes = IndexedQueue.Restore(value);
+    }
     public ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> Hashsets { get; set; }
     
 }

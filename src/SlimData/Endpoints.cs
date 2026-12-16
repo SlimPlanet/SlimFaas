@@ -442,10 +442,10 @@ public static class Endpoints
         {
             try
             {
-                var queues = supplier.Invoke().Queues;
-                if (queues.TryGetValue(key, out var queue))
+                var queue = supplier.Invoke().Queue(key);
+                if (queue.Count > 0)
                 {
-                    foreach (var qe in queue.GetQueueRunningElement(nowTicks))
+                    foreach (var qe in queue.Active.Where(item => item.IsRunning(nowTicks)))
                     {
                         var last = qe.RetryQueueElements[^1];
                         if (last.IdTransaction != transactionId) continue;
