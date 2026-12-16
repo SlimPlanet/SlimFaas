@@ -190,7 +190,8 @@ public sealed class FeatureEvidenceTests
         {
             await File.WriteAllTextAsync(Path.Combine(directory, "admission.json"), JsonSerializer.Serialize(new
             {
-                Scenario = "mixed", Failures = 0, Concurrency = 16, RequestsPerSecond = 123, P99Ms = 31,
+                Scenario = "mixed", Failures = 0, Concurrency = 16, RequestsPerSecond = 123, P95Ms = 19, P99Ms = 31,
+                TtfbP99Ms = 12.5, WaitP95UpperMs = 4, WaitP99UpperMs = 8,
                 Resources = new { CpuMillisecondsPerMessage = 1, CpuSeconds = 2, PeakWorkingSetBytes = 1048576 },
                 Integrity = integrity
             }));
@@ -199,7 +200,18 @@ public sealed class FeatureEvidenceTests
             using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
             var row = report.RootElement.GetProperty("Rows")[0];
             Assert.Equal(verdict, row.GetProperty("Verdict").GetString());
+            Assert.Equal(19, row.GetProperty("P95Milliseconds").GetDouble());
             Assert.Equal(31, row.GetProperty("P99Milliseconds").GetDouble());
+            Assert.Equal(12.5, row.GetProperty("TtfbP99Milliseconds").GetDouble());
+            Assert.Equal(4, row.GetProperty("WaitP95UpperMilliseconds").GetDouble());
+            Assert.Equal(8, row.GetProperty("WaitP99UpperMilliseconds").GetDouble());
+            string[] csv = await File.ReadAllLinesAsync(Path.ChangeExtension(output, ".csv"));
+            Assert.EndsWith(",ttfb_p99_ms,wait_p95_upper_ms,wait_p99_upper_ms", csv[0]);
+            Assert.Contains("\"19\",\"31\"", csv[1]);
+            Assert.EndsWith("\"12.5\",\"4\",\"8\"", csv[1]);
+            string markdown = await File.ReadAllTextAsync(output);
+            Assert.Contains("| 19 | 31 |", markdown);
+            Assert.Contains("| 12.5 | 4 | 8 |", markdown);
             Assert.Equal(JsonValueKind.Null, row.GetProperty("DeliveredPerSecond").ValueKind);
         }
         finally { Directory.Delete(directory, recursive: true); }
