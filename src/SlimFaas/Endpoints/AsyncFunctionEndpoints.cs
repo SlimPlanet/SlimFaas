@@ -204,7 +204,7 @@ public static class AsyncFunctionEndpoints
         return Results.Accepted();
     }
 
-    private static async Task<IResult> HandleAsyncCallback(
+    internal static async Task<IResult> HandleAsyncCallback(
         string functionName,
         string elementId,
         string status,

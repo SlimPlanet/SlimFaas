@@ -13,6 +13,11 @@ internal sealed class IndexedQueue
     private ImmutableSortedSet<long> _active = [];
     private ImmutableSortedSet<long> _finished = [];
     private ImmutableSortedSet<(long At, long Ordinal)> _timeouts = [];
+    // When no returns are protected, share the original timeout tree.
+    private ImmutableSortedSet<(long At, long Ordinal)>? _sweepable;
+    private ImmutableSortedSet<(long At, string Id)> _protected = ImmutableSortedSet.Create<(long At, string Id)>(
+        Comparer<(long At, string Id)>.Create(static (x, y) => x.At == y.At
+            ? string.CompareOrdinal(x.Id, y.Id) : x.At.CompareTo(y.At)));
     private ImmutableSortedSet<(long At, long Ordinal)> _retries = [];
     private ImmutableDictionary<string, int> _transactions = ImmutableDictionary<string, int>.Empty;
     private ImmutableDictionary<string, int> _pods = ImmutableDictionary<string, int>.Empty;
@@ -24,23 +29,51 @@ internal sealed class IndexedQueue
     internal IEnumerable<QueueElement> Active => _active.Select(i => _items[i]);
     internal IEnumerable<QueueElement> Finished => _finished.Select(i => _items[i]);
     internal bool HasExpired(long now) => !_timeouts.IsEmpty && _timeouts.Min.At <= now;
-    internal IEnumerable<QueueElement> Expired(long now)
+    internal IEnumerable<QueueElement> Expired(long now, bool includeProtected = true)
     {
-        foreach (var (at, i) in _timeouts)
+        foreach (var (at, i) in includeProtected ? _timeouts : _sweepable ?? _timeouts)
         {
             if (at > now) yield break;
             yield return _items[i];
         }
     }
 
-    // A contiguous completion run never inserts new attempts. Seek past
-    // deadlines already inspected, including ties on protected siblings.
-    internal IEnumerable<QueueElement> ExpiredSince(long after, long now)
+    internal IndexedQueue Protect(string id)
     {
-        if (now <= after || !HasExpired(now) || _timeouts.Max.At <= after) yield break;
-        int index = _timeouts.IndexOf((after, long.MaxValue));
-        for (int i = index < 0 ? ~index : index + 1; i < _timeouts.Count && _timeouts[i].At <= now; i++)
-            yield return _items[_timeouts[i].Ordinal];
+        long i = _ids[id];
+        var item = _items[i];
+        long deadline = item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks;
+        var copy = (IndexedQueue)MemberwiseClone();
+        copy._protected = _protected.Add((deadline, id));
+        copy._sweepable = (_sweepable ?? _timeouts).Remove((deadline, i));
+        return copy;
+    }
+
+    internal IndexedQueue Release(QueueElement item)
+    {
+        long deadline = item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks;
+        if (!_protected.Contains((deadline, item.Id))) return this;
+        var copy = (IndexedQueue)MemberwiseClone();
+        copy._protected = _protected.Remove((deadline, item.Id));
+        copy._sweepable = copy._protected.IsEmpty ? null : _sweepable!.Add((deadline, _ids[item.Id]));
+        return copy;
+    }
+
+    internal int QuarantinedCount(long now)
+    {
+        if (_protected.IsEmpty || now < _protected.Min.At) return 0;
+        if (now >= _protected.Max.At) return _protected.Count;
+        int index = _protected.IndexOf((now + 1, ""));
+        return index < 0 ? ~index : index;
+    }
+
+    internal IEnumerable<QueueElement> Quarantined(long now, (long At, string Id)? after, int limit)
+    {
+        int end = QuarantinedCount(now);
+        int index = after is { } cursor ? _protected.IndexOf(cursor) : -1;
+        int start = index < 0 ? ~index : index + 1;
+        for (int i = start; i < end && i - start < limit; i++)
+            yield return Find(_protected[i].Id)!;
     }
 
     // A removed cursor resumes at the insertion point. Ordinals disambiguate equal deadlines.
@@ -166,6 +199,11 @@ internal sealed class IndexedQueue
             _active = add ? _active.Add(i) : _active.Remove(i);
             var timeout = (last.StartTimeStamp + item.HttpTimeoutTicks, i);
             _timeouts = add ? _timeouts.Add(timeout) : _timeouts.Remove(timeout);
+            if (_sweepable is not null)
+            {
+                if (!add) _protected = _protected.Remove((timeout.Item1, item.Id));
+                _sweepable = _protected.IsEmpty ? null : add ? _sweepable.Add(timeout) : _sweepable.Remove(timeout);
+            }
         }
         else if (item.IsFinished(last.EndTimeStamp))
             _finished = add ? _finished.Add(i) : _finished.Remove(i);
@@ -186,8 +224,20 @@ internal sealed class IndexedQueue
     }
 
     internal static ImmutableDictionary<string, IndexedQueue> Restore(
-        ImmutableDictionary<string, ImmutableArray<QueueElement>> queues) =>
-        queues.ToImmutableDictionary(p => p.Key, p => Restore(p.Value), queues.KeyComparer);
+        ImmutableDictionary<string, ImmutableArray<QueueElement>> queues,
+        ImmutableDictionary<string, ReadOnlyMemory<byte>>? values) =>
+        queues.ToImmutableDictionary(p => p.Key, p =>
+        {
+            var queue = Restore(p.Value);
+            if (values is not null && p.Key.StartsWith("Queue:", StringComparison.Ordinal) &&
+                values.TryGetValue(HttpAdmissionStore.Prefix + p.Key["Queue:".Length..], out var bytes))
+            {
+                var budget = MemoryPackPayload.Deserialize<HttpBudget>(bytes.Span);
+                foreach (var item in queue.Active)
+                    if (HttpAdmissionStore.PendingReturn(budget, item.Id)) queue = queue.Protect(item.Id);
+            }
+            return queue;
+        }, queues.KeyComparer);
 
     internal static ImmutableDictionary<string, ImmutableArray<QueueElement>> Export(
         ImmutableDictionary<string, IndexedQueue> queues) =>

@@ -20,7 +20,7 @@ internal sealed class SlimDataStateSnapshot(
         ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> hashsets,
         ImmutableDictionary<string, ReadOnlyMemory<byte>> keyValues,
         ImmutableDictionary<string, ImmutableArray<QueueElement>> queues)
-        : this(hashsets, keyValues, IndexedQueue.Restore(queues)) { }
+        : this(hashsets, keyValues, IndexedQueue.Restore(queues, keyValues)) { }
 
     internal static readonly SlimDataStateSnapshot Empty = new(
         ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
@@ -224,13 +224,14 @@ public static class SlimDataInterpreter
             var budget = strictBudget ?? (streamFunction is null ? null :
                 HttpAdmissionStore.Read(slimDataState.CapturePayload(), streamFunction));
             bool changed = false;
-            foreach (var element in queue.Expired(nowTicks))
+            foreach (var element in queue.Expired(nowTicks, includeProtected: false))
             {
                 if (HttpAdmissionStore.PendingReturn(budget, element.Id)) continue;
                 // Strict dequeue preserves the original backoff even if admission was blocked.
                 long end = strictBudget is null ? nowTicks : element.GetLastRetryTimeTicks() + element.HttpTimeoutTicks;
                 var ended = element.End(end, 504);
                 queue = queue.Set(ended);
+                if (ended.IsFinished(nowTicks)) changed |= budget?.ForgetReplay(element.Id) == true;
                 if (strictBudget is not null || ended.IsFinished(nowTicks))
                     changed |= budget?.Awaiting.Remove(element.Id) == true;
             }

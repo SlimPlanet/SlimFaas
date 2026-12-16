@@ -284,6 +284,9 @@ internal sealed class BudgetView(ReadOnlyMemory<byte> value)
 {
     internal ReadOnlyMemory<byte> Value { get; } = value;
     internal HttpBudget Budget { get; } = MemoryPackPayload.Deserialize<HttpBudget>(value.Span)!;
+    private HashSet<string>? _transports;
+    internal bool HasTransport(string proof) => LazyInitializer.EnsureInitialized(ref _transports, () =>
+        Budget.Slots.Where(s => s.Owner.Length == 0).Select(s => s.Id).ToHashSet(StringComparer.Ordinal)).Contains(proof);
 }
 
 internal sealed class FunctionLoad

@@ -51,7 +51,14 @@ internal sealed partial class HttpBudget
     public PodBudget[] Pods { get; set; } = [];
     public List<HttpSlot> Slots { get; set; } = [];
     [MemoryPackIgnore]
-    internal CompletionSweep? Sweep { get; set; }
+    internal int ExpiryVisits { get; set; }
+
+    // Keep the replay flag separate from the current attempt contract. It
+    // survives a return to try zero, new transactions and changes of policy.
+    private const string ReplayKey = "\0replayed:";
+    internal void RequireProof(string id) => Awaiting[ReplayKey + id] = "";
+    internal bool RequiresProof(string id) => Awaiting.ContainsKey(ReplayKey + id);
+    internal bool ForgetReplay(string id) => Awaiting.Remove(ReplayKey + id);
     public Dictionary<string, string> Awaiting { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -76,7 +83,8 @@ internal static class HttpAdmissionStore
             throw new InvalidDataException("Invalid HTTP admission command.");
     }
 
-    internal static int Available(SlimDataPayload payload, string function, HttpBudget budget, PodBudget pod, long now)
+    internal static int Available(SlimDataPayload payload, string function, HttpBudget budget, PodBudget pod, long now,
+        int? maximum = null)
     {
         var running = DurableStreamStore.ReservationRunning(payload, function, pod.Target, now);
         int total = running.Total, local = running.Replica;
@@ -86,7 +94,7 @@ internal static class HttpAdmissionStore
             total++;
             if (slot.Incarnation == pod.Incarnation) local++;
         }
-        return Math.Max(0, Math.Min(budget.Maximum - total, pod.Capacity - local));
+        return Math.Max(0, Math.Min((maximum ?? budget.Maximum) - total, pod.Capacity - local));
     }
 
     internal static void Apply(HttpAdmissionMutation m, SlimDataState state, long now, SlimDataBatchOperationResult result)
@@ -117,8 +125,6 @@ internal static class HttpAdmissionStore
         // Completion runs only settle existing transports. Keep their indexes
         // stable and compact released slots once, preserving the original order.
         Dictionary<string, int>? transports = null;
-        if (family == 1 && start + 1 < operations.Length && DeadLetterStateMachine.IsManaged(staged, first.Key))
-            budget.Sweep = new();
         if (family == 1 && start + 1 < operations.Length && budget.Slots.Count > 0)
         {
             transports = new(StringComparer.Ordinal);
@@ -145,7 +151,7 @@ internal static class HttpAdmissionStore
             Save(staged, function, budget);
             state.Replace(staged.Capture());
         }
-        expiryVisits = budget.Sweep?.Visits ?? 0;
+        expiryVisits = budget.ExpiryVisits;
         return i;
     }
 
@@ -196,7 +202,11 @@ internal static class HttpAdmissionStore
             case HttpAdmissionAction.DequeueFiltered:
                 if (budget.Maximum > 0 || now >= m.ValidUntilTicks || m.Pods is not [var selected] ||
                     !selected.Async || m.Count > selected.Capacity) return;
-                Dequeue(m, state, budget, now, result, selected, m.Count, strict: false);
+                // Older filtered commands did not carry a function maximum.
+                int remaining = Available(payload, m.Function, budget, selected, now,
+                    m.Maximum == 0 ? int.MaxValue : m.Maximum);
+                if (remaining == 0) return;
+                Dequeue(m, state, budget, now, result, selected, Math.Min(m.Count, remaining), strict: false);
                 break;
             case HttpAdmissionAction.ReplayQuarantined:
                 if (!Replay(m, state, budget, now)) return;
@@ -248,6 +258,7 @@ internal static class HttpAdmissionStore
                     PendingReturn(budget, m.Id) || !MatchesProof(m.Function, terminal, m.ProofHash)) return;
                 state.SetQueue(key, expired.Remove(m.Id));
                 budget.Awaiting.Remove(m.Id);
+                budget.ForgetReplay(m.Id);
                 result.ElementId = m.Id;
                 break;
             case HttpAdmissionAction.ReturnUnsent:
@@ -268,7 +279,8 @@ internal static class HttpAdmissionStore
                         if (IsOpen(open, m.Function, m.ProofHash))
                         {
                             budget.Awaiting[m.Id] = Settled + m.ProofHash;
-                            budget.Sweep?.Released(open!);
+                            string queueKey = "Queue:" + m.Function;
+                            state.SetQueue(queueKey, state.Queue(queueKey).Release(open!));
                         }
                         else budget.Awaiting.Remove(m.Id);
                     }
@@ -306,8 +318,11 @@ internal static class HttpAdmissionStore
             Count = count, ReservedIps = Enumerable.Repeat(pod.Target, count).ToArray()
         }, state, result, budget);
         if (result.QueueItems is not { Length: > 0 }) return;
+        string key = "Queue:" + m.Function;
+        var queue = state.Queue(key);
         foreach (var item in result.QueueItems)
         {
+            queue = queue.Protect(item.Id);
             string proof = StreamPublication.HashText(StreamPublication.Token(m.Function, item.Id, item.TryNumber, m.Id));
             // The pop and its return protection must commit together, even
             // when the policy doesn't charge a strict transport slot.
@@ -316,6 +331,7 @@ internal static class HttpAdmissionStore
                 budget.Slots.Add(new("", pod.Incarnation, pod.Target, proof,
                     CountFromTicks: item.LastRetryTimeTicks + item.HttpTimeoutTicks));
         }
+        state.SetQueue(key, queue);
     }
 
     private static void Acquire(HttpBudget budget, PodBudget pod, HttpAdmissionMutation m, int available, long now)
@@ -364,19 +380,27 @@ internal static class HttpAdmissionStore
         payload.KeyValues.TryGetValue(DeadLetterKeys.Policy(function), out var bytes) &&
         MemoryPackPayload.Deserialize<DeadLetterPolicy>(bytes.Span)?.Enabled == true;
 
+    internal static QueueElement? ReplayCandidate(SlimDataPayload payload, HttpBudget? budget, string function,
+        string id, string? version, long now)
+    {
+        if (!PendingReturn(budget, id) || CaptureEnabled(payload, function) ||
+            payload.Queue("Queue:" + function).Find(id) is not { } item || !item.IsTimeout(now)) return null;
+        string contract = budget!.Awaiting[id];
+        string proof = Proof(function, item);
+        return version == ReplayVersion(contract) && (contract == Pending + proof || contract == Filtered + proof) &&
+            TransportIndex(budget, null, proof) < 0 ? item : null;
+    }
+
     private static bool Replay(HttpAdmissionMutation m, SlimDataState state, HttpBudget budget, long now)
     {
         string key = "Queue:" + m.Function;
         var queue = state.Queue(key);
-        if (!PendingReturn(budget, m.Id) || CaptureEnabled(state.CapturePayload(), m.Function) ||
-            queue.Find(m.Id) is not { } item || !item.IsTimeout(now)) return false;
-        string contract = budget.Awaiting[m.Id];
-        string proof = Proof(m.Function, item);
-        if (m.ProofHash != ReplayVersion(contract) || contract != Pending + proof && contract != Filtered + proof ||
-            TransportIndex(budget, null, proof) >= 0) return false;
+        if (ReplayCandidate(state.CapturePayload(), budget, m.Function, m.Id, m.ProofHash, now) is not { } item)
+            return false;
         // A late owner and explicit replay race on the same contract. Only the
         // first commit restores the original position, body and retry number.
         RestoreAttempt(state, key, queue, item, budget);
+        budget.RequireProof(item.Id);
         return true;
     }
 
@@ -431,7 +455,8 @@ internal static class HttpAdmissionStore
             {
                 // A late legacy success may still settle the original attempt until it is replaced.
                 // Strict proofs remain binding even after the annotation is removed.
-                if (pending || contract == Filtered + expected || (awaitingCallback && !running) || (awaitingCallback && m.ProofHash is null && item.NumberOfTries() != 1) ||
+                if (pending || contract == Filtered + expected || (awaitingCallback && !running) ||
+                    m.ProofHash is null && (budget.RequiresProof(item.Id) || awaitingCallback && item.NumberOfTries() != 1) ||
                     m.ProofHash is not null && m.ProofHash != expected) return false;
                 // Legacy attempts have neither a pending proof nor a strict 202.
                 if (awaitingCallback) result.ElementId = item.Id;
@@ -456,7 +481,9 @@ internal static class HttpAdmissionStore
             bool awaiting = m.Status == 202;
             // The validated ordinary pop supersedes any older strict callback proof.
             // Transport slots are settled separately, by their own proof.
-            if (awaiting && m.Action != HttpAdmissionAction.WorkerResponse) budget.Awaiting[m.Id] = expected;
+            if (awaiting) state.SetQueue(key, queue.Release(item));
+            if (awaiting && (m.Action != HttpAdmissionAction.WorkerResponse || budget.RequiresProof(item.Id)))
+                budget.Awaiting[m.Id] = expected;
             else budget.Awaiting.Remove(m.Id);
             if (DeadLetterStateMachine.IsManaged(state, key))
             {
@@ -472,8 +499,12 @@ internal static class HttpAdmissionStore
                     Key = key, NowTicks = now, CallbackElements = [new(m.Id, m.Status)]
                 }, state).AsTask().GetAwaiter().GetResult();
             // A late response can settle an old slot without settling the message.
-            if (m.Action is HttpAdmissionAction.Response or HttpAdmissionAction.WorkerResponse && state.Queue(key).Find(m.Id) is null)
-                result.ElementId = item.Id;
+            if (state.Queue(key).Find(m.Id) is null)
+            {
+                budget.ForgetReplay(item.Id);
+                if (m.Action is HttpAdmissionAction.Response or HttpAdmissionAction.WorkerResponse)
+                    result.ElementId = item.Id;
+            }
             return true;
         }
         return false;

@@ -432,6 +432,45 @@ public sealed class HttpAdmissionTests
         Assert.Equal(QueueElementState.Available, state.Queue("Queue:worker").Find("job")!.GetState(now));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Filtered_202_releases_an_expired_retry_across_completion_boundaries(bool grouped)
+    {
+        var state = Create();
+        DeadLetterStateMachine.Apply(new()
+        {
+            Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now, Policy = new() { Enabled = false }
+        }, state);
+        var pop = Policy with { Action = HttpAdmissionAction.DequeueFiltered };
+        foreach (string id in new[] { "A", "B", "C" })
+        {
+            await EnqueueAsync(state, id);
+            Assert.True(Apply(state, pop with { Id = id }, id == "A" ? Now : Now + 5 * TimeSpan.TicksPerSecond).Applied);
+        }
+        long now = Now + 12 * TimeSpan.TicksPerSecond;
+        var commands = new[] { "B", "A", "C" }.Select(id => new SlimDataBatchOperation
+        {
+            Key = "Queue:worker", Kind = SlimDataBatchOperationKind.HttpAdmission, NowTicks = now, RequestId = id,
+            Value = MemoryPackPayload.Serialize(new HttpAdmissionMutation
+            {
+                Function = "worker", Action = HttpAdmissionAction.WorkerResponse, Id = id, Status = id == "A" ? 202 : 200,
+                ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", id, 0, id))
+            })
+        }).ToArray();
+        foreach (var run in commands.Chunk(grouped ? 3 : 1))
+        {
+            var results = new SlimDataBatchOperationResult[run.Length];
+            Assert.Equal(run.Length, HttpAdmissionStore.ApplyRun(run, 0, results, state));
+            Assert.All(results, r => Assert.True(r.Applied));
+        }
+        Assert.Equal(504, Assert.Single(Assert.Single(state.Queue("Queue:worker").Items).RetryQueueElements).HttpCode);
+        Assert.False(Apply(state, new()
+        {
+            Action = HttpAdmissionAction.Callback, Source = "LegacyCallback", Function = "worker", Id = "A", Status = 200
+        }, now).Applied);
+    }
+
     [Fact]
     public async Task Disabled_dlq_completion_run_only_prunes_transitioned_proofs()
     {
@@ -461,7 +500,7 @@ public sealed class HttpAdmissionTests
         }).ToArray();
         var results = new SlimDataBatchOperationResult[commands.Length];
         Assert.Equal(commands.Length, HttpAdmissionStore.ApplyRun(commands, 0, results, state, out int visits));
-        Assert.Equal(1, visits);
+        Assert.Equal(0, visits);
         Assert.Equal([true, true, false, true], results.Select(r => r.Applied));
         Assert.Equal(4, original.Queue("Queue:worker").Count);
         Assert.Equal("held", Assert.Single(state.Queue("Queue:worker").Items).Id);
@@ -500,7 +539,7 @@ public sealed class HttpAdmissionTests
         }).ToArray();
         var results = new SlimDataBatchOperationResult[commands.Length];
         Assert.Equal(4, HttpAdmissionStore.ApplyRun(commands, 0, results, state, out int visits));
-        Assert.Equal(4, visits);
+        Assert.Equal(1, visits);
         Assert.All(results, result => Assert.True(result.Applied));
         var queue = state.Queue("Queue:worker");
         Assert.Equal(504, Assert.Single(queue.Find("late")!.RetryQueueElements).HttpCode);

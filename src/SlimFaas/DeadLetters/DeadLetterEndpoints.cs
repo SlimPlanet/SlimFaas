@@ -61,43 +61,72 @@ public static class DeadLetterEndpoints
         group.MapGet("/-/metrics", Metrics);
     }
 
-    private static IEnumerable<QuarantinedAttempt> Pending(DeadLetterSnapshot snapshot, string function)
+    internal static int QuarantineCount(DeadLetterSnapshot snapshot, string function) =>
+        HttpAdmissionStore.CaptureEnabled(snapshot.State, function) ? 0 :
+            snapshot.State.Queue("Queue:" + function).QuarantinedCount(snapshot.CapturedAt.UtcTicks);
+
+    internal static QuarantinePage Pending(DeadLetterSnapshot snapshot, string function, AdmissionState state,
+        int limit, (long At, string Id)? after, out int visits, out int proofs)
     {
-        long now = snapshot.CapturedAt.UtcTicks;
+        visits = proofs = 0;
         var queue = snapshot.State.Queue("Queue:" + function);
-        if (!queue.HasExpired(now) || HttpAdmissionStore.CaptureEnabled(snapshot.State, function) ||
-            HttpAdmissionStore.Read(snapshot.State, function) is not { Awaiting.Count: > 0 } budget) yield break;
-        var charged = budget.Slots.Where(s => s.Owner.Length == 0).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (var item in queue.Expired(now))
+        if (QuarantineCount(snapshot, function) == 0 ||
+            state.Load(function).ReadBudget(snapshot.State, function) is not { } view) return new([], null);
+        List<QuarantinedAttempt> page = [];
+        foreach (var item in queue.Quarantined(snapshot.CapturedAt.UtcTicks, after, limit + 1))
         {
-            if (!HttpAdmissionStore.PendingReturn(budget, item.Id)) continue;
-            yield return new(item.Id, item.GetTryNumber(),
+            visits++;
+            if (page.Count == limit)
+            {
+                var last = page[^1];
+                return new([.. page], Cursor(last.ExpiredAt.UtcTicks.ToString(CultureInfo.InvariantCulture) + ":" + last.Id));
+            }
+            proofs++;
+            page.Add(new(item.Id, item.GetTryNumber(),
                 DeadLetterService.Time(item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks),
-                HttpAdmissionStore.ReplayVersion(budget.Awaiting[item.Id]),
-                !charged.Contains(HttpAdmissionStore.Proof(function, item)));
+                HttpAdmissionStore.ReplayVersion(view.Budget.Awaiting[item.Id]),
+                !view.HasTransport(HttpAdmissionStore.Proof(function, item))));
         }
+        return new([.. page], null);
     }
 
     private static async Task<IResult> Quarantine(string function, HttpContext context, IDeadLetterService service,
-        CancellationToken cancellationToken)
+        AdmissionState state, CancellationToken cancellationToken)
     {
         if (!Valid(function) || !Paging(context, out int limit, out string? cursor))
             return TypedResults.BadRequest("Invalid identifier or pagination.");
+        (long, string)? after = null;
+        if (cursor is not null)
+        {
+            int separator = cursor.IndexOf(':', StringComparison.Ordinal);
+            if (separator <= 0 || !long.TryParse(cursor.AsSpan(0, separator), CultureInfo.InvariantCulture, out long ticks) ||
+                ticks < 0 || !IdValidator.IsSafeId(cursor[(separator + 1)..]))
+                return TypedResults.BadRequest("Invalid quarantine cursor.");
+            after = (ticks, cursor[(separator + 1)..]);
+        }
         var snapshot = await service.ReadAsync(cancellationToken);
-        var page = Pending(snapshot, function).Where(item => string.CompareOrdinal(item.Id, cursor) > 0)
-            .OrderBy(item => item.Id, StringComparer.Ordinal).Take(limit + 1).ToArray();
-        return TypedResults.Json(new QuarantinePage(page.Take(limit).ToArray(),
-            page.Length > limit ? Cursor(page[limit - 1].Id) : null), DeadLetterJsonContext.Default.QuarantinePage);
+        return TypedResults.Json(Pending(snapshot, function, state, limit, after, out _, out _),
+            DeadLetterJsonContext.Default.QuarantinePage);
     }
 
     private static async Task<IResult> ReplayQuarantined(string function, string elementId, HttpContext context,
-        IDatabaseService database)
+        IDatabaseService database, IDeadLetterService service, CancellationToken cancellationToken)
     {
         if (!Valid(function, elementId)) return TypedResults.BadRequest("Invalid identifier.");
         string version = context.Request.Headers.IfMatch.ToString();
         if (version.Length != 66 || version[0] != '"' || version[^1] != '"' ||
             version.AsSpan(1, 64).ContainsAnyExcept(VersionDigits))
             return TypedResults.BadRequest("Supply the quoted quarantine version in If-Match.");
+        var snapshot = await service.ReadAsync(cancellationToken);
+        var budget = HttpAdmissionStore.Read(snapshot.State, function);
+        if (HttpAdmissionStore.ReplayCandidate(snapshot.State, budget, function, elementId, version[1..^1],
+                snapshot.CapturedAt.UtcTicks) is not { } item)
+            return TypedResults.Conflict("The attempt changed or still has an outstanding reservation.");
+        await using var body = await service.OpenBodyAsync(new DeadLetterEntry
+        {
+            Function = function, OriginalElementId = elementId, Value = item.Value.ToArray()
+        }, cancellationToken);
+        if (body is null) return TypedResults.Conflict("The retained payload is unavailable.");
         var result = await database.ExecuteHttpAdmissionAsync(new()
         {
             Action = HttpAdmissionAction.ReplayQuarantined, Function = function, Id = elementId, ProofHash = version[1..^1]
@@ -113,7 +142,7 @@ public static class DeadLetterEndpoints
         text.Append("# TYPE slimfaas_http_quarantined_attempts gauge\n");
         foreach (string function in AdmissionWorker.BudgetNames(snapshot.State))
         {
-            int count = Pending(snapshot, function).Count();
+            int count = QuarantineCount(snapshot, function);
             text.Append(CultureInfo.InvariantCulture, $"slimfaas_http_quarantined_attempts{{function=\"{Label(function)}\"}} {count}\n");
         }
         foreach (var summary in snapshot.Summaries)

@@ -2,7 +2,15 @@ using System.Collections.Immutable;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using DotNext;
+using DotNext.Net.Cluster.Consensus.Raft;
 using MemoryPack;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging.Abstractions;
+using SlimFaas.Endpoints;
+using SlimFaas.Jobs;
+using SlimFaas.Kubernetes;
+using SlimFaas.Options;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -53,6 +61,7 @@ public sealed class DeadLetterEndpointTests
         return await new HostBuilder().ConfigureWebHost(builder => builder.UseTestServer().ConfigureServices(services =>
         {
             services.AddRouting();
+            services.AddSingleton<AdmissionState>();
             services.AddSingleton(service.Object);
             services.AddSingleton(database ?? Mock.Of<IDatabaseService>());
             services.AddSingleton<ISlimFaasPorts, SlimFaasPortsMock>();
@@ -112,10 +121,11 @@ public sealed class DeadLetterEndpointTests
             {
                 Action = DeadLetterAction.Policy, Function = "billing", Policy = new() { Enabled = false }, NowTicks = now
             }, state);
+        var retained = MemoryPackSerializer.Serialize(new CustomRequest([], null, "billing", "/work", "POST", "", "file-1"));
         await SlimDataInterpreter.DoListLeftPushBatchAsync(new()
         {
-            Items = [new() { Key = key, Identifier = "job", NowTicks = now, Value = new byte[] { 42 },
-                RetryTimeout = 10, Retries = [1], HttpStatusCodesWorthRetrying = [504] }]
+            Items = [new() { Key = key, Identifier = "job", NowTicks = now, Value = retained,
+                RetryTimeout = 10, Retries = [], HttpStatusCodesWorthRetrying = [] }]
         }, state);
         SlimDataBatchOperationResult Commit(HttpAdmissionMutation mutation)
         {
@@ -162,17 +172,98 @@ public sealed class DeadLetterEndpointTests
         Assert.Contains("slimfaas_http_quarantined_attempts{function=\"billing\"} 1",
             await client.GetStringAsync("http://localhost:5000/data/dead-letters/-/metrics"), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Conflict, await Replay(new string('F', 64)));
+        bool available = false;
+        service.Setup(s => s.OpenBodyAsync(It.Is<DeadLetterEntry>(entry => entry.Value.SequenceEqual(retained)),
+            It.IsAny<CancellationToken>())).ReturnsAsync(() => available ? new MemoryStream([42]) : null);
+        Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
+        Assert.Equal(held.Version, (await Read()).Version);
+        database.Verify(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>()), Times.Never);
+        available = true;
         Assert.Equal(HttpStatusCode.Accepted, await Replay(held.Version));
         Assert.Equal(HttpStatusCode.Conflict, await Replay(held.Version));
-        var job = Assert.Single(Commit(pop with { Term = 2, Revision = 2, Id = "fresh", Incarnation = "new" }).QueueItems!);
+        saved = state.CapturePayload();
+        state = new SlimDataState(saved.Hashsets, saved.KeyValues, saved.Queues);
+        var fresh = pop with { Term = 2, Revision = 2, Id = "fresh", Incarnation = "new" };
+        if (disabled)
+        {
+            Assert.True(Commit(config with { Term = 2, Revision = 3, Maximum = 0, Pods = [] }).Applied);
+            fresh = fresh with { Action = HttpAdmissionAction.DequeueFiltered, Pods = [new("pod", "new", 1, false, true)] };
+        }
+        var job = Assert.Single(Commit(fresh).QueueItems!);
         Assert.Equal(0, job.TryNumber);
-        Assert.Equal(42, job.Data[0]);
+        Assert.Equal(retained, job.Data);
         Assert.False(Commit(new()
         {
             Action = HttpAdmissionAction.ReturnUnsent, Function = "billing", Id = job.Id,
             ProofHash = StreamPublication.HashText(StreamPublication.Token("billing", job.Id, 0, "lost-pop"))
         }).Applied);
         Assert.Single(state.Queue(key).Find(job.Id)!.RetryQueueElements);
+        string current = StreamPublication.Token("billing", job.Id, 0, "fresh");
+        Assert.True(Commit(new()
+        {
+            Action = disabled ? HttpAdmissionAction.WorkerResponse : HttpAdmissionAction.Response,
+            Function = "billing", Id = job.Id, Status = 202, ProofHash = StreamPublication.HashText(current)
+        }).Applied);
+        saved = state.CapturePayload();
+        state = new SlimDataState(saved.Hashsets, saved.KeyValues, saved.Queues);
+        var replicas = new Mock<IReplicasService>();
+        var deployment = new DeploymentInformation("billing", "default", [], new(), 1,
+            Admission: disabled ? null : new() { Sync = new(AdmissionMode.Strict) });
+        replicas.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations([deployment], new(1, []), []));
+        var admission = new HttpAdmission(new(), replicas.Object, database.Object, Mock.Of<ISupplier<SlimDataPayload>>(),
+            Mock.Of<IRaftCluster>(), Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions()), NullLogger<HttpAdmission>.Instance);
+        await using var services = new ServiceCollection().AddSingleton(admission).BuildServiceProvider();
+        async Task<int?> Callback(string? token)
+        {
+            var context = new DefaultHttpContext { RequestServices = services };
+            if (token is not null) context.Request.Headers["SlimFaas-Producer-Token"] = token;
+            var result = await AsyncFunctionEndpoints.HandleAsyncCallback("billing", "job", "success", context,
+                NullLogger<AsyncFunction>.Instance, replicas.Object, Mock.Of<IJobService>(), Mock.Of<ISlimFaasQueue>());
+            return Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode;
+        }
+        Assert.Equal(409, await Callback(null));
+        Assert.Equal(409, await Callback(StreamPublication.Token("billing", job.Id, 0, "lost-pop")));
+        Assert.Equal(200, await Callback(current));
+        Assert.Empty(state.Queue(key).Items);
+        Assert.Empty(HttpAdmissionStore.Read(state.CapturePayload(), "billing")?.Awaiting ?? []);
+    }
+
+    [Fact]
+    public void Quarantine_seeks_past_tied_deadlines_and_derives_only_the_returned_proofs()
+    {
+        const int count = 2000;
+        var snapshot = Snapshot();
+        var state = new SlimDataState(snapshot.State.Hashsets, snapshot.State.KeyValues, snapshot.State.Queues);
+        var queue = IndexedQueue.Empty;
+        var budget = new HttpBudget();
+        long start = Now.UtcTicks - TimeSpan.TicksPerMinute;
+        for (int i = count - 1; i >= 0; i--)
+        {
+            string id = $"job-{i:D4}";
+            var item = new QueueElement(default, id, start, 1, [], [new(start, "pop")], []);
+            queue = queue.Set(item);
+            budget.Awaiting[id] = "pending:" + HttpAdmissionStore.Proof("billing", item);
+        }
+        HttpAdmissionStore.Save(state, "billing", budget);
+        state.SetQueue("Queue:billing", queue);
+        var restored = new SlimDataState(state.Hashsets, state.KeyValues, state.Queues);
+        snapshot = snapshot with { State = restored.CapturePayload() };
+        var admission = new AdmissionState();
+        Assert.Equal(count, DeadLetterEndpoints.QuarantineCount(snapshot, "billing"));
+        int visits = 0, proofs = 0;
+        (long, string)? cursor = null;
+        for (int i = 0; i < count; i++)
+        {
+            var page = DeadLetterEndpoints.Pending(snapshot, "billing", admission, 1, cursor, out int seen, out int derived);
+            visits += seen;
+            proofs += derived;
+            var item = Assert.Single(page.Items);
+            Assert.Equal($"job-{i:D4}", item.Id);
+            Assert.Equal(i + 1 == count, page.NextCursor is null);
+            cursor = (item.ExpiredAt.UtcTicks, item.Id);
+        }
+        Assert.Equal(2 * count - 1, visits);
+        Assert.Equal(count, proofs);
     }
 
     [Fact]
