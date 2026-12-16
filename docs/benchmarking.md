@@ -6,6 +6,9 @@ PromQL scale-out.
 
 ## Queue drain replay
 
+See the [16 December 2026 measurements](reliability/2026-12-16/admission-review.md)
+for individual runs, resource counters, deadlines and limits on interpretation.
+
 Build the same probe against each archived revision in a fresh directory.
 Run the commands below from the repository root. The script instruments only
 the archive. Use the .NET 11 SDK selected by `global.json`.
@@ -78,12 +81,58 @@ dotnet "$driver" report --campaign artifacts/admission --output artifacts/admiss
 
 The driver rotates requests across ports 30021–30023. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts.
 
+For a per-message check of the mixed workload, set
+`Fibonacci__ReceiptDirectory` in the `fibonacci2` worker environment to
+a fresh absolute directory on the same host. Pass that path to the driver.
+The sample writes one journal per process only when this option is enabled.
+Only benchmark calls bearing an `X-Chaos-Id` are recorded.
+
+```bash
+dotnet "$driver" admission --scenario mixed --concurrency 16 --messages 240 \
+  --receipts "$PWD/artifacts/admission/receipts" --output artifacts/admission/verified
+```
+
+The driver compares starts and completions against each successful 202,
+the element ID returned on enqueue and the expected payload length and
+SHA-256. Missing, duplicate or corrupt deliveries fail the run. Use the same
+worker, receipt setting and driver on both sides of a comparison. The
+journal adds two synchronous file flushes per queued execution.
+
+Use the regular driver for the isolated grant and peer transport probes.
+
+```bash
+for mode in Strict StrictBatched
+do
+  dotnet "$driver" queue-drain --mode "$mode" --messages 10000 --concurrency 32 --grants true
+done
+for mode in poll duplex
+do
+  dotnet "$driver" peer-probe --mode "$mode" --rounds 24
+done
+```
+
+The grant probe checks commits and final idle slots in one state machine.
+The transport probe runs two reporters and a Kestrel endpoint on loopback.
+It compares pooled HTTP/1.1 POSTs and one persistent HTTP/2 stream per
+reporter using identical deltas and adaptive delays. JSON bytes exclude
+framing. Neither probe changes the production Raft transport.
+
 For a fixed control, set all three `ScrapeMs` values to 250. Compare the same binary and workload against the adaptive intervals. To check the disabled path, remove the entire `SlimFaas/Admission` annotation from `fibonacci2` on both revisions.
 
 For real failover on a POSIX host with HTTP/2-capable curl, stop the tour and use fresh output directories. Pass a published Native AOT executable and the published sample to the fault test. It starts its own cluster and suspends the elected gateway while seven streams occupy the worker.
 
 ```bash
 python3 .bin/test-admission-local.py --runtime artifacts/native/SlimFaas --worker artifacts/function/Fibonacci.dll --output artifacts/admission-faults
+```
+
+On a disposable Linux VM with root access, unshare, iproute2 and iptables,
+the following control drops only Raft traffic on loopback inside a new
+network namespace. It checks both strict modes for a 503 without a worker
+execution and successful HTTP and SSE after restoring connectivity.
+
+```bash
+bash .bin/run-local-network-chaos.sh --admission --runtime artifacts/native/SlimFaas \
+  --worker artifacts/function/Fibonacci.dll --output artifacts/admission-partition
 ```
 
 ## CPU, RAM and throughput
