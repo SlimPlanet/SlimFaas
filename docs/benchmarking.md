@@ -25,7 +25,7 @@ done
 
 The standalone probe accepts options directly. The regular benchmarks executable accepts the same
 options after `queue-drain`, without instrumentation. Use `--mode Default`
-on sources predating admission. Seed and warm-up are excluded. The timeout
+on sources predating admission. Default replay sends immediate acknowledgements and rejects `--deferred true`, including when DLQ is enabled. Use Strict or StrictBatched to replay a 202 followed by a callback. Seed and warm-up are excluded. The timeout
 defaults to 60 seconds. A partial drain exits with code 2 and is inconclusive.
 
 A replay exercises one state machine with a real encoded producer batch,
@@ -53,7 +53,7 @@ python3 .bin/run-admission-backlog.py --runtime artifacts/native/SlimFaas \
 Pass a published `SlimFaas.dll` for managed runs. Keep these separate from
 Native AOT results. The controller starts three persistent nodes and an
 independent HTTP receiver. It holds deliveries until every node reports the
-accepted backlog. The fixture records starts and completions in an fsynced
+accepted backlog. If that check times out, the driver keeps the gate closed and records the sample errors and `SeedError` in `feature-results.json`. An acceptance error such as a missing element ID makes the report `FAIL`. A barrier timeout alone leaves it `INCONCLUSIVE`. The fixture records starts and completions in an fsynced
 journal with the request ID, element ID, body length and SHA-256. A deferred
 receipt requires a successful callback. Offload uses a 2 KiB body and 1 KiB
 threshold. An ordinary message carries 128 bytes.
@@ -80,6 +80,8 @@ dotnet "$driver" report --campaign artifacts/admission --output artifacts/admiss
 ```
 
 The driver rotates requests across ports 30021–30023. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts. After timing the first bytes, the client checks the final SSE event (`data: done`) and chat event (`data: [DONE]`). A clean but premature end fails the run.
+
+Use a fresh output directory for each run. The admission driver checks for an existing `admission.json` before sending traffic and refuses to overwrite a result published by another process.
 
 For repeated admission runs, pass `--repetition 1 --build <commit> --mode Strict` and increment the repetition for each new output directory. Set `arguments.repetitions` in the parent `parameters.json`. The report checks for gaps and duplicates separately for each build, mode, scenario and concurrency. The backlog launcher writes `status.json` with `passed=false` before starting the cluster. Only a successful exit and verified receiver evidence change it to true. An interrupted sibling keeps an otherwise complete campaign inconclusive.
 

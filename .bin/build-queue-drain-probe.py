@@ -44,7 +44,17 @@ defines = "QUEUE_PROBE" if (data / "HttpAdmission.cs").exists() else "QUEUE_PROB
     <ProjectReference Include="../src/SlimData/SlimData.csproj" />
   </ItemGroup>
 </Project>""")
-(probe / "Program.cs").write_text("using SlimFaasBenchmark;\nreturn QueueDrainProbe.Run(CommandArguments.Parse(args));\n")
+(probe / "Program.cs").write_text("""using SlimFaasBenchmark;
+try
+{
+    return QueueDrainProbe.Run(CommandArguments.Parse(args));
+}
+catch (ArgumentException error)
+{
+    Console.Error.WriteLine(error.Message);
+    return 1;
+}
+""")
 for source in ["CommandArguments.cs", "QueueDrainProbe.cs"]:
     shutil.copyfile(root / "benchmarks/SlimFaas.Benchmarks/Application" / source, probe / source)
 # The probe runs on one thread. Count field reads, including repeated visits,

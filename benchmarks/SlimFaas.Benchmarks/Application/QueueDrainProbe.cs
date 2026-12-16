@@ -24,6 +24,8 @@ internal static class QueueDrainProbe
         int timeout = args.GetInt("timeout", 60, 1, 3600);
         if (mode is not ("Default" or "Strict" or "StrictBatched"))
             throw new ArgumentException("Expected Default, Strict or StrictBatched.");
+        if (mode == "Default" && deferred)
+            throw new ArgumentException("Deferred replay requires Strict or StrictBatched. Default replay sends immediate callbacks.");
         bool grants = bool.Parse(args.Get("grants", "false"));
         if (grants && (mode == "Default" || dlq || deferred))
             throw new ArgumentException("Grant replay requires a strict mode with no queue options.");

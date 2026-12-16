@@ -43,6 +43,59 @@ public sealed class FeatureEvidenceTests
     }
 
     [Fact]
+    public async Task A_missing_acceptance_header_and_a_fully_committed_backlog_remain_a_failure()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            using var client = new HttpClient(new HttpMessageHandlerStub((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent("slimdata_state_queue_items 2\n") })));
+            FeatureSample[] samples = [new("one", 0, 1, null, "id", null),
+                new("two", 0, 1, null, null, "Missing SlimFaas-Element-Id")];
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            Assert.False(await FeatureRunner.VerifySeedAsync(client, [new Uri("http://gateway/")], samples,
+                directory, "http-async", 128, 2, 1, 1, null, deadline.Token));
+            Assert.False(File.Exists(Path.Combine(directory, "release")));
+            using var raw = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "feature-results.json")));
+            Assert.Contains("deadline", raw.RootElement.GetProperty("SeedError").GetString());
+            Assert.Contains("SlimFaas-Element-Id", raw.RootElement.GetProperty("Samples")[1].GetProperty("Error").GetString());
+            await CampaignReport.WriteAsync(directory, Path.Combine(directory, "report.md"));
+            using var report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "report.json")));
+            Assert.Equal("FAIL", report.RootElement.GetProperty("Verdict").GetString());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Admission_rejects_reuse_before_traffic_and_preserves_a_racing_failure()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string path = Path.Combine(directory, "admission.json");
+            const string failed = """{"Failures":1,"Integrity":false}""";
+            await File.WriteAllTextAsync(path, failed);
+            await Assert.ThrowsAsync<ArgumentException>(() => AdmissionRunner.RunAsync(
+                CommandArguments.Parse(["--output", directory, "--node-urls", "http://127.0.0.1:1"])));
+            await Assert.ThrowsAsync<IOException>(() => AdmissionRunner.PublishAsync(path, "{}", CancellationToken.None));
+            Assert.Equal(failed, await File.ReadAllTextAsync(path));
+            Assert.Single(Directory.GetFiles(directory));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public void Default_replay_rejects_deferred_callbacks_before_sending_an_immediate_ack(string dlq)
+    {
+        var error = Assert.Throws<ArgumentException>(() => QueueDrainProbe.Run(
+            CommandArguments.Parse(["--mode", "Default", "--dlq", dlq, "--deferred", "true"])));
+        Assert.Contains("immediate", error.Message);
+    }
+
+    [Fact]
     public async Task Virtual_queue_drain_requires_a_fresh_zero_on_every_node()
     {
         using var handler = new QueueDiagnosticsHandler();

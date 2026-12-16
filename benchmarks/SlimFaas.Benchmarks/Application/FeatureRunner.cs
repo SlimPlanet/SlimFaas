@@ -127,9 +127,8 @@ internal static class FeatureRunner
         if (http)
         {
             using var seed = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            int acceptedCount = samples.Count(sample => sample.Error is null);
-            while (!await AllQueuesAsync(metricsClient, nodes, acceptedCount, seed.Token))
-                await Task.Delay(250, seed.Token);
+            if (!await VerifySeedAsync(metricsClient, nodes, samples, output, arguments.Get("label", scenario),
+                bytes, concurrency, repetition, loadSeconds, resources, seed.Token)) return 1;
         }
         var beforeDrain = http ? await AdmissionRunner.ReadCountersAsync(metricsClient, nodes, CancellationToken.None) : null;
         await using var drainMonitor = await ClusterResourceMonitor.StartAsync(metricsClient, nodes, diagnostics: http);
@@ -195,6 +194,36 @@ internal static class FeatureRunner
             Integrity = failures == 0 };
         await File.WriteAllTextAsync(Path.Combine(output, "feature-results.json"), JsonSerializer.Serialize(result, JsonOptions));
         return failures == 0 ? 0 : 1;
+    }
+
+    internal static async Task<bool> VerifySeedAsync(HttpClient client, IReadOnlyList<Uri> nodes,
+        IReadOnlyCollection<FeatureSample> samples, string output, string label, int bytes, int concurrency,
+        int repetition, double loadSeconds, AsyncResourceUsage? resources, CancellationToken token)
+    {
+        int accepted = samples.Count(sample => sample.Error is null);
+        try
+        {
+            while (!await AllQueuesAsync(client, nodes, accepted, token))
+                await Task.Delay(250, token);
+            return true;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or InvalidDataException
+            or InvalidOperationException or TimeoutException or FormatException)
+        {
+            // Keep the receiver gate closed. A lost acceptance header can hide a committed
+            // message, so queue depth alone cannot reconstruct the accepted set.
+            int errors = samples.Count - accepted;
+            string reason = token.IsCancellationRequested ? "Backlog seed deadline exceeded" : ex.Message;
+            var row = new CampaignRow("feature-results.json", label, "accepted message/s", "load", bytes,
+                concurrency, repetition, accepted / loadSeconds, null, null, null, null, null,
+                resources?.CpuMillisecondsPerMessage, resources?.PeakWorkingSetBytes / 1048576d,
+                errors, errors > 0 ? false : null, null, errors > 0 ? "FAIL" : "INCONCLUSIVE", loadSeconds);
+            var result = new { SchemaVersion = 1, Rows = new[] { row }, Resources = resources, Samples = samples,
+                SeedError = reason, ExpectedDeliveries = accepted, row.Integrity };
+            await AdmissionRunner.PublishAsync(Path.Combine(output, "feature-results.json"),
+                JsonSerializer.Serialize(result, JsonOptions), CancellationToken.None);
+            return false;
+        }
     }
 
     private static async Task<bool> AllQueuesAsync(HttpClient client, IReadOnlyList<Uri> nodes, int expected,

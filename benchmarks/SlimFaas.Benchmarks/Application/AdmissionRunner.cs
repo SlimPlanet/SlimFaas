@@ -25,6 +25,8 @@ internal static class AdmissionRunner
         int concurrency = args.GetInt("concurrency", 16, 1, 1024);
         string output = Path.GetFullPath(args.Get("output", "artifacts/admission"));
         Directory.CreateDirectory(output);
+        string destination = Path.Combine(output, "admission.json");
+        if (Path.Exists(destination)) throw new ArgumentException("Output already contains admission.json. Use a fresh directory.");
         string? receipts = args.GetOptional("receipts");
         if (receipts is not null && (scenario != "mixed" || count < 4))
             throw new ArgumentException("Receipts require a mixed workload with at least four messages.");
@@ -120,8 +122,19 @@ internal static class AdmissionRunner
             Counters = delta, Resources = resources, Samples = samples,
             Run = run, Receipts = evidence, Integrity = integrity
         };
-        await File.WriteAllTextAsync(Path.Combine(output, "admission.json"), JsonSerializer.Serialize(result), deadline.Token);
+        await PublishAsync(destination, JsonSerializer.Serialize(result), deadline.Token);
         return result.Failures == 0 && integrity != false ? 0 : 1;
+    }
+
+    internal static async Task PublishAsync(string destination, string json, CancellationToken token)
+    {
+        string temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temporary, json, token);
+            File.Move(temporary, destination, overwrite: false);
+        }
+        finally { File.Delete(temporary); }
     }
 
     internal static async Task ValidateStreamAsync(Stream body, byte[] buffer, int read, bool chat, CancellationToken token)
