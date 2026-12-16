@@ -108,6 +108,27 @@ public sealed class FeatureEvidenceTests
     }
 
     [Fact]
+    public async Task Admission_report_does_not_infer_delivery_from_acceptance()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory, "admission.json"), """
+                {"Scenario":"mixed","Failures":0,"Concurrency":16,"RequestsPerSecond":123,"P99Ms":31,
+                "Resources":{"CpuMillisecondsPerMessage":1,"CpuSeconds":2,"PeakWorkingSetBytes":1048576}}
+                """);
+            string output = Path.Combine(directory, "export.md");
+            Assert.Equal(0, await CampaignReport.WriteAsync(directory, output));
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            var row = report.RootElement.GetProperty("Rows")[0];
+            Assert.Equal("INCONCLUSIVE", row.GetProperty("Verdict").GetString());
+            Assert.Equal(31, row.GetProperty("P99Milliseconds").GetDouble());
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("DeliveredPerSecond").ValueKind);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
     public async Task Campaign_export_keeps_failed_integrity_when_resources_are_missing_and_preserves_raw_bytes()
     {
         string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));

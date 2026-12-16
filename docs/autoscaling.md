@@ -867,6 +867,12 @@ replacement.
 
 ---
 
+### Admission and demand
+
+[Per-pod admission](functions.md#per-pod-admission) reuses the leader's target discovery, query evaluator and HTTP fetch when scaling and admission are both due. It can run without a scaling trigger. Sleeping pods have no scrape. Ready targets use idle, active and pressure intervals in milliseconds (defaults 5000, 1000, 250). Set `50 ≤ Pressure ≤ Active ≤ Idle ≤ 300000`. Near a threshold or while work waits, collection accelerates. Jitter, per-target backoff and bounded parallelism limit repeated polling. Fast samples stay separate from the scaler's regular history.
+
+For modes selecting a sync pod, gateways report disjoint waiting and executing counts. Ready and running durable work comes from the shared queue once. Delayed retries enter demand when eligible. Pending requests remain visible even if every pod is blocked. Running streams protect active work during scale-down.
+
 ## Debug HTTP endpoints
 
 SlimFaas exposes two **debug HTTP endpoints** to help you understand:

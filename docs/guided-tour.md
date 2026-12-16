@@ -107,6 +107,40 @@ Expect a greeting, a Fibonacci result (`55` for input `10`), a PNG download and 
 
 **In the UI:** observe the caller → SlimFaas → function path. Recursive requests also create function-to-function traffic. In native local mode, processes share loopback addresses, so caller attribution cannot reproduce every distinction available between Kubernetes pods.
 
+### Share seven worker slots
+
+For this optional exercise use the repository checkout, the .NET SDK and a separate terminal. From the repository root, start a dedicated three-gateway cluster. Its sample worker starts on demand. Stop it with Ctrl+C when finished.
+
+```bash
+dotnet run --project src/SlimFaas --no-launch-profile -- local up -f "$PWD/slimfaas.local.admission.yaml"
+```
+
+Use a second terminal. The worker simulates a generic SSE feed and an OpenAI-compatible streaming response. No model or API key is required.
+
+```bash
+gateway=http://127.0.0.1:30120
+worker="$gateway/function/fibonacci1"
+curl -iN "$worker/tour/events"
+curl -iN -H 'Content-Type: application/json' -d '{"stream":true}' "$worker/v1/chat/completions"
+curl -i "$worker/tour/events?status=429"
+```
+
+Look for the original events, the final `[DONE]` in the chat response and the worker's `Retry-After` on 429. Now occupy all seven slots across three gateways. The first stream ends early. The other six hold the queue-depth rule closed.
+
+```bash
+for i in {0..6}; do
+  delay=15000
+  if [ "$i" = 0 ]; then delay=8000; fi
+  curl -fsSN "http://127.0.0.1:$((30121 + i % 3))/function/fibonacci1/tour/events?delay=$delay" &
+done
+sleep 3
+curl -i -H 'Content-Type: application/json' -d '{"input":10}' "$gateway/async-function/fibonacci1/compute"
+curl -fsS http://127.0.0.1:30121/metrics | grep '^slimfaas_function_queue_.*fibonacci1'
+wait
+```
+
+The worker advertises seven slots against a static ceiling of ten. The queued request gets 202 and waits. With `Async.UseMetrics` set to `false`, the first free slot allows delivery while the rule still blocks sync calls. Set it to `true` in the manifest and restart to make delivery wait until the worker reports a depth of one or less. See [per-pod admission](functions.md#per-pod-admission) for all modes.
+
 ### Understand private access
 
 ```bash

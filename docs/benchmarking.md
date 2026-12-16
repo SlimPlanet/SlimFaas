@@ -4,6 +4,28 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+## Per-pod admission
+
+Start the [admission tour](guided-tour.md#share-seven-worker-slots) and warm each gateway with a call to `/function/fibonacci1/hello/admission`. Run each scenario separately from the repository root. Build the Release driver before measuring.
+
+```bash
+dotnet build benchmarks/SlimFaas.Benchmarks -c Release
+driver=benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dll
+dotnet "$driver" admission --scenario warm --concurrency 16 --messages 3000 --output artifacts/admission/warm
+dotnet "$driver" admission --scenario mixed --concurrency 16 --messages 240 --output artifacts/admission/mixed
+dotnet "$driver" report --campaign artifacts/admission --output artifacts/admission/export.md
+```
+
+The driver rotates requests across ports 30121–30123. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts.
+
+For a fixed control, set all three `ScrapeMs` values to 250. Compare the same binary and workload against the adaptive intervals. To check the disabled path, remove the entire admission annotation on both revisions.
+
+For real failover on a POSIX host with HTTP/2-capable curl, stop the tour and use fresh output directories. Pass a published Native AOT executable and the published sample to the fault test. It starts its own cluster and suspends the elected gateway while seven streams occupy the worker.
+
+```bash
+python3 .bin/test-admission-local.py --runtime artifacts/native/SlimFaas --worker artifacts/function/Fibonacci.dll --output artifacts/admission-faults
+```
+
 ## CPU, RAM and throughput
 
 The application benchmarks already export these measurements. Unit tests check

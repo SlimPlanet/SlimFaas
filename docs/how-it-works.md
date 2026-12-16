@@ -276,6 +276,10 @@ sequenceDiagram
 
 A synchronous call waits for a usable replica and the application's response, subject to configured timeouts. Visibility failures are represented as `404`. A wake endpoint only requests activity and returns `204`; it is not a readiness wait. Streaming responses do not require buffering the whole response in memory.
 
+### Coordinating HTTP capacity
+
+With [per-pod admission](functions.md#per-pod-admission), the leader shares compact samples tagged with pod identity, term, sequence and original collection time. Followers exchange demand and refresh their cursor through the internal peer route. Replaying a sample preserves its expiry. Only strict modes persist capacity changes and claims. SlimData applies the budget and queue commands through its existing replicated batches and snapshots. Each strict claim checks the leader term, budget revision and selected incarnation. A lower limit invalidates idle grants. An async dequeue or another gateway can reclaim unused slots atomically. Live streams keep their claim until completion without per-event coordination.
+
 ## Asynchronous calls and callbacks
 
 ```mermaid

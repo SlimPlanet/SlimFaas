@@ -18,7 +18,7 @@ internal static class CampaignReport
         if (!Directory.Exists(root) || Path.GetExtension(destination) != ".md")
             throw new ArgumentException("--campaign must exist and --output must end in .md.");
         string[] sources = Directory.GetFiles(root, "*.json", SearchOption.AllDirectories)
-            .Where(path => Path.GetFileName(path) is "results.json" or "operations.json" or "feature-results.json" or "summary.json")
+            .Where(path => Path.GetFileName(path) is "results.json" or "operations.json" or "feature-results.json" or "summary.json" or "admission.json")
             .Order(StringComparer.Ordinal).ToArray();
         string[] outputs = [destination, Path.ChangeExtension(destination, ".json"), Path.ChangeExtension(destination, ".csv")];
         if (outputs.Any(path => sources.Contains(path, StringComparer.OrdinalIgnoreCase)))
@@ -55,6 +55,19 @@ internal static class CampaignReport
                         rows.Add(HttpRow(relative, run));
                     if (source.TryGetProperty("AsyncWorkloads", out JsonElement focused) && focused.ValueKind == JsonValueKind.Array)
                         foreach (JsonElement run in focused.EnumerateArray()) rows.Add(HttpRow(relative, run, focused: true));
+                }
+                else if (Path.GetFileName(path) == "admission.json")
+                {
+                    string scenario = source.GetProperty("Scenario").GetString()!;
+                    long errors = source.GetProperty("Failures").GetInt64();
+                    JsonElement resources = Property(source, "Resources");
+                    // Queue drain alone cannot establish one receipt per accepted message.
+                    bool? integrity = scenario == "warm" ? errors == 0 : null;
+                    rows.Add(new CampaignRow(relative, "admission-" + scenario, "request/s",
+                        scenario == "warm" ? "load" : "load + drain", null, (int?)Number(source, "Concurrency"),
+                        1, Number(source, "RequestsPerSecond"), null, null, null, null, Number(source, "P99Ms"),
+                        Number(resources, "CpuMillisecondsPerMessage"), MiB(resources), errors, integrity, null,
+                        Verdict(errors, integrity, resources), Number(source, "Seconds")));
                 }
                 else if (source.TryGetProperty("report", out JsonElement report))
                 {

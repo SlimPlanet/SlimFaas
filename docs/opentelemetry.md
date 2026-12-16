@@ -174,6 +174,10 @@ Scrape `/metrics` for the two Prometheus series below. Both use `direction` (`in
 - `slimfaas_application_http_requests_total` counts incoming requests and upstream responses at header arrival, using the observed version. Incoming requests include probes and metric scrapes. Failed negotiation has no upstream response.
 - `slimfaas_application_http_connections` counts open connections, including idle pooled sockets. Several simultaneous HTTP/2 streams may share one socket.
 
+## HTTP admission
+
+The `SlimFaas.Admission` meter records `wait` and `sample_age` histograms in milliseconds, `scrape_bytes`, `rejections` by HTTP status and `uncertain` for ambiguous backend completion. Use the `slimfaas_admission_` prefix on `/metrics`. No request IDs, tokens, pod addresses or queries appear as labels. Review increases in uncertainty alongside gateway logs and pod lifecycle events before replacing an unresponsive worker.
+
 ## SlimData HTTP metrics
 
 `slimfaas_slimdata_http_requests_total` counts incoming requests on the private peer port by `operation` and negotiated `protocol`. Operations are `batch`, `files`, `protocol`, `raft` and `membership`. These counts include rejected requests. During normal operation, batches, file transfers and protocol checks prefer HTTP/2. Raft messages and membership announcements use HTTP/1.1.
