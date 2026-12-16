@@ -313,7 +313,7 @@ internal sealed class PodEvaluator
         }
 
         double? reported = _capacity is null ? null : Value(_capacity);
-        int? capacity = reported is >= 0 and <= int.MaxValue && reported == Math.Truncate(reported.Value)
+        int? capacity = reported is >= 0 and <= int.MaxValue && double.IsInteger(reported.Value)
             ? (int)reported.Value : null;
         bool valid = true, pressure = capacity == 0;
         for (int i = 0; i < _queries.Length; i++)

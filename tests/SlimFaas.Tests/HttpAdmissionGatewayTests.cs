@@ -1,0 +1,181 @@
+using System.Collections.Immutable;
+using DotNext;
+using DotNext.Net.Cluster.Consensus.Raft;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using SlimData;
+using SlimData.Commands;
+using SlimFaas.Database;
+using SlimFaas.Kubernetes;
+
+namespace SlimFaas.Tests;
+
+public sealed class HttpAdmissionGatewayTests
+{
+    private static readonly PodInformation Pod = new("worker-1", true, true, "10.0.0.1", "worker", [80])
+    {
+        Uid = "A", EndpointUrl = "http://10.0.0.1:80"
+    };
+
+    // Exercise the gateway against the actual commit and proof checks with a controllable Raft term.
+    private sealed class Gateway
+    {
+        internal readonly SlimDataState Data = new(
+            ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
+            ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty,
+            ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
+        internal readonly AdmissionState State = new();
+        internal readonly Mock<IDatabaseService> Database = new(MockBehavior.Strict);
+        internal readonly Mock<ISlimFaasQueue> Queue = new(MockBehavior.Strict);
+        internal readonly Mock<IRaftCluster> Cluster = new();
+        internal readonly HttpAdmission Service;
+        internal DeploymentInformation Function;
+        internal HttpBudget Budget => HttpAdmissionStore.Read(Data.CapturePayload(), "worker")!;
+
+        internal Gateway(AdmissionMode mode, int pending = 0)
+        {
+            Function = new("worker", "local", [Pod], new(), 1, EndpointReady: true, Admission: new()
+            {
+                Sync = new(mode, pending, 5), Shared = new() { MaxConcurrencyQuery = "max(limit)" }
+            });
+            var replicas = new Mock<IReplicasService>();
+            replicas.SetupGet(r => r.Deployments).Returns(() => new DeploymentsInformations([Function], new(1, []), []));
+            var supplier = new Mock<ISupplier<SlimDataPayload>>();
+            supplier.Setup(s => s.Invoke()).Returns(Data.CapturePayload);
+            Cluster.SetupGet(c => c.AuditTrail.Term).Returns(1L);
+            Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>()))
+                .ReturnsAsync((HttpAdmissionMutation command) => Apply(command));
+            Service = new HttpAdmission(State, replicas.Object, Database.Object, supplier.Object, Cluster.Object,
+                Microsoft.Extensions.Options.Options.Create(new SlimFaas.Options.SlimFaasOptions()), NullLogger<HttpAdmission>.Instance);
+            State.Publish(new("worker", "A", 1, 1, State.Now, 5000, 1, true, false));
+            if (Function.Admission!.Strict)
+                Apply(new()
+                {
+                    Function = "worker", Term = 1, Revision = 1, Maximum = 1,
+                    Pods = [new(Pod.Ip, "A", 1, true, true)], Batched = mode == AdmissionMode.StrictBatched
+                });
+        }
+
+        internal SlimDataBatchOperationResult Apply(HttpAdmissionMutation command)
+        {
+            HttpAdmissionStore.Validate(command);
+            var result = new SlimDataBatchOperationResult();
+            HttpAdmissionStore.Apply(command, Data, State.Clock.GetUtcNow().Ticks, result);
+            return result;
+        }
+
+        internal Task<DispatchLease> Enter(CancellationToken token = default) => Service.EnterAsync(Function, token);
+    }
+
+    [Theory]
+    [InlineData(AdmissionMode.Local)]
+    [InlineData(AdmissionMode.Strict)]
+    [InlineData(AdmissionMode.StrictBatched)]
+    public async Task Releasing_a_slot_wakes_one_waiter_and_cancellation_removes_it(AdmissionMode mode)
+    {
+        var gateway = new Gateway(mode, pending: 1);
+        var first = await gateway.Enter();
+        Assert.Equal(Pod.EndpointUrl, first.BaseUrl);
+        using var cancellation = new CancellationTokenSource();
+        var cancelled = gateway.Enter(cancellation.Token);
+        Assert.Equal(new HttpDemand(1, 1), gateway.State.Demand("worker"));
+        Assert.Equal(429, (await gateway.Enter()).Error);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        Assert.Equal(new HttpDemand(0, 1), gateway.State.Demand("worker"));
+
+        var next = gateway.Enter();
+        Assert.False(next.IsCompleted);
+        await gateway.Service.FinishAsync("worker", first, false);
+        var second = await next.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("A", second.Uid);
+        Assert.Equal(new HttpDemand(0, 1), gateway.State.Demand("worker"));
+        await gateway.Service.FinishAsync("worker", second, false);
+        Assert.Equal(0, gateway.State.Demand("worker").Total);
+        if (mode == AdmissionMode.Local) gateway.Database.VerifyNoOtherCalls();
+        else Assert.DoesNotContain(gateway.Budget.Slots, slot => slot.Id.Length > 0);
+    }
+
+    [Fact]
+    public async Task Abandoned_acquisition_releases_the_exact_claim_if_it_commits_late()
+    {
+        var gateway = new Gateway(AdmissionMode.Strict);
+        var commit = new TaskCompletionSource<SlimDataBatchOperationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = new TaskCompletionSource<HttpAdmissionMutation>(TaskCreationOptions.RunContinuationsAsynchronously);
+        HttpAdmissionMutation? pending = null;
+        gateway.Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>()))
+            .Returns((HttpAdmissionMutation command) =>
+            {
+                if (command.Action == HttpAdmissionAction.Acquire)
+                {
+                    pending = command;
+                    return commit.Task;
+                }
+                var result = gateway.Apply(command);
+                released.SetResult(command);
+                return Task.FromResult(result);
+            });
+        using var cancellation = new CancellationTokenSource();
+        var request = gateway.Enter(cancellation.Token);
+        Assert.NotNull(pending);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        Assert.Equal(0, gateway.State.Demand("worker").Total);
+        Assert.False(released.Task.IsCompleted);
+
+        commit.SetResult(gateway.Apply(pending));
+        Assert.Equal(pending with { Action = HttpAdmissionAction.Release },
+            await released.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Empty(gateway.Budget.Slots);
+    }
+
+    [Fact]
+    public async Task Lost_consensus_or_a_new_term_prevents_dispatch_and_an_unknown_outcome_remains_charged()
+    {
+        var gateway = new Gateway(AdmissionMode.StrictBatched);
+        gateway.Cluster.SetupGet(c => c.ConsensusToken).Returns(new CancellationToken(true));
+        Assert.Equal(429, (await gateway.Enter()).Error);
+        gateway.Cluster.SetupGet(c => c.ConsensusToken).Returns(CancellationToken.None);
+        gateway.Cluster.SetupGet(c => c.AuditTrail.Term).Returns(2L);
+        Assert.Equal(429, (await gateway.Enter()).Error);
+        gateway.Database.VerifyNoOtherCalls();
+
+        gateway.Cluster.SetupGet(c => c.AuditTrail.Term).Returns(1L);
+        var lease = await gateway.Enter();
+        Assert.NotNull(lease.Reservation);
+        await gateway.Service.FinishAsync("worker", lease, true);
+        Assert.True(Assert.Single(gateway.Budget.Slots).Uncertain);
+        Assert.Equal(429, (await gateway.Enter()).Error);
+        Assert.Equal(0, gateway.State.Demand("worker").Total);
+    }
+
+    [Fact]
+    public async Task Replaced_pod_returns_the_unsent_attempt_and_rejects_the_old_proof()
+    {
+        var gateway = new Gateway(AdmissionMode.Strict);
+        await SlimDataInterpreter.DoListLeftPushBatchAsync(new()
+        {
+            Items = [new() { Key = "Queue:worker", Identifier = "job", NowTicks = DateTime.UtcNow.Ticks,
+                Value = new byte[] { 42 }, RetryTimeout = 30, Retries = [1], HttpStatusCodesWorthRetrying = [500] }]
+        }, gateway.Data);
+        var original = gateway.Function;
+        var service = gateway.Service;
+        var first = Assert.Single(await service.DequeueAsync(original, gateway.Queue.Object, [], 1));
+        Assert.NotNull(first.ProducerToken);
+        Assert.Equal(Pod.EndpointUrl, service.AsyncAddress(original, first.ReservedIp));
+        gateway.Function = original with { Pods = [Pod with { Uid = "replacement" }] };
+        Assert.Null(service.AsyncAddress(original, first.ReservedIp));
+        await service.ReturnUnsentAsync("worker", first);
+
+        gateway.Function = original;
+        var retry = Assert.Single(await service.DequeueAsync(original, gateway.Queue.Object, [], 1));
+        Assert.Equal(first.TryNumber, retry.TryNumber);
+        Assert.NotEqual(first.ProducerToken, retry.ProducerToken);
+        Assert.False((await service.CompleteAsync("worker", "job", 200, first.ProducerToken, "Http")).Applied);
+        Assert.True((await service.CompleteAsync("worker", "job", 202, retry.ProducerToken, "Http")).Applied);
+        Assert.False((await service.CompleteAsync("worker", "job", 200, first.ProducerToken, "Callback")).Applied);
+        Assert.True((await service.CompleteAsync("worker", "job", 200, retry.ProducerToken, "Callback")).Applied);
+        Assert.Empty(gateway.Data.Queues["Queue:worker"]);
+        gateway.Queue.VerifyNoOtherCalls();
+    }
+}

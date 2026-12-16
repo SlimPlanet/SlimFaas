@@ -66,6 +66,11 @@ public sealed class AdmissionTests
         Assert.False(Read(5, 9).Eligible);
         Assert.False(Read(1, 4).Eligible);
         Assert.True(Read(3, 2).Eligible);
+        Assert.Equal(0, Read(0, 0, 0).Capacity);
+        Assert.Equal(int.MaxValue, Read(0, 0, int.MaxValue).Capacity);
+        Assert.Null(Read(0, 0, (double)int.MaxValue + 1).Capacity);
+        Assert.Null(Read(0, 0, double.BitDecrement(2)).Capacity);
+        Assert.Null(Read(0, 0, double.BitIncrement(2)).Capacity);
         Assert.Null(Read(0, 0, 1.5).Capacity);
         Assert.Null(Read(0, 0, -1).Capacity);
         var partial = evaluator.Evaluate("worker", "A", 1, 2, 10100, 250, new Dictionary<string, double> { ["load"] = 0 });

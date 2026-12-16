@@ -636,7 +636,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         return ticks;
     }
 
-    private async Task WaitForReadBarrierAsync(CancellationToken token = default)
+    private async Task WaitForReadBarrierAsync(CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(ReadBarrierTimeout);
@@ -672,7 +672,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
 
     private async Task<byte[]?> DoGetAsync(string key)
     {
-        await WaitForReadBarrierAsync().ConfigureAwait(false);
+        await WaitForReadBarrierAsync(CancellationToken.None).ConfigureAwait(false);
         var data = SimplePersistentState.Invoke();
         if (TryReadExpireAtFromKeyValues(data, key, out var expireAt) &&
             expireAt <= DateTime.UtcNow.Ticks)
@@ -687,7 +687,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
 
     private async Task<IDictionary<string, byte[]>> DoHashGetAllAsync(string key)
     {
-        await WaitForReadBarrierAsync().ConfigureAwait(false);
+        await WaitForReadBarrierAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
         if (TryReadExpireAtFromHashsets(data, key, out var expireAt) &&
