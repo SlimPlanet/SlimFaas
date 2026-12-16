@@ -51,12 +51,13 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 {
                     if (f.Admission.Sync.Mode == AdmissionMode.Default && f.Pods.Any(p => p.Ready == true))
                     {
+                        if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
                         if (f.Admission.Async.UseMetrics) load.StartDefault();
                         return new(null, f.Admission.Async.UseMetrics ? string.Empty : null, null);
                     }
                     if (f.Admission.Sync.Mode != AdmissionMode.Default)
                     {
-                        var lease = await TryStartAsync(f, load, remaining, waiting, token);
+                        var lease = await TryStartAsync(f, load, started, timeout, waiting, token);
                         if (lease is not null)
                         {
                             if (waiting && lease.Uid is not null)
@@ -69,6 +70,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                         }
                     }
                 }
+                if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
                 if (!waiting)
                 {
                     if (!load.TryWait(sync.MaxPendingPerGateway)) return Reject(429);
@@ -96,7 +98,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     }
 
     private async Task<DispatchLease?> TryStartAsync(DeploymentInformation f, FunctionLoad load,
-        TimeSpan remaining, bool waiting, CancellationToken token)
+        long started, TimeSpan timeout, bool waiting, CancellationToken token)
     {
         string name = f.Deployment;
         var strict = f.Admission!.Strict;
@@ -104,7 +106,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var budget = strict ? HttpAdmissionStore.Read(payload, name) : null;
         if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.ConsensusToken.IsCancellationRequested))
             return null;
-        var pod = load.TryStart(f, state, strict ? p => CanUse(payload, budget!, f, p, false) : null, waiting);
+        var eligible = strict ? Candidates(payload, name, budget!, state.Clock.GetUtcNow().Ticks, false) : null;
+        if (eligible is { Count: 0 }) return null;
+        var pod = load.TryStart(f, state, eligible is null ? null :
+            p => eligible.Contains((AdmissionState.Identity(p), Proxy.RoutingTarget(p))), waiting);
         if (pod is null) return null;
         string uid = AdmissionState.Identity(pod);
         bool acquired = false;
@@ -115,8 +120,15 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 strict && sample is not null && sample.Term != budget!.Term) return null;
             if (strict)
             {
+                if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
                 claim = Request(f, pod, budget!, sample, HttpAdmissionAction.Acquire);
                 var operation = db.ExecuteHttpAdmissionAsync(claim);
+                var remaining = timeout - state.Clock.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero)
+                {
+                    _ = ReleaseLateAsync(operation, claim);
+                    return Reject(503);
+                }
                 try
                 {
                     if (!(await operation.WaitAsync(remaining, state.Clock, token)).Applied) return null;
@@ -140,6 +152,12 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             }
             if (current is not null) AdmissionTelemetry.Age.Record(state.Now - current.TimestampMs);
             var lease = new DispatchLease(Address(pod), uid, claim);
+            if (state.Clock.GetElapsedTime(started) >= timeout || token.IsCancellationRequested)
+            {
+                if (claim is not null) await ReleaseAsync(claim, false);
+                token.ThrowIfCancellationRequested();
+                return Reject(503);
+            }
             acquired = true;
             return lease;
         }
@@ -228,11 +246,37 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         }
     }
 
-    private bool CanUse(SlimDataPayload payload, HttpBudget budget, DeploymentInformation f, PodInformation p, bool asyncPath)
+    // Only a selection hint. SlimData validates the chosen pod again at commit.
+    // Build this once outside the local load lock, including stream and queue work.
+    internal static HashSet<(string Uid, string Target)> Candidates(SlimDataPayload payload, string function,
+        HttpBudget budget, long now, bool asyncPath)
     {
-        var policy = budget.Pods.FirstOrDefault(b => b.Incarnation == AdmissionState.Identity(p));
-        return policy is not null && policy.Target == Proxy.RoutingTarget(p) && (asyncPath ? policy.Async : policy.Sync) &&
-            HttpAdmissionStore.Available(payload, f.Deployment, budget, policy, state.Clock.GetUtcNow().Ticks) > 0;
+        var byUid = new Dictionary<string, int>(StringComparer.Ordinal);
+        int occupied = 0;
+        foreach (var slot in budget.Slots)
+        {
+            if (!slot.CountsAt(now)) continue;
+            if (++occupied >= budget.Maximum) return [];
+            byUid[slot.Incarnation] = byUid.GetValueOrDefault(slot.Incarnation) + 1;
+        }
+        var targets = DurableStreamStore.CountRunning(payload, function, out int streams);
+        occupied += streams;
+        if (occupied >= budget.Maximum) return [];
+        foreach (var attempt in payload.Queue("Queue:" + function).Active)
+        {
+            if (!attempt.IsRunning(now)) continue;
+            if (++occupied >= budget.Maximum) return [];
+            string target = attempt.GetLastReservedIp();
+            targets[target] = targets.GetValueOrDefault(target) + 1;
+        }
+        HashSet<(string Uid, string Target)> eligible = [];
+        foreach (var policy in budget.Pods)
+        {
+            if (!(asyncPath ? policy.Async : policy.Sync)) continue;
+            if (byUid.GetValueOrDefault(policy.Incarnation) + targets.GetValueOrDefault(policy.Target) < policy.Capacity)
+                eligible.Add((policy.Incarnation, policy.Target));
+        }
+        return eligible;
     }
 
     private HttpAdmissionMutation Request(DeploymentInformation f, PodInformation pod, HttpBudget budget,
@@ -252,6 +296,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var payload = strict ? data.Invoke() : default;
         var budget = strict ? HttpAdmissionStore.Read(payload, f.Deployment) : null;
         if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.LeadershipToken.IsCancellationRequested)) return [];
+        var eligible = strict ? Candidates(payload, f.Deployment, budget!, state.Clock.GetUtcNow().Ticks, true) : null;
+        if (eligible is { Count: 0 }) return [];
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var reservation in running)
             counts[reservation.ReservedIp] = counts.GetValueOrDefault(reservation.ReservedIp) + 1;
@@ -265,7 +311,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             if (strict && sample is not null && sample.Term != budget!.Term) continue;
             if (!strict)
                 return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
-            if (!CanUse(payload, budget!, f, pod, true)) continue;
+            if (!eligible!.Contains((AdmissionState.Identity(pod), target))) continue;
             var request = Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available };
             var result = await db.ExecuteHttpAdmissionAsync(request);
             if (!result.Applied || result.QueueItems is null) return [];
@@ -302,11 +348,12 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         }
     }
 
-    internal async Task<bool> FailPreparationAsync(string function, string id, int status, string token)
+    internal async Task<bool> FailPreparationAsync(string function, string id, int status, string token, bool strict)
     {
         var mutation = new HttpAdmissionMutation
         {
-            Function = function, Id = id, Action = HttpAdmissionAction.Response, Status = status,
+            Function = function, Id = id, Status = status,
+            Action = strict ? HttpAdmissionAction.Response : HttpAdmissionAction.WorkerResponse,
             Source = "Preparation", ProofHash = StreamPublication.HashText(token)
         };
         try
@@ -336,7 +383,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         int remaining = 32;
         foreach (var item in queue.Expired(now))
         {
-            if (!item.IsFinished(now) || !budget.Awaiting.TryGetValue(item.Id, out var proof) ||
+            if (!item.IsFinished(now) || HttpAdmissionStore.Recoverable(budget, item, now) || !budget.Awaiting.TryGetValue(item.Id, out var proof) ||
                 !HttpAdmissionStore.MatchesProof(function, item, proof)) continue;
             var result = await db.ExecuteHttpAdmissionAsync(new()
             {
@@ -370,12 +417,13 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         return Address(selected);
     }
 
-    internal async Task<SlimDataBatchOperationResult> CompleteAsync(string function, string id, int status, string? token, string source)
+    internal async Task<SlimDataBatchOperationResult> CompleteAsync(string function, string id, int status, string? token, string source, bool worker = false)
     {
         var result = await db.ExecuteHttpAdmissionAsync(new()
         {
             Function = function, Id = id, Status = status, Source = source,
-            Action = source is "Callback" or "LegacyCallback" ? HttpAdmissionAction.Callback : HttpAdmissionAction.Response,
+            Action = worker ? HttpAdmissionAction.WorkerResponse :
+                source is "Callback" or "LegacyCallback" ? HttpAdmissionAction.Callback : HttpAdmissionAction.Response,
             ProofHash = token is null ? null : StreamPublication.HashText(token)
         });
         if (result.Applied && result.ElementId == id && token is null && source is "Callback" or "LegacyCallback")

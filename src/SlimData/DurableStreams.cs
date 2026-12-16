@@ -257,14 +257,20 @@ public static partial class DurableStreamStore
             .Count(item => item is not null && item.Function == function &&
                 item.State is "Running" or "WaitingForCallback" && (replica is null || item.Replica == replica));
 
-    public static IReadOnlyDictionary<string, int> RunningByReplica(SlimDataPayload payload, string function)
+    public static IReadOnlyDictionary<string, int> RunningByReplica(SlimDataPayload payload, string function) =>
+        CountRunning(payload, function, out _);
+
+    internal static Dictionary<string, int> CountRunning(SlimDataPayload payload, string function, out int total)
     {
+        total = 0;
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var bytes in Hash(payload, ActiveAttemptKey).Values)
         {
             var delivery = Decode<DurableStreamDelivery>(bytes);
-            if (delivery is not null && delivery.Replica is not null && delivery.Function == function && delivery.State is "Running" or "WaitingForCallback")
-                counts[delivery.Replica] = counts.GetValueOrDefault(delivery.Replica) + 1;
+            if (delivery is null || delivery.Function != function || delivery.State is not ("Running" or "WaitingForCallback"))
+                continue;
+            total++;
+            if (delivery.Replica is { } replica) counts[replica] = counts.GetValueOrDefault(replica) + 1;
         }
         return counts;
     }

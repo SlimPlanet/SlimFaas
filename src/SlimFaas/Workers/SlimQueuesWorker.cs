@@ -284,6 +284,11 @@ public class SlimQueuesWorker(
             messages,
             active,
             stoppingToken).ConfigureAwait(false);
+        if (stoppingToken.IsCancellationRequested)
+        {
+            await ReturnBeforeShutdownAsync(functionName, preparedMessages);
+            stoppingToken.ThrowIfCancellationRequested();
+        }
         // An offloaded body delays every member of its batch, including inline requests.
         bool selectPod = UsesAdmission(function);
         bool delayedBatch = !selectPod && admission is not null && offloaded;
@@ -383,6 +388,17 @@ public class SlimQueuesWorker(
         }
     }
 
+    private async Task ReturnBeforeShutdownAsync(string function, PreparedHttpMessage?[] prepared)
+    {
+        foreach (var item in prepared)
+            if (item?.OffloadedStream is { } stream) await stream.DisposeAsync().ConfigureAwait(false);
+        if (admission is null) return;
+        var returns = prepared.OfType<PreparedHttpMessage>().Where(p => p.Message.ProducerToken is not null)
+            .Select(p => admission.ReturnUnsentAsync(function, p.Message));
+        try { await Task.WhenAll(returns).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
+    }
+
     private async Task<(PreparedHttpMessage?[] Items, bool Offloaded, bool Abort)> PrepareMessagesAsync(
         string functionName,
         bool strict,
@@ -419,7 +435,7 @@ public class SlimQueuesWorker(
             catch (Exception exception)
             {
                 logger.LogUnableToDeserializeAsyncRequestFunctionName(exception, functionName, message.Id);
-                if (!await FailPreparationAsync(functionName, message.Id, strict ? message.ProducerToken : null,
+                if (!await FailPreparationAsync(functionName, message.Id, message.ProducerToken, strict,
                         StatusCodes.Status500InternalServerError)) abort = true;
                 continue;
             }
@@ -453,11 +469,17 @@ public class SlimQueuesWorker(
                         prepared[index] = message with { OffloadedStream = stream };
                         return;
                     }
+                    token.ThrowIfCancellationRequested();
                     prepared[index] = null;
                     if (!await FailPreparationAsync(functionName, message.Message.Id,
-                            strict ? message.Message.ProducerToken : null, OffloadedBodyUnavailableStatusCode))
+                            message.Message.ProducerToken, strict, OffloadedBodyUnavailableStatusCode))
                         Volatile.Write(ref abort, true);
                 }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await ReturnBeforeShutdownAsync(functionName, prepared);
+            throw;
         }
         catch
         {
@@ -514,6 +536,7 @@ public class SlimQueuesWorker(
             }
             return pulled.Stream;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
             logger.LogUnableToLoadOffloadedBodyFor(exception, request.OffloadedFileId, queueElementId);
@@ -521,7 +544,7 @@ public class SlimQueuesWorker(
         }
     }
 
-    private async Task ObserveCompletionAsync(
+    internal async Task ObserveCompletionAsync(
         Task<HttpResponseMessage> responseTask,
         TrackedHttpRequest request)
     {
@@ -570,6 +593,14 @@ public class SlimQueuesWorker(
             while (_completedRequests.TryPeek(out CompletedHttpRequest completed))
             {
                 TrackedHttpRequest request = completed.Request;
+                if (admission is not null && request.DispatchToken is not null &&
+                    _supersedingReservations.TryGetValue(request.FunctionName, out var superseding) &&
+                    superseding.TryGetValue(request.Id, out var newer))
+                {
+                    // The older proof cannot settle this locally held, undispatched retry.
+                    await admission.ReturnUnsentAsync(request.FunctionName, newer);
+                    superseding.Remove(request.Id);
+                }
                 if (completed.Error is HttpPreparationException { Expired: true } && request.DispatchToken is { } token)
                 {
                     if (callbacks.Count != 0) break;
@@ -581,7 +612,7 @@ public class SlimQueuesWorker(
                     RecordCompletion(request.FunctionName, request.TargetIp, request.ActivityId);
                     continue;
                 }
-                if (request.StrictToken is not null)
+                if (admission is not null && (request.StrictToken ?? request.DispatchToken) is not null)
                 {
                     if (callbacks.Count != 0) break;
                     // One reader. Leave the prefix intact until persistence succeeds.
@@ -589,11 +620,13 @@ public class SlimQueuesWorker(
                     foreach (var next in _completedRequests)
                     {
                         var owner = next.Request;
-                        if (pending.Count == 128 || owner.StrictToken is null || owner.FunctionName != request.FunctionName ||
+                        if (pending.Count == 128 || (owner.StrictToken ?? owner.DispatchToken) is null ||
+                            owner.FunctionName != request.FunctionName ||
+                            _supersedingReservations.GetValueOrDefault(owner.FunctionName)?.ContainsKey(owner.Id) == true ||
                             next.Error is HttpPreparationException { Expired: true })
                             break;
                         pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
-                            owner.StrictToken, next.Source));
+                            owner.StrictToken ?? owner.DispatchToken, next.Source, worker: owner.StrictToken is null));
                     }
                     foreach (var result in await Task.WhenAll(pending))
                     {
@@ -885,10 +918,10 @@ public class SlimQueuesWorker(
             historyHttpService.SetTickLastCall(functionName, DateTime.UtcNow.Ticks);
     }
 
-    private async Task<bool> FailPreparationAsync(string functionName, string queueElementId, string? proof, int status)
+    private async Task<bool> FailPreparationAsync(string functionName, string queueElementId, string? proof, bool strict, int status)
     {
-        if (proof is not null)
-            return await admission!.FailPreparationAsync(functionName, queueElementId, status, proof);
+        if (proof is not null && admission is not null)
+            return await admission.FailPreparationAsync(functionName, queueElementId, status, proof, strict);
         await slimFaasQueue.ListCallbackAsync(
             functionName,
             new ListQueueItemStatus

@@ -20,6 +20,8 @@ for executable examples, including failure repair and replay.
 
 [HTTP/2](functions.md#http-versions-and-streaming) applies to queue deliveries independently of the client's submission protocol. Deferred completion callbacks use the configured application listener. A disconnect after acceptance does not cancel the queued job. Delivery retains its element ID and retry policy. The existing 202 API records execution status and does not retain response bodies for SSE replay.
 
+Gateways validate the original pop transaction for internal acknowledgements in every admission mode. A previous gateway cannot settle a new attempt after a leader or policy change. A strict return waiting for publication keeps its terminal queue entry and offloaded body until the transport owner settles. During graceful cancellation the worker attempts to return the undispatched batch for up to two seconds.
+
 The dispatch deadline starts at dequeue. File recovery and cleartext HTTP protocol discovery share that deadline. If it expires before the application request starts, SlimFaas returns the unsent attempt by its original proof. An expired or replaced attempt cannot overwrite an intervening DLQ decision. If SlimData rejects a strict preparation failure before publication, the gateway retries that settlement with capped backoff and returns the unsent siblings without consuming their attempts.
 
 ## Architecture and lifecycle

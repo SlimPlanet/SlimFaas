@@ -216,8 +216,11 @@ public static class SlimDataInterpreter
         if (streamCapacity is { } capacity)
             maximum = Math.Min(maximum, capacity.Available);
 
+        var http = streamFunction is not null && queue.HasExpired(nowTicks)
+            ? HttpAdmissionStore.Read(slimDataState.CapturePayload(), streamFunction) : null;
         foreach (var element in queue.Expired(nowTicks))
-            queue = queue.Set(element.End(nowTicks, 504));
+            if (!HttpAdmissionStore.Recoverable(http, element, nowTicks))
+                queue = queue.Set(element.End(nowTicks, 504));
         foreach (var element in queue.Finished)
             queue = queue.Remove(element.Id);
 

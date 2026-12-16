@@ -198,7 +198,7 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
                 SlimDataBatchOperationKind.ListCallback ||
             (operation.Kind == SlimDataBatchOperationKind.HttpAdmission &&
              MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operation.Value)?.Action is
-                HttpAdmissionAction.Release or HttpAdmissionAction.Response or HttpAdmissionAction.Callback or HttpAdmissionAction.ReturnUnsent or HttpAdmissionAction.ExpireCallback or HttpAdmissionAction.Configure) ||
+                HttpAdmissionAction.Release or HttpAdmissionAction.Response or HttpAdmissionAction.Callback or HttpAdmissionAction.ReturnUnsent or HttpAdmissionAction.ExpireCallback or HttpAdmissionAction.WorkerResponse or HttpAdmissionAction.Configure) ||
             (operation.Kind == SlimDataBatchOperationKind.FileAdmission &&
              MemoryPackPayload.Deserialize<FileAdmissionMutation>(operation.Value)?.Action == FileAdmissionAction.CommitQueue)));
 

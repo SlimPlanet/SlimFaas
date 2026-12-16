@@ -3,7 +3,7 @@ using SlimData.Commands;
 
 namespace SlimData;
 
-public enum HttpAdmissionAction : byte { Configure, Acquire, Release, Dequeue, Response, Callback, Uncertain, ReturnUnsent, ExpireCallback }
+public enum HttpAdmissionAction : byte { Configure, Acquire, Release, Dequeue, Response, Callback, Uncertain, ReturnUnsent, ExpireCallback, WorkerResponse }
 
 [MemoryPackable]
 public sealed partial record PodBudget(string Target, string Incarnation, int Capacity, bool Sync, bool Async);
@@ -33,7 +33,11 @@ public sealed partial record HttpAdmissionMutation
 internal sealed partial record HttpSlot(string Owner, string Incarnation, string Target, string Id, bool Uncertain = false,
     long CountFromTicks = 0)
 {
-    internal bool CountsAt(long now) => Id.Length != 0 && (Uncertain || CountFromTicks <= now);
+    // Sync slots are charged immediately. Reuse the existing timestamp field for
+    // their grant time without changing the persisted MemoryPack layout.
+    internal bool CountsAt(long now) => Id.Length != 0 && (Owner.Length != 0 || Uncertain || CountFromTicks <= now);
+    internal bool Predates(long observedAt, long lastGrant) =>
+        observedAt > 0 && observedAt > (CountFromTicks == 0 ? lastGrant : CountFromTicks);
 }
 
 [MemoryPackable]
@@ -128,7 +132,7 @@ internal static class HttpAdmissionStore
 
     private static int Family(HttpAdmissionAction action, bool batched) => action switch
     {
-        HttpAdmissionAction.Callback or HttpAdmissionAction.Response or HttpAdmissionAction.ReturnUnsent => 1,
+        HttpAdmissionAction.Callback or HttpAdmissionAction.Response or HttpAdmissionAction.WorkerResponse or HttpAdmissionAction.ReturnUnsent => 1,
         HttpAdmissionAction.Acquire or HttpAdmissionAction.Release or HttpAdmissionAction.Uncertain when batched => 2,
         _ => 0
     };
@@ -167,7 +171,8 @@ internal static class HttpAdmissionStore
                 budget.Pods = m.Pods;
                 // Outstanding dispatches survive policy changes. Only confirmed retirement
                 // of their actual incarnation permits reclamation without a completion.
-                budget.Slots.RemoveAll(s => s.Id.Length == 0 || m.Retired.Contains(s.Incarnation));
+                budget.Slots.RemoveAll(s => s.Id.Length == 0 ||
+                    m.Retired.Contains(s.Incarnation) && s.Predates(m.ValidUntilTicks, budget.LastGrantTicks));
                 break;
             case HttpAdmissionAction.Acquire:
             case HttpAdmissionAction.Dequeue:
@@ -192,13 +197,15 @@ internal static class HttpAdmissionStore
                     {
                         var queue = state.Queue(operation.Key);
                         foreach (var item in queue.Expired(now))
-                            queue = queue.Set(item.End(item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks, 504));
+                            if (!Recoverable(budget, item, now))
+                                queue = queue.Set(item.End(item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks, 504));
                         state.SetQueue(operation.Key, queue);
                     }
                     SlimDataInterpreter.Pop(operation, state, result);
                     var current = state.Queue(operation.Key);
                     foreach (string id in budget.Awaiting.Keys.ToArray())
-                        if (current.Find(id)?.IsRunning(now) != true) budget.Awaiting.Remove(id);
+                        if (current.Find(id) is not { } open || !open.IsRunning(now) && !Recoverable(budget, open, now))
+                            budget.Awaiting.Remove(id);
                     // Expiry can be the only effect of a dequeue.
                     if (result.QueueItems is not { Length: > 0 }) break;
                     foreach (var item in result.QueueItems)
@@ -215,7 +222,7 @@ internal static class HttpAdmissionStore
                 else
                 {
                     if (budget.Slots.Any(s => s.Id == m.Id)) return;
-                    Acquire(budget, pod, m, available);
+                    Acquire(budget, pod, m, available, now);
                     budget.LastGrantTicks = now;
                 }
                 break;
@@ -234,13 +241,16 @@ internal static class HttpAdmissionStore
                 else
                     budget.Slots.RemoveAt(index);
                 break;
+            case HttpAdmissionAction.WorkerResponse:
+                if (!Complete(m, budget, state, now, result)) return;
+                break;
             case HttpAdmissionAction.ExpireCallback:
                 string key = "Queue:" + m.Function;
                 var expired = state.Queue(key);
                 if (DeadLetterStateMachine.IsManaged(state, key) ||
                     expired.Find(m.Id) is not { } terminal || !terminal.IsTimeout(now) || !terminal.IsFinished(now) ||
                     m.ProofHash is null || budget.Awaiting.GetValueOrDefault(m.Id) != m.ProofHash ||
-                    !MatchesProof(m.Function, terminal, m.ProofHash)) return;
+                    Recoverable(budget, terminal, now) || !MatchesProof(m.Function, terminal, m.ProofHash)) return;
                 state.SetQueue(key, expired.Remove(m.Id));
                 budget.Awaiting.Remove(m.Id);
                 result.ElementId = m.Id;
@@ -279,9 +289,9 @@ internal static class HttpAdmissionStore
         result.Applied = true;
     }
 
-    private static void Acquire(HttpBudget budget, PodBudget pod, HttpAdmissionMutation m, int available)
+    private static void Acquire(HttpBudget budget, PodBudget pod, HttpAdmissionMutation m, int available, long now)
     {
-        var slot = new HttpSlot(m.Owner, pod.Incarnation, pod.Target, m.Id);
+        var slot = new HttpSlot(m.Owner, pod.Incarnation, pod.Target, m.Id, CountFromTicks: now);
         int index = budget.Slots.FindIndex(s => s.Id.Length == 0 && s.Owner == m.Owner && s.Incarnation == pod.Incarnation);
         if (index >= 0)
         {
@@ -321,6 +331,13 @@ internal static class HttpAdmissionStore
     }
 
     private const string Pending = "pending:";
+
+    // A terminal timeout must not destroy an unsent return waiting for publication.
+    // A committed 202 has a bare proof. A late response has already settled its slot.
+    internal static bool Recoverable(HttpBudget? budget, QueueElement item, long now) =>
+        budget is not null && item.IsFinished(now) && budget.Awaiting.TryGetValue(item.Id, out var contract) &&
+        contract.StartsWith(Pending, StringComparison.Ordinal) &&
+        budget.Slots.Any(s => !s.Uncertain && s.Owner.Length == 0 && contract.AsSpan(Pending.Length).SequenceEqual(s.Id));
 
     internal static bool MatchesProof(string function, QueueElement item, string contract)
     {
@@ -368,6 +385,11 @@ internal static class HttpAdmissionStore
                 // Legacy attempts have neither a pending proof nor a strict 202.
                 if (awaitingCallback) result.ElementId = item.Id;
             }
+            else if (m.Action == HttpAdmissionAction.WorkerResponse)
+            {
+                // Internal Local and Default acknowledgements must name the exact pop.
+                if (pending || awaitingCallback || m.ProofHash != expected) return false;
+            }
             else if (awaitingCallback || m.ProofHash != expected ||
                 (!running && m.Action != HttpAdmissionAction.ReturnUnsent)) return false;
 
@@ -382,8 +404,11 @@ internal static class HttpAdmissionStore
 
             if (m.Action == HttpAdmissionAction.Response && !pending) return false;
             bool awaiting = m.Status == 202;
-            if (awaiting) budget.Awaiting[m.Id] = expected;
-            else budget.Awaiting.Remove(m.Id);
+            if (m.Action != HttpAdmissionAction.WorkerResponse)
+            {
+                if (awaiting) budget.Awaiting[m.Id] = expected;
+                else budget.Awaiting.Remove(m.Id);
+            }
             if (DeadLetterStateMachine.IsManaged(state, key))
             {
                 DeadLetterStateMachine.Apply(new DeadLetterMutation
@@ -400,7 +425,7 @@ internal static class HttpAdmissionStore
                     Key = key, NowTicks = now, CallbackElements = [new(m.Id, m.Status)]
                 }, state).AsTask().GetAwaiter().GetResult();
             // A late response can settle an old slot without settling the message.
-            if (m.Action == HttpAdmissionAction.Response && state.Queue(key).Find(m.Id) is null)
+            if (m.Action is HttpAdmissionAction.Response or HttpAdmissionAction.WorkerResponse && state.Queue(key).Find(m.Id) is null)
                 result.ElementId = item.Id;
             return true;
         }

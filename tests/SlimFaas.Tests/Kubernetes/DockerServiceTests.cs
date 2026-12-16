@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Moq;
 using SlimFaas.Kubernetes;
+using SlimData;
 
 namespace SlimFaas.Tests.Kubernetes;
 
@@ -40,6 +41,47 @@ public class DockerServiceTests
     private static string UrlEncode(string s) => WebUtility.UrlEncode(s);
 
     // === Tests ===
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Failed_inventory_cannot_retire_a_live_stream_on_the_same_container(bool inspectFails)
+    {
+        var handler = new FakeDockerHandler();
+        handler.WhenGET("/version").RespondJson(new DockerVersionResponse("1.43", "25.0.0"));
+        var labels = new Dictionary<string, string>
+        {
+            ["SlimFaas/Function"] = "true", ["SlimFaas/Namespace"] = "default", ["app"] = "worker"
+        };
+        var started = DateTimeOffset.UtcNow.AddMinutes(-1);
+        var summary = new ContainerSummary("function", ["/function"], "image", "running", "Up", labels);
+        var running = new InspectContainerResponse("function", "/function", "image", started,
+            new Inspect_Config("image", [], [], labels, new Dictionary<string, object> { ["5000/tcp"] = new() }),
+            new Inspect_State(true, 0, null, new Inspect_Health("healthy"), started, null),
+            new Inspect_NetworkSettings(null, new Dictionary<string, Inspect_EndpointSettings> { ["demo"] = new("10.0.0.20") },
+                new Dictionary<string, List<Inspect_PortBinding>?>()));
+        handler.WhenGETStartsWith("/containers/json").RespondJsonOnce(Array.Empty<ContainerSummary>());
+        handler.WhenGETStartsWith("/containers/json").RespondJsonOnce(Array.Empty<ContainerSummary>());
+        if (inspectFails)
+            handler.WhenGET("/containers/function/json").RespondJsonOnce(running, 500);
+        else
+            handler.WhenGETStartsWith("/containers/json").RespondJsonOnce(Array.Empty<ContainerSummary>(), 500);
+        handler.WhenGETStartsWith("/containers/json").RespondJson(new[] { summary });
+        handler.WhenGET("/containers/function/json").RespondJson(running);
+        handler.WhenGET($"/containers/{Dns.GetHostName()}/json").RespondJson(running);
+        var service = MakeService(handler);
+        string id = "function-" + started.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var function = new DeploymentInformation("worker", "default", [], new(), 1);
+        var previous = new DeploymentsInformations([function], new(1, []), []) { PresentReplicaIds = [id] };
+        var budget = new HttpBudget { Maximum = 1, Slots = [new("gateway", id, "10.0.0.20", "stream")] };
+        var failed = await service.ListFunctionsAsync("default", previous);
+        if (inspectFails) Assert.Null(failed.PresentReplicaIds);
+        else Assert.Same(previous, failed);
+        var refreshed = await service.ListFunctionsAsync("default", failed);
+        Assert.Contains(id, refreshed.PresentReplicaIds!);
+        foreach (var snapshot in new[] { failed, refreshed })
+            Assert.Empty(AdmissionWorker.Configuration(new(), snapshot, function, budget, 2)!.Retired);
+    }
 
     [Theory]
     [InlineData("true", true)]

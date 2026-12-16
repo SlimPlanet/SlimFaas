@@ -141,19 +141,20 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
     internal static IEnumerable<HttpAdmissionMutation> RemovedDeployments(DeploymentsInformations snapshot,
         SlimDataPayload payload, long term, HashSet<string> budgets)
     {
-        if (snapshot.PresentReplicaIds is not { } inventory) yield break;
+        if (snapshot.ObservedAtTicks <= 0 || snapshot.PresentReplicaIds is not { } inventory) yield break;
         budgets.RemoveWhere(name => !payload.KeyValues.ContainsKey(HttpAdmissionStore.Prefix + name));
         if (budgets.Count == 0) yield break;
         var functions = snapshot.Functions.Select(f => f.Deployment).ToHashSet(StringComparer.Ordinal);
         foreach (string name in budgets)
         {
             if (functions.Contains(name) || HttpAdmissionStore.Read(payload, name) is not { } budget) continue;
-            var retired = budget.Slots.Select(s => s.Incarnation).Distinct().Where(id => !inventory.Contains(id)).ToArray();
+            var retired = budget.Slots.Where(s => s.Predates(snapshot.ObservedAtTicks, budget.LastGrantTicks))
+                .Select(s => s.Incarnation).Distinct().Where(id => !inventory.Contains(id)).ToArray();
             if (budget.Maximum == 0 && budget.Pods.Length == 0 && retired.Length == 0) continue;
             yield return new()
             {
                 Action = HttpAdmissionAction.Configure, Function = name, Term = term,
-                Revision = budget.Revision + 1, Retired = retired
+                Revision = budget.Revision + 1, Retired = retired, ValidUntilTicks = snapshot.ObservedAtTicks
             };
         }
     }
@@ -183,7 +184,8 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                 sync > 0, queued > 0);
         }).OrderBy(p => p.Incarnation, StringComparer.Ordinal).ToArray();
         bool batched = f.Admission?.Sync.Mode == AdmissionMode.StrictBatched;
-        var retired = current?.Slots.Select(s => s.Incarnation).Distinct().Where(id =>
+        var retired = current?.Slots.Where(s => s.Predates(snapshot.ObservedAtTicks, current.LastGrantTicks))
+            .Select(s => s.Incarnation).Distinct().Where(id =>
             snapshot.PresentReplicaIds is { } ids ? !ids.Contains(id) :
             f.Pods.All(p => AdmissionState.Identity(p) != id || p.AppFailureReason == "ProcessExited")).ToArray() ?? [];
         if (current?.Term == term && current.Pods.SequenceEqual(pods) && current.Maximum == maximum &&
@@ -194,7 +196,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         {
             Function = f.Deployment, Action = HttpAdmissionAction.Configure, Term = term,
             Revision = (current?.Revision ?? 0) + 1, Pods = pods, Maximum = maximum,
-            Batched = batched, Retired = retired
+            Batched = batched, Retired = retired, ValidUntilTicks = snapshot.ObservedAtTicks
         };
     }
 }
