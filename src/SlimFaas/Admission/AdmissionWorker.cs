@@ -18,6 +18,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
 {
     private readonly AdmissionReporter _reporter = new();
     private long _term;
+    private long? _leaderSince;
     private DeploymentsInformations? _inventory;
     private HashSet<string>? _budgets;
 
@@ -50,6 +51,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                 {
                     _reporter.Reset();
                     _term = term;
+                    _leaderSince = null;
                     _inventory = null;
                     _budgets = null;
                 }
@@ -58,11 +60,16 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                 bool leaderNow = master.IsMaster;
                 if (!leaderNow)
                 {
+                    _leaderSince = null;
                     _inventory = null;
                     _budgets = null;
                 }
                 if (leaderNow)
                 {
+                    // A previous leader's grant time and this node's inventory
+                    // time may use skewed clocks. Fence both retirement paths
+                    // using this node's first observation of leadership.
+                    _leaderSince ??= state.Clock.GetUtcNow().Ticks;
                     if (enabled) delay = 50;
                     // Committed reservations outlive the annotation, even on the last strict function.
                     var payload = data.Invoke();
@@ -71,7 +78,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                         // Discover retained names once per leadership, then only follow
                         // existing budgets and new strict deployments.
                         _budgets ??= BudgetNames(payload);
-                        foreach (var mutation in RemovedDeployments(snapshot, payload, term, _budgets))
+                        foreach (var mutation in RemovedDeployments(snapshot, payload, term, _budgets, _leaderSince.Value))
                         {
                             if (!master.IsMaster || term != cluster.AuditTrail.Term) break;
                             await db.ExecuteHttpAdmissionAsync(mutation).WaitAsync(stoppingToken);
@@ -139,7 +146,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
             .Select(key => key[HttpAdmissionStore.Prefix.Length..]).ToHashSet(StringComparer.Ordinal);
 
     internal static IEnumerable<HttpAdmissionMutation> RemovedDeployments(DeploymentsInformations snapshot,
-        SlimDataPayload payload, long term, HashSet<string> budgets)
+        SlimDataPayload payload, long term, HashSet<string> budgets, long leaderSince = 0)
     {
         if (snapshot.ObservedAtTicks <= 0 || snapshot.PresentReplicaIds is not { } inventory) yield break;
         budgets.RemoveWhere(name => !payload.KeyValues.ContainsKey(HttpAdmissionStore.Prefix + name));
@@ -148,7 +155,8 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         foreach (string name in budgets)
         {
             if (functions.Contains(name) || HttpAdmissionStore.Read(payload, name) is not { } budget) continue;
-            var retired = budget.Slots.Where(s => s.Predates(snapshot.ObservedAtTicks, budget.LastGrantTicks))
+            var retired = budget.Slots.Where(s => snapshot.ObservedAtTicks > leaderSince &&
+                    s.Predates(snapshot.ObservedAtTicks, budget.LastGrantTicks))
                 .Select(s => s.Incarnation).Distinct().Where(id => !inventory.Contains(id)).ToArray();
             if (budget.Maximum == 0 && budget.Pods.Length == 0 && retired.Length == 0) continue;
             yield return new()
@@ -162,14 +170,14 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
     private async Task ConfigureAsync(DeploymentsInformations snapshot, DeploymentInformation f,
         HttpBudget? current, long term, CancellationToken token)
     {
-        var command = Configuration(state, snapshot, f, current, term);
+        var command = Configuration(state, snapshot, f, current, term, _leaderSince!.Value);
         if (command is null || !master.IsMaster || term != cluster.AuditTrail.Term) return;
         await db.ExecuteHttpAdmissionAsync(command).WaitAsync(token);
         state.Changed.Pulse();
     }
 
     internal static HttpAdmissionMutation? Configuration(AdmissionState state, DeploymentsInformations snapshot,
-        DeploymentInformation f, HttpBudget? current, long term)
+        DeploymentInformation f, HttpBudget? current, long term, long leaderSince = 0)
     {
         bool strict = f.Admission?.Strict == true;
         if (!strict && current is null) return null;
@@ -184,7 +192,8 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                 sync > 0, queued > 0);
         }).OrderBy(p => p.Incarnation, StringComparer.Ordinal).ToArray();
         bool batched = f.Admission?.Sync.Mode == AdmissionMode.StrictBatched;
-        var retired = current?.Slots.Where(s => s.Predates(snapshot.ObservedAtTicks, current.LastGrantTicks))
+        var retired = current?.Slots.Where(s => snapshot.ObservedAtTicks > leaderSince &&
+                s.Predates(snapshot.ObservedAtTicks, current.LastGrantTicks))
             .Select(s => s.Incarnation).Distinct().Where(id =>
             snapshot.PresentReplicaIds is { } ids ? !ids.Contains(id) :
             f.Pods.All(p => AdmissionState.Identity(p) != id || p.AppFailureReason == "ProcessExited")).ToArray() ?? [];

@@ -59,7 +59,7 @@ internal sealed class AdmissionReporter
         while (changes.Count < AdmissionReport.Limit && _pending.TryDequeue(out var name))
             changes.Add(name, Read(name, state.Load(name)));
         bool more = _pending.Count > 0 || now - _scanStarted >= AdmissionState.LifetimeMs;
-        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, more);
+        return new(node, changes, term, _cursor, _incarnation, ++_sequence, now, reset, more, _scanStarted);
     }
 
     internal int Accept(AdmissionReport sent, AdmissionSnapshot received)

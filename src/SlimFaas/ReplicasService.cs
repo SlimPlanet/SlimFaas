@@ -120,7 +120,7 @@ public class ReplicasService(
         nowUtc = _nowProvider();
         nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
         var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)
-            ? admission?.CapturePeers() : null;
+            ? admission?.CapturePeers(currentDeployments) : null;
         var streamWork = streamDemand?.Capture();
         var http = currentDeployments.Functions.Where(f => f.Admission?.SelectPod == true && admission is not null)
             .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);

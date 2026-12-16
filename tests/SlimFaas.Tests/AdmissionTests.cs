@@ -422,6 +422,39 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void Final_page_transit_counts_towards_scan_age_until_a_fresh_delta()
+    {
+        var clock = new Clock();
+        var state = new AdmissionState(clock);
+        var leader = new AdmissionState(clock);
+        leader.Retain(new([Function(AdmissionMode.Local)], new(2, [Pod with { Name = "gateway" }]), []), 1, "leader");
+        var reporter = new AdmissionReporter();
+        var history = new HistoryHttpMemoryService();
+        for (int i = 0; i < 4 * AdmissionReport.Limit; i++) Assert.True(state.Load($"f-{i}").TryWait(1));
+        string changed = "";
+        for (int i = 0; i < 4; i++)
+        {
+            if (i > 0) clock.Now += 900;
+            var page = reporter.Next(state, history, "gateway", 1);
+            Assert.Equal(i != 3, page.More);
+            if (i == 3) clock.Now += 500;
+            var reply = leader.Exchange(page, 1);
+            Assert.Equal(page.Sequence, reply.Ack);
+            reporter.Accept(page, reply);
+            Assert.True(leader.Incomplete);
+            if (i != 0) continue;
+            changed = page.Demand.Keys.First();
+            state.Load(changed).StopWaiting();
+            state.Load(changed).StartDefault();
+        }
+        var delta = reporter.Next(state, history, "gateway", 1);
+        Assert.False(delta.Reset);
+        reporter.Accept(delta, leader.Exchange(delta, 1));
+        Assert.False(leader.Incomplete);
+        Assert.Equal(1, leader.Demand(changed).Executing);
+    }
+
+    [Fact]
     public void Slow_pages_refresh_waiting_to_streaming_and_keep_the_view_incomplete_until_reconciliation()
     {
         var clock = new Clock();

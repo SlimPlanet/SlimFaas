@@ -60,6 +60,26 @@ public sealed class AdmissionScalingTests
     }
 
     [Fact]
+    public async Task New_gateway_blocks_downscale_between_inventory_publication_and_retention()
+    {
+        var fixture = new ScalingTestFixture();
+        var leader = new PodInformation("leader", true, true, "10.0.0.1", "slimfaas", [80]);
+        var snapshot = new DeploymentsInformations([new("worker", "default", [], new(), 2, Admission: Policy)],
+            new(1, [leader]), []);
+        fixture.Admission.Retain(snapshot, 1, "leader");
+        fixture.Kubernetes.Setup(k => k.ListFunctionsAsync(It.IsAny<string>(), It.IsAny<DeploymentsInformations>()))
+            .ReturnsAsync(snapshot with { SlimFaas = new(2, [leader, leader with { Name = "C", Ip = "10.0.0.2" }]) });
+        await fixture.Replicas.SyncDeploymentsAsync("default");
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.IsAny<ReplicaRequest>()), Times.Never);
+        fixture.Admission.Retain(fixture.Replicas.Deployments, 1, "leader");
+        Assert.True(fixture.Admission.Incomplete);
+        fixture.Admission.Exchange(new("C", [], 1, 0, 1, 1, fixture.Admission.Now, true), 1);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas < 2)), Times.Once);
+    }
+
+    [Fact]
     public async Task Accepted_http_only_scale_up_consumes_the_period_budget()
     {
         var fixture = new ScalingTestFixture();

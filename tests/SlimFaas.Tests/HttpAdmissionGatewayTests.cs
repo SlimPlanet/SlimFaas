@@ -905,28 +905,36 @@ public sealed class HttpAdmissionGatewayTests
         Assert.Null(HttpAdmissionStore.Read(gateway.Data.CapturePayload(), "worker"));
     }
 
-    [Fact]
-    public async Task Old_inventory_cannot_retire_a_newer_live_claim_after_election()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(500)]
+    public async Task Old_inventory_cannot_retire_a_newer_live_claim_after_election(int skewMs)
     {
-        var clock = new ManualClock();
-        var gateway = new Gateway(AdmissionMode.Strict, clock: clock);
+        var a = new ManualClock();
+        var b = new ManualClock { Utc = a.Utc.AddMilliseconds(skewMs) };
+        var gateway = new Gateway(AdmissionMode.Strict, clock: a);
         var stale = new DeploymentsInformations([], new(1, []), [])
         {
-            PresentReplicaIds = [], ObservedAtTicks = clock.Utc.Ticks - 1
+            PresentReplicaIds = [], ObservedAtTicks = b.Utc.Ticks
         };
+        a.Utc = a.Utc.AddMilliseconds(200);
         var lease = await gateway.Enter();
+        b.Utc = b.Utc.AddMilliseconds(300);
+        long elected = b.Utc.Ticks;
         var missing = gateway.Function with { Pods = [] };
-        var update = AdmissionWorker.Configuration(gateway.State, stale, missing, gateway.Budget, 2)!;
+        var update = AdmissionWorker.Configuration(gateway.State, stale, missing, gateway.Budget, 2, elected)!;
         Assert.Empty(update.Retired);
+        Assert.True(gateway.Apply(update).Applied);
         var names = AdmissionWorker.BudgetNames(gateway.Data.CapturePayload());
-        var delete = Assert.Single(AdmissionWorker.RemovedDeployments(stale, gateway.Data.CapturePayload(), 2, names));
+        var delete = Assert.Single(AdmissionWorker.RemovedDeployments(stale, gateway.Data.CapturePayload(), 2, names, elected));
         Assert.Empty(delete.Retired);
         Assert.True(gateway.Apply(delete).Applied);
         Assert.Equal(lease.Reservation!.Id, Assert.Single(gateway.Budget.Slots).Id);
         Assert.Empty(AdmissionWorker.RemovedDeployments(stale with { ObservedAtTicks = 0 },
-            gateway.Data.CapturePayload(), 2, names));
-        var fresh = stale with { ObservedAtTicks = clock.Utc.Ticks + 1 };
-        var retire = Assert.Single(AdmissionWorker.RemovedDeployments(fresh, gateway.Data.CapturePayload(), 2, names));
+            gateway.Data.CapturePayload(), 2, names, elected));
+        var fresh = stale with { ObservedAtTicks = elected + 1 };
+        Assert.Equal(["A"], AdmissionWorker.Configuration(gateway.State, fresh, missing, gateway.Budget, 2, elected)!.Retired);
+        var retire = Assert.Single(AdmissionWorker.RemovedDeployments(fresh, gateway.Data.CapturePayload(), 2, names, elected));
         Assert.True(gateway.Apply(retire).Applied);
         Assert.Null(HttpAdmissionStore.Read(gateway.Data.CapturePayload(), "worker"));
     }

@@ -21,7 +21,7 @@ internal sealed record HttpDemand(int Waiting, int Executing, long RecentTicks =
 }
 
 internal sealed record AdmissionReport(string Node, Dictionary<string, HttpDemand> Demand, long Term, long Cursor,
-    long Incarnation, long Sequence, long ObservedMs, bool Reset, bool More = false)
+    long Incarnation, long Sequence, long ObservedMs, bool Reset, bool More = false, long? ScanStartedMs = null)
 {
     internal const int Limit = 128;
 }
@@ -48,11 +48,12 @@ internal static class AdmissionTelemetry
 public sealed class AdmissionState(TimeProvider? timeProvider = null)
 {
     private readonly ConcurrentDictionary<string, FunctionLoad> _loads = new(StringComparer.Ordinal);
-    private sealed record Peer(long Term, long Incarnation, long Sequence, long Seen, bool Complete,
+    private sealed record Peer(long Term, long Incarnation, long Sequence, long Seen, long ScanStarted, bool Complete,
         ImmutableDictionary<string, HttpDemand> Values, ImmutableHashSet<long> Retired);
 
     private readonly ConcurrentDictionary<string, Peer> _peers = new(StringComparer.Ordinal);
     private string[] _expected = [];
+    private readonly HashSet<(string Name, string? Uid)> _membership = [];
     private long _term;
     internal const int LifetimeMs = 3000;
     internal bool Incomplete => CapturePeers().Incomplete;
@@ -78,13 +79,15 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         _async[name] = new(state.Available, state.Running);
 
     internal sealed record PeerView(bool Incomplete, ImmutableDictionary<string, HttpDemand>[] Values);
-    internal PeerView CapturePeers()
+    internal PeerView CapturePeers(DeploymentsInformations? inventory = null)
     {
         lock (_publication)
         {
             long now = Now;
-            bool incomplete = _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
-                peer.Term != _term || !peer.Complete || now - peer.Seen >= LifetimeMs);
+            bool changed = inventory is not null && !ReferenceEquals(inventory, _retained) &&
+                !_membership.SetEquals(inventory.SlimFaas.Pods.Where(p => !p.IsTerminating).Select(p => (p.Name, p.Uid)));
+            bool incomplete = changed || _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
+                peer.Term != _term || !peer.Complete || now - peer.ScanStarted >= LifetimeMs);
             return new(incomplete, _peers.Values.Where(p => p.Term == _term && now - p.Seen < LifetimeMs)
                 .Select(p => p.Values).ToArray());
         }
@@ -114,7 +117,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             long now = Now;
             AdmissionSnapshot Reset() => new(term, 0, [], 0);
             if (report.Term != term || report.Sequence < 1 || report.Incarnation <= 0 ||
-                report.ObservedMs > now + 1000 || report.ObservedMs <= now - LifetimeMs ||
+                report.ScanStartedMs > report.ObservedMs || report.ObservedMs > now + 1000 || report.ObservedMs <= now - LifetimeMs ||
                 report.Demand.Count > AdmissionReport.Limit || term < _term)
                 return Reset();
 
@@ -150,7 +153,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             foreach (var (name, value) in report.Demand)
                 values = value.Total == 0 && value.RecentTicks == 0 ? values.Remove(name) : values.SetItem(name, value);
             _peers[report.Node] = new(term, report.Incarnation, report.Sequence,
-                Math.Min(now, report.ObservedMs), !report.More, values, retired);
+                Math.Min(now, report.ObservedMs), Math.Min(now, report.ScanStartedMs ?? report.ObservedMs),
+                !report.More, values, retired);
 
             long cursor = report.Cursor;
             if (_ordered.Count == 0 || cursor >= _sequence) return new(term, cursor, [], report.Sequence);
@@ -204,7 +208,10 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             if (term < _term || (term == _term && ReferenceEquals(snapshot, _retained))) return;
             _retained = snapshot;
             _term = term;
-            _expected = snapshot.SlimFaas.Pods.Where(p => p.Name != self && !p.IsTerminating).Select(p => p.Name).ToArray();
+            _membership.Clear();
+            foreach (var pod in snapshot.SlimFaas.Pods)
+                if (!pod.IsTerminating) _membership.Add((pod.Name, pod.Uid));
+            _expected = _membership.Where(p => p.Name != self).Select(p => p.Name).ToArray();
             if (!_samples.IsEmpty)
             {
                 var ready = snapshot.Functions.Where(f => f.Admission?.Collect == true)
