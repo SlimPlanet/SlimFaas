@@ -30,7 +30,8 @@ public sealed partial record HttpAdmissionMutation
 }
 
 [MemoryPackable]
-internal sealed partial record HttpSlot(string Owner, string Incarnation, string Target, string Id, bool Uncertain = false);
+internal sealed partial record HttpSlot(string Owner, string Incarnation, string Target, string Id, bool Uncertain = false,
+    long CountFromTicks = 0);
 
 [MemoryPackable]
 internal sealed partial class HttpBudget
@@ -39,13 +40,14 @@ internal sealed partial class HttpBudget
     public long Revision { get; set; }
     public int Maximum { get; set; }
     public bool Batched { get; set; }
+    public long LastGrantTicks { get; set; }
     public PodBudget[] Pods { get; set; } = [];
     public List<HttpSlot> Slots { get; set; } = [];
     public Dictionary<string, string> Awaiting { get; set; } = new(StringComparer.Ordinal);
 }
 
-// Queue attempts already occupy a slot in SlimData. Only sync grants (including idle
-// grants) and deferred callback proofs need additional durable state.
+// Running attempts count through the queue. An unresolved HTTP exchange takes over
+// that count at the attempt deadline, even when the previous gateway disappears.
 internal static class HttpAdmissionStore
 {
     internal const string Prefix = "\0http-admission:";
@@ -71,7 +73,7 @@ internal static class HttpAdmissionStore
         int total = running.Total, local = running.Replica;
         foreach (var slot in budget.Slots)
         {
-            if (slot.Id.Length == 0) continue; // idle grants are revocable in this same transaction
+            if (slot.Id.Length == 0 || slot.CountFromTicks > now) continue;
             total++;
             if (slot.Incarnation == pod.Incarnation) local++;
         }
@@ -145,12 +147,20 @@ internal static class HttpAdmissionStore
                             }
                     SlimDataInterpreter.Pop(operation, state, result);
                     if (result.QueueItems is not { Length: > 0 }) return;
-                    foreach (var item in result.QueueItems) budget.Awaiting.Remove(item.Id);
+                    foreach (var item in result.QueueItems)
+                    {
+                        budget.Awaiting.Remove(item.Id);
+                        string proof = StreamPublication.HashText(StreamPublication.Token(m.Function,
+                            item.Id, item.TryNumber, m.Id));
+                        budget.Slots.Add(new("", pod.Incarnation, pod.Target, proof,
+                            CountFromTicks: item.LastRetryTimeTicks + item.HttpTimeoutTicks));
+                    }
                 }
                 else
                 {
                     if (budget.Slots.Any(s => s.Id == m.Id)) return;
                     Acquire(budget, pod, m, available);
+                    budget.LastGrantTicks = now;
                 }
                 break;
             case HttpAdmissionAction.Release:
@@ -161,14 +171,32 @@ internal static class HttpAdmissionStore
                 if (m.Action == HttpAdmissionAction.Uncertain)
                     budget.Slots[index] = slot with { Uncertain = true };
                 else if (budget.Batched && m.Revision == budget.Revision && m.Term == budget.Term)
+                {
                     budget.Slots[index] = slot with { Id = "", Uncertain = false };
+                    budget.LastGrantTicks = now;
+                }
                 else
                     budget.Slots.RemoveAt(index);
                 break;
             case HttpAdmissionAction.ReturnUnsent:
             case HttpAdmissionAction.Callback:
             case HttpAdmissionAction.Response:
-                if (!Complete(m, budget, state, now)) return;
+                bool completed = Complete(m, budget, state, now);
+                if (m.Action != HttpAdmissionAction.Callback && m.ProofHash is not null)
+                {
+                    int attempt = budget.Slots.FindIndex(s => s.Owner.Length == 0 && s.Id == m.ProofHash);
+                    if (attempt >= 0)
+                    {
+                        // An old owner's late response may settle its own slot,
+                        // but cannot complete a later attempt of the same job.
+                        if (m.Source is "Transport" or "DeliveryTimeout")
+                            budget.Slots[attempt] = budget.Slots[attempt] with { Uncertain = true, CountFromTicks = now };
+                        else
+                            budget.Slots.RemoveAt(attempt);
+                    }
+                    else if (!completed) return;
+                }
+                else if (!completed) return;
                 break;
             default:
                 return;
@@ -198,10 +226,15 @@ internal static class HttpAdmissionStore
         }
         // Revoke unused grants before redistributing them. Each use must pass a
         // new committed validation, so an old owner cannot spend a revoked grant.
-        budget.Slots.RemoveAll(s => s.Id.Length == 0);
+        int idle = budget.Slots.Count(s => s.Id.Length == 0);
+        if (idle >= available)
+        {
+            budget.Slots.RemoveAll(s => s.Id.Length == 0);
+            idle = 0;
+        }
         budget.Slots.Add(slot);
         if (budget.Batched)
-            for (int i = 1; i < Math.Min(4, available); i++)
+            for (int i = 1; i < Math.Min(4, available - idle); i++)
                 budget.Slots.Add(slot with { Id = "" });
     }
 

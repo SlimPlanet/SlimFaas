@@ -146,8 +146,9 @@ public class MetricsScrapingWorker(
                 var dueTargets = SelectDueTargets(deployments, targetsByDeployment, externalTargets);
                 if (adaptive)
                 {
-                    ScheduleAdaptive(deployments, targetsByDeployment, hasScaleConfig || scrapingGuard.IsEnabled ? dueTargets : [],
-                        externalTargets, requestedMetricNames, stoppingToken);
+                    if (!scrapingGuard.IsEnabled)
+                        dueTargets.RemoveAll(x => !scaledDeployments.Contains(x.Deployment) && !externalTargets.ContainsKey(x.Deployment));
+                    ScheduleAdaptive(deployments, targetsByDeployment, dueTargets, externalTargets, requestedMetricNames, stoppingToken);
                 }
                 else if (dueTargets.Count > 0)
                 {

@@ -44,7 +44,16 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                         var remaining = timeout - state.Clock.GetElapsedTime(started);
                         if (remaining <= TimeSpan.Zero) return Reject(503);
                         var lease = await TryStartAsync(f, load, remaining, waiting, token);
-                        if (lease is not null) return lease;
+                        if (lease is not null)
+                        {
+                            if (waiting && lease.Uid is not null)
+                            {
+                                load.Confirm();
+                                waiting = false;
+                                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
+                            }
+                            return lease;
+                        }
                     }
                 }
                 if (!waiting)
@@ -89,7 +98,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         HttpAdmissionMutation? claim = null;
         try
         {
-            if (state.Limit(f, pod, false, out var sample) == 0) return null;
+            if (state.Limit(f, pod, false, out var sample) == 0 ||
+                strict && sample is not null && sample.Term != budget!.Term) return null;
             if (strict)
             {
                 claim = Request(f, pod, budget!, sample, HttpAdmissionAction.Acquire);
@@ -123,7 +133,6 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         finally
         {
             if (!acquired) load.Finish(uid, waiting);
-            else if (waiting) load.Confirm();
         }
     }
 
@@ -193,7 +202,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             int limit = state.Limit(f, pod, true, out var sample);
             int available = Math.Min(Math.Min(count, 1024), limit - running.Count(r => r.ReservedIp == target));
             if (available <= 0) continue;
-            if (sample is not null) AdmissionTelemetry.Age.Record(state.Now - sample.TimestampMs);
+            if (strict && sample is not null && sample.Term != budget!.Term) continue;
             if (!strict)
                 return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
             if (!CanUse(payload, budget!, f, pod, true)) continue;
@@ -224,8 +233,15 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         if (latest is null || selected is null || !latest.Pods.Any(p => AdmissionState.Ready(p) &&
             AdmissionState.Identity(p) == AdmissionState.Identity(selected)) ||
             latest.Admission?.Strict != original.Admission?.Strict ||
-            state.Limit(latest, selected, true, out _) == 0 ||
-            original.Admission!.Strict && cluster.LeadershipToken.IsCancellationRequested) return null;
+            state.Limit(latest, selected, true, out var sample) == 0) return null;
+        if (original.Admission!.Strict)
+        {
+            var budget = HttpAdmissionStore.Read(data.Invoke(), latest.Deployment);
+            if (cluster.LeadershipToken.IsCancellationRequested || budget?.Term != cluster.AuditTrail.Term ||
+                sample is not null && sample.Term != budget.Term ||
+                !budget.Pods.Any(p => p.Async && p.Incarnation == AdmissionState.Identity(selected))) return null;
+        }
+        if (sample is not null) AdmissionTelemetry.Age.Record(state.Now - sample.TimestampMs);
         return Address(selected);
     }
 

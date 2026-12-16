@@ -145,7 +145,14 @@ internal sealed class FunctionLoad
             return true;
         }
     }
-    internal void Confirm() { lock (_gate) _claiming--; }
+    internal void Confirm()
+    {
+        lock (_gate)
+        {
+            _claiming--;
+            _waiting--;
+        }
+    }
     internal void StopWaiting() { lock (_gate) _waiting--; }
 
     internal PodInformation? TryStart(DeploymentInformation f, AdmissionState state,
@@ -196,14 +203,13 @@ internal sealed class PodEvaluator
     private readonly bool[] _blocked;
     private readonly CompiledPromQlQuery? _capacity;
     private readonly CompiledPromQlQuery[] _queries;
-    private readonly InMemoryMetricsStore _store;
-    private readonly PromQlMiniEvaluator _evaluator;
+    private readonly RequestedMetricsRegistry _registry = new();
     private readonly SharedAdmission _shared;
 
     internal PodEvaluator(SharedAdmission policy)
     {
         _shared = policy;
-        var registry = new RequestedMetricsRegistry();
+        var registry = _registry;
         if (policy.MaxConcurrencyQuery is { } query)
         {
             registry.RegisterFromQuery(query);
@@ -212,8 +218,6 @@ internal sealed class PodEvaluator
         foreach (var rule in policy.Rules) registry.RegisterFromQuery(rule.Query);
         _queries = policy.Rules.Select(r => PromQlQueryCompiler.Compile(r.Query)).ToArray();
         _blocked = new bool[_queries.Length];
-        _store = new(registry);
-        _evaluator = new(_store);
     }
 
     internal PodSample Evaluate(string function, string uid, long term, long sequence, long timestampMs,
@@ -221,14 +225,18 @@ internal sealed class PodEvaluator
     {
         long seconds = timestampMs / 1000;
         // A missing series must never be supplied by an earlier scrape.
-        _store.Add(seconds, function, uid, metrics);
+        // Label sets can change twice within one second. A second-resolution
+        // history would retain disappeared series for the rest of that second.
+        var store = new InMemoryMetricsStore(_registry, maxPointsPerSeries: 1);
+        store.Add(seconds, function, uid, metrics);
+        var evaluator = new PromQlMiniEvaluator(store);
         double? Value(CompiledPromQlQuery query)
         {
             if (query.ReferencedMetricNames.Any(name => !metrics.Keys.Any(key => key == name ||
                     key.StartsWith(name + "{", StringComparison.Ordinal)))) return null;
             try
             {
-                double value = _evaluator.EvaluateExternal(query, seconds, function, seconds, TimeSpan.FromSeconds(1));
+                double value = evaluator.EvaluateExternal(query, seconds, function, seconds, TimeSpan.FromSeconds(1));
                 return double.IsFinite(value) ? value : null;
             }
             catch (Exception ex) when (ex is FormatException or InvalidOperationException or ArgumentException)

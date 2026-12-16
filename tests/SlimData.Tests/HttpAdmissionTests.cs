@@ -143,4 +143,72 @@ public sealed class HttpAdmissionTests
         Assert.False(Apply(state, callback with { ProofHash = response.ProofHash }, now).Applied);
         Assert.Empty(state.Queues["Queue:worker"]);
     }
+
+    [Fact]
+    public void Replication_term_fences_old_leader_even_before_the_new_policy_arrives()
+    {
+        var state = Create();
+        Apply(state, Policy);
+        state.ApplyingTerm = 2;
+        Assert.False(Apply(state, Claim(0)).Applied);
+        Assert.False(Apply(state, Policy with { Revision = 2 }).Applied);
+        Assert.True(Apply(state, Policy with { Term = 2 }).Applied);
+        Assert.True(Apply(state, Claim(0) with { Term = 2 }).Applied);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Unsent_dispatch_restores_the_original_attempt_only_once(bool dlq)
+    {
+        var state = Create();
+        if (dlq)
+            DeadLetterStateMachine.Apply(new()
+            {
+                Action = DeadLetterAction.Policy, Function = "worker", NowTicks = Now,
+                Policy = new() { Enabled = true, MaxLength = 100, MaxAgeSeconds = 600 }
+            }, state);
+        Apply(state, Policy);
+        await EnqueueAsync(state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Assert.True(Apply(state, pop).Applied);
+        var unsent = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.ReturnUnsent, Id = "job", Function = "worker",
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        };
+        Assert.False(Apply(state, unsent with { ProofHash = "invalid" }).Applied);
+        Assert.True(Apply(state, unsent).Applied);
+        Assert.Empty(Assert.Single(state.Queues["Queue:worker"]).RetryQueueElements);
+        var second = Apply(state, pop with { Id = "replacement" });
+        Assert.Equal(0, Assert.Single(second.QueueItems!).TryNumber);
+        Assert.False(Apply(state, unsent).Applied);
+        Assert.Single(Assert.Single(state.Queues["Queue:worker"]).RetryQueueElements);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Async_exchange_counts_once_and_a_lost_gateway_cannot_free_the_slot(bool batched)
+    {
+        var state = Create();
+        var policy = Policy with { Maximum = 2, Batched = batched };
+        Apply(state, policy);
+        await EnqueueAsync(state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Assert.True(Apply(state, pop).Applied);
+        Assert.True(Apply(state, Claim(1)).Applied);
+        Assert.False(Apply(state, Claim(2)).Applied);
+        long late = Now + TimeSpan.FromSeconds(15).Ticks;
+        Apply(state, policy with { Term = 2 }, late);
+        Assert.False(Apply(state, Claim(3) with { Term = 2 }, late).Applied);
+        var response = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 200,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        };
+        Assert.True(Apply(state, response, late).Applied);
+        Assert.False(Apply(state, response, late).Applied);
+        Assert.True(Apply(state, Claim(4) with { Term = 2 }, late).Applied);
+    }
 }

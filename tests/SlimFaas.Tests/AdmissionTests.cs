@@ -125,6 +125,32 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void A_pending_claim_moves_to_execution_without_duplicating_demand()
+    {
+        var state = new AdmissionState();
+        var load = state.Load("worker");
+        var f = Function(AdmissionMode.Local);
+        state.Publish(new("worker", "A", 1, 1, state.Now, 5000, 7, true, false));
+        Assert.True(load.TryWait(1));
+        Assert.NotNull(load.TryStart(f, state, waiting: true));
+        Assert.Equal(new HttpDemand(1, 0), load.Snapshot());
+        load.Confirm();
+        Assert.Equal(new HttpDemand(0, 1), load.Snapshot());
+        load.Finish("A");
+        Assert.Equal(0, load.Snapshot().Total);
+    }
+
+    [Fact]
+    public void Disappearing_label_sets_do_not_resurface_in_the_same_second()
+    {
+        var evaluator = new PodEvaluator(new() { MaxConcurrencyQuery = "max(limit)" });
+        PodSample Read(long now, string key, int value) => evaluator.Evaluate("worker", "A", 1, now, now, 250,
+            new Dictionary<string, double> { [key] = value });
+        Assert.Equal(7, Read(10000, """limit{pool="old"}""", 7).Capacity);
+        Assert.Equal(0, Read(10250, """limit{pool="new"}""", 0).Capacity);
+    }
+
+    [Fact]
     public void Intervals_track_pressure_activity_and_recovery()
     {
         var times = new AdmissionIntervals();

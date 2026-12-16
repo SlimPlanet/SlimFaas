@@ -268,6 +268,7 @@ public class SlimQueuesWorker(
         var proxy = new Proxy(replicasService, functionName);
         PreparedHttpMessage?[] preparedMessages = await PrepareMessagesAsync(
             functionName,
+            function.Admission?.Strict == true,
             messages,
             active,
             stoppingToken).ConfigureAwait(false);
@@ -365,6 +366,7 @@ public class SlimQueuesWorker(
 
     private async Task<PreparedHttpMessage?[]> PrepareMessagesAsync(
         string functionName,
+        bool strict,
         IList<QueueData> messages,
         Dictionary<string, TrackedHttpRequest> active,
         CancellationToken cancellationToken)
@@ -394,12 +396,8 @@ public class SlimQueuesWorker(
             catch (Exception exception)
             {
                 logger.LogUnableToDeserializeAsyncRequestFunctionName(exception, functionName, message.Id);
-                await slimFaasQueue.ListCallbackAsync(
-                    functionName,
-                    new ListQueueItemStatus
-                    {
-                        Items = [new QueueItemStatus(message.Id, StatusCodes.Status500InternalServerError)]
-                    }).ConfigureAwait(false);
+                await FailPreparationAsync(functionName, message.Id, strict ? message.ProducerToken : null,
+                    StatusCodes.Status500InternalServerError);
                 continue;
             }
 
@@ -426,6 +424,7 @@ public class SlimQueuesWorker(
                     Stream? stream = await OpenOffloadedBodyAsync(
                         functionName,
                         message.Message.Id,
+                        strict ? message.Message.ProducerToken : null,
                         message.Request,
                         token).ConfigureAwait(false);
                     prepared[index] = stream is null
@@ -451,6 +450,7 @@ public class SlimQueuesWorker(
     private async Task<Stream?> OpenOffloadedBodyAsync(
         string functionName,
         string queueElementId,
+        string? proof,
         CustomRequest request,
         CancellationToken cancellationToken)
     {
@@ -464,7 +464,7 @@ public class SlimQueuesWorker(
             if (metadataBytes is null || metadataBytes.Length == 0)
             {
                 await MarkOffloadedBodyUnavailableAsync(
-                    functionName, queueElementId, request.OffloadedFileId, "metadata not found").ConfigureAwait(false);
+                    functionName, queueElementId, proof, request.OffloadedFileId, "metadata not found").ConfigureAwait(false);
                 return null;
             }
 
@@ -472,7 +472,7 @@ public class SlimQueuesWorker(
             if (metadata is null || string.IsNullOrWhiteSpace(metadata.Sha256Hex))
             {
                 await MarkOffloadedBodyUnavailableAsync(
-                    functionName, queueElementId, request.OffloadedFileId, "metadata invalid").ConfigureAwait(false);
+                    functionName, queueElementId, proof, request.OffloadedFileId, "metadata invalid").ConfigureAwait(false);
                 return null;
             }
             if (logger.IsEnabled(LogLevel.Debug))
@@ -488,19 +488,14 @@ public class SlimQueuesWorker(
             if (pulled.Stream is null)
             {
                 await MarkOffloadedBodyUnavailableAsync(
-                    functionName, queueElementId, request.OffloadedFileId, "file not found in cluster").ConfigureAwait(false);
+                    functionName, queueElementId, proof, request.OffloadedFileId, "file not found in cluster").ConfigureAwait(false);
             }
             return pulled.Stream;
         }
         catch (Exception exception)
         {
             logger.LogUnableToLoadOffloadedBodyFor(exception, request.OffloadedFileId, queueElementId);
-            await slimFaasQueue.ListCallbackAsync(
-                functionName,
-                new ListQueueItemStatus
-                {
-                    Items = [new QueueItemStatus(queueElementId, OffloadedBodyUnavailableStatusCode)]
-                }).ConfigureAwait(false);
+            await FailPreparationAsync(functionName, queueElementId, proof, OffloadedBodyUnavailableStatusCode);
             return null;
         }
     }
@@ -847,15 +842,26 @@ public class SlimQueuesWorker(
     private async Task MarkOffloadedBodyUnavailableAsync(
         string functionName,
         string queueElementId,
+        string? proof,
         string fileId,
         string reason)
     {
         logger.LogUnableToLoadOffloadedBodyFor2(fileId, reason, queueElementId);
+        await FailPreparationAsync(functionName, queueElementId, proof, OffloadedBodyUnavailableStatusCode);
+    }
+
+    private async Task FailPreparationAsync(string functionName, string queueElementId, string? proof, int status)
+    {
+        if (proof is not null)
+        {
+            await admission!.CompleteAsync(functionName, queueElementId, status, proof, "Preparation");
+            return;
+        }
         await slimFaasQueue.ListCallbackAsync(
             functionName,
             new ListQueueItemStatus
             {
-                Items = [new QueueItemStatus(queueElementId, OffloadedBodyUnavailableStatusCode)]
+                Items = [new QueueItemStatus(queueElementId, status)]
             }).ConfigureAwait(false);
     }
 
@@ -880,6 +886,9 @@ public class SlimQueuesWorker(
         {
             foreach (TrackedHttpRequest request in active.Values)
             {
+                // A proof-bound response can still be forwarded after failover.
+                // Keep observing the backend until its own HTTP deadline.
+                if (request.StrictToken is not null) continue;
                 logger.LogAsyncDeliveryStage("ownership-cancel-request", request.FunctionName, request.Id,
                     request.TryNumber, request.Generation, request.TargetIp, null);
                 try

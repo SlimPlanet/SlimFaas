@@ -114,7 +114,9 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
             snapshot.PresentReplicaIds is { } ids ? !ids.Contains(id) :
             f.Pods.All(p => AdmissionState.Identity(p) != id || p.AppFailureReason == "ProcessExited")).ToArray() ?? [];
         if (current?.Term == term && current.Pods.SequenceEqual(pods) && current.Maximum == f.NumberParallelRequest &&
-            current.Batched == batched && retired.Length == 0) return;
+            current.Batched == batched && retired.Length == 0 &&
+            !(batched && state.Clock.GetUtcNow().Ticks - current.LastGrantTicks >= TimeSpan.TicksPerSecond &&
+              current.Slots.Any(s => s.Id.Length == 0))) return;
         if (!master.IsMaster || term != cluster.AuditTrail.Term) return;
         await db.ExecuteHttpAdmissionAsync(new()
         {
