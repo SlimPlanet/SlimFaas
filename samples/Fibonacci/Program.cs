@@ -213,17 +213,20 @@ app.MapGet("/error", async () =>
 });
 
 
-app.MapPost("/compute", async ([FromServices] RequestCounter counter, [FromBody] JsonElement body) =>
+var receipts = ComputeJournal.Open(builder.Configuration["Fibonacci:ReceiptDirectory"], functionName);
+app.MapPost("/compute", async (HttpContext context, [FromServices] RequestCounter counter, [FromBody] JsonElement body) =>
 {
     counter.Begin();
     try
     {
+        receipts?.Record(context, body, "started");
         Console.WriteLine("[fib] body: " + body.GetRawText());
         Console.WriteLine($"InProgress: {counter.InProgress}");
         Console.WriteLine($"State: {counter.State}");
         Console.WriteLine($"Completed: {counter.Completed}");
         Console.WriteLine($"Total: {counter.Completed+counter.InProgress}");
         await Task.Delay(100);
+        receipts?.Record(context, body, "completed");
 
         return Results.Ok(new
         {

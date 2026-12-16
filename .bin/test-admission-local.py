@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import runpy
-import signal
 import subprocess
 import sys
 import time
@@ -197,7 +196,7 @@ def main():
                 cluster.exercise(mode)
         finally:
             if hasattr(cluster, "process") and cluster.process.poll() is None:
-                cluster.process.send_signal(signal.SIGINT)
+                cluster.process.terminate()
                 cluster.process.wait(timeout=45)
 
 

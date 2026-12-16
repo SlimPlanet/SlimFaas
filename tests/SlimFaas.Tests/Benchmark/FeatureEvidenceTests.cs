@@ -126,21 +126,26 @@ public sealed class FeatureEvidenceTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
-    [Fact]
-    public async Task Admission_report_does_not_infer_delivery_from_acceptance()
+    [Theory]
+    [InlineData(null, "INCONCLUSIVE")]
+    [InlineData(true, "OBSERVED")]
+    [InlineData(false, "FAIL")]
+    public async Task Admission_report_requires_explicit_receiver_evidence(bool? integrity, string verdict)
     {
         string directory = Directory.CreateTempSubdirectory().FullName;
         try
         {
-            await File.WriteAllTextAsync(Path.Combine(directory, "admission.json"), """
-                {"Scenario":"mixed","Failures":0,"Concurrency":16,"RequestsPerSecond":123,"P99Ms":31,
-                "Resources":{"CpuMillisecondsPerMessage":1,"CpuSeconds":2,"PeakWorkingSetBytes":1048576}}
-                """);
+            await File.WriteAllTextAsync(Path.Combine(directory, "admission.json"), JsonSerializer.Serialize(new
+            {
+                Scenario = "mixed", Failures = 0, Concurrency = 16, RequestsPerSecond = 123, P99Ms = 31,
+                Resources = new { CpuMillisecondsPerMessage = 1, CpuSeconds = 2, PeakWorkingSetBytes = 1048576 },
+                Integrity = integrity
+            }));
             string output = Path.Combine(directory, "export.md");
             Assert.Equal(0, await CampaignReport.WriteAsync(directory, output));
             using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
             var row = report.RootElement.GetProperty("Rows")[0];
-            Assert.Equal("INCONCLUSIVE", row.GetProperty("Verdict").GetString());
+            Assert.Equal(verdict, row.GetProperty("Verdict").GetString());
             Assert.Equal(31, row.GetProperty("P99Milliseconds").GetDouble());
             Assert.Equal(JsonValueKind.Null, row.GetProperty("DeliveredPerSecond").ValueKind);
         }

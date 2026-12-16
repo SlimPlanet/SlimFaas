@@ -4,12 +4,13 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Security.Cryptography;
 
 namespace SlimFaasBenchmark;
 
 internal static class AdmissionRunner
 {
-    private sealed record Observation(int Id, string Route, int Status, double Latency, double? FirstByte, string? Error);
+    private sealed record Observation(int Id, string Route, int Status, double Latency, double? FirstByte, string? Error, string? QueueId);
 
     internal static async Task<int> RunAsync(CommandArguments args)
     {
@@ -21,6 +22,11 @@ internal static class AdmissionRunner
         int concurrency = args.GetInt("concurrency", 16, 1, 1024);
         string output = Path.GetFullPath(args.Get("output", "artifacts/admission"));
         Directory.CreateDirectory(output);
+        string? receipts = args.GetOptional("receipts");
+        if (receipts is not null && (scenario != "mixed" || count < 4))
+            throw new ArgumentException("Receipts require a mixed workload with at least four messages.");
+        string run = $"admission-{Guid.NewGuid():N}";
+        byte[] payload = """{"input":10,"stream":true}"""u8.ToArray();
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var samples = new ConcurrentQueue<Observation>();
@@ -41,6 +47,7 @@ internal static class AdmissionRunner
                 long start = Stopwatch.GetTimestamp();
                 double? first = null;
                 string? error = null;
+                string? queueId = null;
                 int status = 0;
                 try
                 {
@@ -48,11 +55,18 @@ internal static class AdmissionRunner
                     bool chat = route.Contains("chat/completions", StringComparison.Ordinal);
                     using var request = new HttpRequestMessage(queued || chat ? HttpMethod.Post : HttpMethod.Get,
                         new Uri(nodes[index % nodes.Count], route));
-                    if (queued || chat) request.Content = JsonContent.Create(new { input = 10, stream = true });
+                    if (queued && receipts is not null)
+                    {
+                        request.Headers.Add("X-Chaos-Id", $"{run}-{index}");
+                        request.Content = new ByteArrayContent(payload);
+                        request.Content.Headers.ContentType = new("application/json");
+                    }
+                    else if (queued || chat) request.Content = JsonContent.Create(new { input = 10, stream = true });
                     using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
                     status = (int)response.StatusCode;
                     if (response.StatusCode != (queued ? HttpStatusCode.Accepted : HttpStatusCode.OK))
                         throw new InvalidDataException("Unexpected HTTP status.");
+                    if (queued && receipts is not null) queueId = response.Headers.GetValues("SlimFaas-Element-Id").Single();
                     await using var body = await response.Content.ReadAsStreamAsync(token);
                     byte[] buffer = new byte[4096];
                     if (await body.ReadAsync(buffer, token) > 0) first = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
@@ -60,7 +74,7 @@ internal static class AdmissionRunner
                     if (!queued && first is null) throw new InvalidDataException("Missing response body.");
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested) { error = ex.Message; }
-                samples.Enqueue(new(index, route, status, Stopwatch.GetElapsedTime(start).TotalMilliseconds, first, error));
+                samples.Enqueue(new(index, route, status, Stopwatch.GetElapsedTime(start).TotalMilliseconds, first, error, queueId));
             });
         double seconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
         if (scenario == "mixed")
@@ -75,6 +89,18 @@ internal static class AdmissionRunner
         var latency = successful.Select(s => s.Latency).Order().ToArray();
         var firstBytes = successful.Where(s => s.FirstByte.HasValue && (s.Route.Contains("/events", StringComparison.Ordinal) ||
             s.Route.Contains("/completions", StringComparison.Ordinal))).Select(s => s.FirstByte!.Value).Order().ToArray();
+        FeatureReceipts? evidence = null;
+        bool? integrity = null;
+        if (receipts is not null)
+        {
+            var accepted = successful.Where(x => x.QueueId is not null)
+                .Select(x => new FeatureSample($"{run}-{x.Id}", 0, x.Latency, x.FirstByte, x.QueueId, null)).ToArray();
+            evidence = FeatureRunner.ReadReceipts(receipts, accepted, "http-async", [Uri.UnescapeDataString(function)],
+                payload.Length, Convert.ToHexStringLower(SHA256.HashData(payload)));
+            integrity = accepted.Length == count / 4 && evidence.Missing.Count == 0 &&
+                        evidence.Duplicates.Count == 0 && evidence.Corrupt.Count == 0 &&
+                        accepted.Select(x => x.QueueId).Distinct(StringComparer.Ordinal).Count() == accepted.Length;
+        }
         var result = new
         {
             Scenario = scenario, Count = count, Concurrency = concurrency, Nodes = nodes, Seconds = seconds,
@@ -83,10 +109,11 @@ internal static class AdmissionRunner
             P99Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .99),
             TtfbP99Ms = firstBytes.Length == 0 ? (double?)null : Statistics.Percentile(firstBytes, .99),
             WaitP95UpperMs = Bucket(delta, .95), WaitP99UpperMs = Bucket(delta, .99),
-            Counters = delta, Resources = resources, Samples = samples
+            Counters = delta, Resources = resources, Samples = samples,
+            Run = run, Receipts = evidence, Integrity = integrity
         };
         await File.WriteAllTextAsync(Path.Combine(output, "admission.json"), JsonSerializer.Serialize(result), deadline.Token);
-        return result.Failures == 0 ? 0 : 1;
+        return result.Failures == 0 && integrity != false ? 0 : 1;
     }
 
     private static double? Bucket(Dictionary<string, double> counters, double percentile)

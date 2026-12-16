@@ -63,6 +63,9 @@ internal static class CampaignReport
                     JsonElement resources = Property(source, "Resources");
                     // Queue drain alone cannot establish one receipt per accepted message.
                     bool? integrity = scenario == "warm" ? errors == 0 : null;
+                    if (scenario == "mixed" && source.TryGetProperty("Integrity", out var check) &&
+                        check.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        integrity = check.GetBoolean();
                     rows.Add(new CampaignRow(relative, "admission-" + scenario, "request/s",
                         scenario == "warm" ? "load" : "load + drain", null, (int?)Number(source, "Concurrency"),
                         1, Number(source, "RequestsPerSecond"), null, null, null, null, Number(source, "P99Ms"),
