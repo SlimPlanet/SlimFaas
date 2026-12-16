@@ -128,7 +128,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
                 customRequest.FunctionName, elementId, transportEntries, reservedPodIp, null, null);
             logger.LogErrorInSendHttpRequestAsyncToTo(e, customRequest.FunctionName, customRequest.Path);
             if (transportEntries == 0 && slimFaasDefaultConfiguration.DispatchDeadline is { } deadline &&
-                (e is TimeoutException || deadline.Remaining <= TimeSpan.Zero))
+                (e is TimeoutException or DispatchInvalidatedException || deadline.Remaining <= TimeSpan.Zero))
                 throw new HttpPreparationException("Queue attempt expired before dispatch.", e) { Expired = true };
             if (transportEntries == 0 && slimFaasDefaultConfiguration.RequireDeliveryOutcome)
                 throw new HttpPreparationException("HTTP dispatch failed before transport.", e);

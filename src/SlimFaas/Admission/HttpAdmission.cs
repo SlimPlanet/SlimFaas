@@ -18,7 +18,7 @@ internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmission
 
 public sealed class HttpAdmission(AdmissionState state, IReplicasService replicas, IDatabaseService db,
     ISupplier<SlimDataPayload> data, IRaftCluster cluster, IOptions<SlimFaasOptions> options, ILogger<HttpAdmission> logger,
-    IHostApplicationLifetime? lifetime)
+    IHostApplicationLifetime? lifetime) : IHostedService
 {
     public HttpAdmission(AdmissionState state, IReplicasService replicas, IDatabaseService db,
         ISupplier<SlimDataPayload> data, IRaftCluster cluster, IOptions<SlimFaasOptions> options, ILogger<HttpAdmission> logger)
@@ -27,6 +27,19 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     private long _nextWarning;
     private readonly Lock _releaseGate = new();
     private readonly Dictionary<string, Task> _releases = new(StringComparer.Ordinal);
+
+    Task IHostedService.StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        // FinishAsync can detach a confirmed release just before ApplicationStopping.
+        // Join the existing publications before the database is disposed.
+        Task[] pending;
+        lock (_releaseGate) pending = [.. _releases.Values];
+        if (pending.Length == 0) return;
+        try { await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false); }
+        catch (TimeoutException ex) { logger.LogAdmissionSyncFailed(ex); }
+    }
 
     internal string Address(PodInformation pod) => pod.EndpointUrl ??
         SendClient.BuildPodTargetUrl(options.Value.BaseFunctionUrl, "", pod.Ip, pod.Ports!);
@@ -58,6 +71,9 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                         return new(null, f.Admission.Async.UseMetrics ? string.Empty : null, null)
                         {
                             Deadline = new(state.Clock, timeout.Ticks, started)
+                            {
+                                IsCurrent = () => replicas.Deployments.FindFunction(name)?.Admission?.Sync.Mode == AdmissionMode.Default
+                            }
                         };
                     }
                     if (f.Admission.Sync.Mode != AdmissionMode.Default)
@@ -122,7 +138,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         try
         {
             if (state.Limit(f, pod, false, out var sample) == 0 ||
-                strict && sample is not null && sample.Term != budget!.Term) return null;
+                sample is not null && sample.Term != cluster.AuditTrail.Term) return null;
             if (strict)
             {
                 if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
@@ -146,19 +162,19 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                     return Reject(503);
                 }
             }
-            var latest = replicas.Deployments.FindFunction(name);
-            if (latest?.Pods.FirstOrDefault(p => AdmissionState.Ready(p) && AdmissionState.Identity(p) == uid) is not { } latestPod ||
-                state.Limit(latest, latestPod, false, out var current) == 0 ||
-                strict && (claim!.Term != cluster.AuditTrail.Term || cluster.ConsensusToken.IsCancellationRequested ||
-                    HttpAdmissionStore.Read(data.Invoke(), name)?.Revision != claim.Revision))
+            string address = Address(pod);
+            if (!CurrentSyncTarget(name, uid, address, claim, out var current))
             {
                 if (claim is not null) await ReleaseAsync(claim, false);
                 return null;
             }
             if (current is not null) AdmissionTelemetry.Age.Record(state.Now - current.TimestampMs);
-            var lease = new DispatchLease(Address(pod), uid, claim)
+            var lease = new DispatchLease(address, uid, claim)
             {
                 Deadline = new(state.Clock, timeout.Ticks, started)
+                {
+                    IsCurrent = () => CurrentSyncTarget(name, uid, address, claim, out _)
+                }
             };
             if (state.Clock.GetElapsedTime(started) >= timeout || token.IsCancellationRequested)
             {
@@ -173,6 +189,22 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         {
             if (!acquired) load.Finish(uid, waiting);
         }
+    }
+
+    private bool CurrentSyncTarget(string name, string uid, string address, HttpAdmissionMutation? claim,
+        out PodSample? sample)
+    {
+        sample = null;
+        var latest = replicas.Deployments.FindFunction(name);
+        if (latest is not { EndpointReady: true, Admission: { } policy } ||
+            policy.Sync.Mode == AdmissionMode.Default || policy.Strict != (claim is not null) ||
+            latest.Pods.FirstOrDefault(p => AdmissionState.Ready(p) && AdmissionState.Identity(p) == uid) is not { } pod ||
+            Address(pod) != address || state.Limit(latest, pod, false, out sample) == 0 ||
+            sample is not null && sample.Term != cluster.AuditTrail.Term) return false;
+        if (claim is null) return true;
+        var budget = state.Load(name).ReadBudget(data.Invoke(), name)?.Budget;
+        return claim.Term == cluster.AuditTrail.Term && !cluster.ConsensusToken.IsCancellationRequested &&
+            budget?.Term == claim.Term && budget.Revision == claim.Revision;
     }
 
     private async Task ReleaseLateAsync(Task<SlimDataBatchOperationResult> operation, HttpAdmissionMutation claim)
@@ -342,7 +374,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             int limit = state.Limit(f, pod, true, out var sample);
             int available = Math.Min(Math.Min(count, 1024), limit - counts.GetValueOrDefault(target));
             if (available <= 0) continue;
-            if (strict && sample is not null && sample.Term != budget!.Term) continue;
+            if (sample is not null && sample.Term != cluster.AuditTrail.Term) continue;
             if (!strict)
                 return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
             if (!eligible!.Contains((AdmissionState.Identity(pod), target))) continue;
@@ -356,8 +388,12 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         return [];
     }
 
-    internal QueueDispatchDeadline Deadline(QueueData item) =>
-        new(state.Clock, item.LastRetryTimeTicks + item.HttpTimeoutTicks);
+    internal QueueDispatchDeadline Deadline(QueueData item, DeploymentInformation function, string target, string? address) =>
+        new(state.Clock, item.LastRetryTimeTicks + item.HttpTimeoutTicks)
+        {
+            IsCurrent = address is null ? null : () =>
+                OwnsAttempt(function.Deployment, item) && AsyncAddress(function, target) == address
+        };
 
     internal Task ReturnUnsentAsync(string function, QueueData item, CancellationToken shutdown = default) =>
         item.ProducerToken is null ? Task.CompletedTask : ReturnUnsentAsync(function, item.Id, item.TryNumber, item.ProducerToken, shutdown);
@@ -440,8 +476,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var selected = original.Pods.FirstOrDefault(p => Proxy.RoutingTarget(p) == target);
         if (latest is null || selected is null || latest.Pods.FirstOrDefault(p => AdmissionState.Ready(p) &&
             AdmissionState.Identity(p) == AdmissionState.Identity(selected)) is not { } current ||
-            latest.Admission?.Strict != original.Admission?.Strict ||
-            state.Limit(latest, current, true, out var sample) == 0) return null;
+            !latest.EndpointReady || latest.Admission?.Strict != original.Admission?.Strict ||
+            Proxy.RoutingTarget(current) != target || Address(current) != Address(selected) ||
+            state.Limit(latest, current, true, out var sample) == 0 ||
+            sample is not null && sample.Term != cluster.AuditTrail.Term) return null;
         if (original.Admission!.Strict)
         {
             var budget = state.Load(latest.Deployment).ReadBudget(data.Invoke(), latest.Deployment)?.Budget;

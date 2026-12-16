@@ -96,6 +96,11 @@ public class SlimQueuesWorker(
         var processingRequests = new Dictionary<string, Dictionary<string, TrackedHttpRequest>>(StringComparer.Ordinal);
         var awaiting202Requests = new Dictionary<string, List<Awaiting202Request>>(StringComparer.Ordinal);
         var lastCallCounters = new Dictionary<string, int>(StringComparer.Ordinal);
+        // Arm one drain deadline at host stop, including a publication already
+        // in progress. Never resubmit the same prefix just because stop started.
+        using var shutdown = new CancellationTokenSource();
+        using var registration = stoppingToken.Register(static source =>
+            ((CancellationTokenSource)source!).CancelAfter(TimeSpan.FromSeconds(2)), shutdown);
         Task cleanupTask = RunTerminalOffloadCleanupAsync(stoppingToken);
         try
         {
@@ -116,25 +121,23 @@ public class SlimQueuesWorker(
                     lastCallCounters,
                     processingRequests,
                     awaiting202Requests,
-                    stoppingToken).ConfigureAwait(false);
+                    stoppingToken, shutdown.Token).ConfigureAwait(false);
             }
         }
         finally
         {
             // The final send can finish after the cycle's initial drain. Flush
             // observed results only. Never start another delivery during shutdown.
-            using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             try
             {
-                while (!_completedRequests.IsEmpty)
+                while (!_completedRequests.IsEmpty && !shutdown.IsCancellationRequested)
                 {
-                    shutdown.Token.ThrowIfCancellationRequested();
                     await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests,
                         stoppingToken, shutdown.Token).ConfigureAwait(false);
                 }
             }
             catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
-            await ClearLocalTrackingAsync(processingRequests, awaiting202Requests).ConfigureAwait(false);
+            await ClearLocalTrackingAsync(processingRequests, awaiting202Requests, shutdown.Token).ConfigureAwait(false);
             _terminalOffloadCleanup.Writer.TryComplete();
             await cleanupTask.ConfigureAwait(false);
         }
@@ -144,14 +147,15 @@ public class SlimQueuesWorker(
         Dictionary<string, int> lastCallCounters,
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
         Dictionary<string, List<Awaiting202Request>> awaiting202Requests,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken, CancellationToken shutdown = default)
     {
         try
         {
             // These deliveries were already reserved through Raft. Preserve
             // their completed responses before a role change clears tracking;
             // a follower can forward the callback to the current leader.
-            await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, stoppingToken).ConfigureAwait(false);
+            await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, stoppingToken, shutdown).ConfigureAwait(false);
+            stoppingToken.ThrowIfCancellationRequested();
             if (!masterService.IsMaster)
             {
                 await ClearLocalTrackingAsync(processingRequests, awaiting202Requests).ConfigureAwait(false);
@@ -191,7 +195,7 @@ public class SlimQueuesWorker(
                     // also have let completions arrive after the first drain.
                     // Persist them before another dequeue can reserve these IDs;
                     // otherwise a free slot can redispatch the same message.
-                    await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, stoppingToken).ConfigureAwait(false);
+                    await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, stoppingToken, shutdown).ConfigureAwait(false);
                     continue;
                 }
 
@@ -319,16 +323,6 @@ public class SlimQueuesWorker(
             Stream? offloadedStream = prepared.OffloadedStream;
 
             historyHttpService.SetTickLastCall(functionName, DateTime.UtcNow.Ticks);
-            var configuration = new SlimFaasDefaultConfiguration
-            {
-                DispatchDeadline = message.ProducerToken is not null && message.HttpTimeoutTicks > 0
-                    ? admission?.Deadline(message) : null,
-                RequireDeliveryOutcome = function.Admission?.Strict == true,
-                Transport = function.Configuration.HttpTransport,
-                HttpTimeout = function.Configuration.DefaultAsync.HttpTimeout,
-                TimeoutRetries = [],
-                HttpStatusRetries = []
-            };
             customRequest.Headers.RemoveAll(header =>
                 string.Equals(header.Key, SlimfaasElementId, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(header.Key, SlimfaasTryNumber, StringComparison.OrdinalIgnoreCase) ||
@@ -354,6 +348,16 @@ public class SlimQueuesWorker(
                     continue;
                 }
             }
+            var configuration = new SlimFaasDefaultConfiguration
+            {
+                DispatchDeadline = message.ProducerToken is not null && message.HttpTimeoutTicks > 0
+                    ? admission?.Deadline(message, function, reservedIp, pinned) : null,
+                RequireDeliveryOutcome = function.Admission?.Strict == true,
+                Transport = function.Configuration.HttpTransport,
+                HttpTimeout = function.Configuration.DefaultAsync.HttpTimeout,
+                TimeoutRetries = [],
+                HttpStatusRetries = []
+            };
 #pragma warning disable CA2000 // owned by the in-flight request bookkeeping, disposed on completion
             var requestCancellation = new CancellationTokenSource();
 #pragma warning restore CA2000
@@ -565,40 +569,38 @@ public class SlimQueuesWorker(
         Task<HttpResponseMessage> responseTask,
         TrackedHttpRequest request)
     {
-        var statusCode = 500;
+        HttpResponseMessage? response = null;
         Exception? error = null;
         try
         {
-            using HttpResponseMessage response = await responseTask.ConfigureAwait(false);
-            statusCode = (int)response.StatusCode;
-        }
-        catch (OperationCanceledException) when (request.OwnershipCancelled)
-        {
-            // Demotion is not an HTTP outcome. Keep it out of both the head
-            // and the batched prefix, while forwarding any real late response.
-            return;
-        }
-        catch (Exception exception)
-        {
-            error = exception;
+            try { response = await responseTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (request.OwnershipCancelled)
+            {
+                // Demotion is not an HTTP outcome.
+                return;
+            }
+            catch (Exception exception) { error = exception; }
+
+            int statusCode = response is null ? 500 : (int)response.StatusCode;
+            // Publish before either disposal can suspend or throw. The sole
+            // queue reader may already be entering its final shutdown drain.
+            _completedRequests.Enqueue(new CompletedHttpRequest(request, statusCode, error));
+            _queueSignal.Pulse();
+            logger.LogAsyncDeliveryStage(error is null ? "send-operation-result" : "delivery-failed",
+                request.FunctionName, request.Id, request.TryNumber, request.Generation, request.TargetIp, statusCode);
         }
         finally
         {
+            try { response?.Dispose(); }
+            catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
             try
             {
                 if (request.OffloadedStream is not null)
                     await request.OffloadedStream.DisposeAsync().ConfigureAwait(false);
             }
-            finally
-            {
-                request.Cancellation.Dispose();
-            }
+            catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
+            request.Cancellation.Dispose();
         }
-
-        _completedRequests.Enqueue(new CompletedHttpRequest(request, statusCode, error));
-        logger.LogAsyncDeliveryStage(error is null ? "send-operation-result" : "delivery-failed",
-            request.FunctionName, request.Id, request.TryNumber, request.Generation, request.TargetIp, statusCode);
-        _queueSignal.Pulse();
     }
 
     private async Task DrainCompletedRequestsAsync(
@@ -683,7 +685,7 @@ public class SlimQueuesWorker(
                 {
                     bool nonterminal = completed.Error is not null || completed.StatusCode == StatusCodes.Status202Accepted ||
                                        request.HttpStatusRetries.Contains(completed.StatusCode);
-                    if (nonterminal && !shutdown.CanBeCanceled && masterService.IsMaster)
+                    if (nonterminal && !stoppingToken.IsCancellationRequested && masterService.IsMaster)
                     {
                         if (retry.LastRetryTimeTicks > 0 && retry.HttpTimeoutTicks > 0 &&
                             DateTime.UtcNow.Ticks - retry.LastRetryTimeTicks >= retry.HttpTimeoutTicks)
@@ -961,17 +963,17 @@ public class SlimQueuesWorker(
 
     private async Task ClearLocalTrackingAsync(
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
-        Dictionary<string, List<Awaiting202Request>> awaiting202Requests)
+        Dictionary<string, List<Awaiting202Request>> awaiting202Requests, CancellationToken shutdown = default)
     {
         if (admission is not null && _supersedingReservations.Count > 0)
         {
             // These newer pops never entered transport. Their own proofs remain
             // valid after demotion, independently of the older active sends.
-            using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            // Demotion leaves the hosted settlement retry alive. Only host stop has a cutoff.
             try
             {
                 await Task.WhenAll(_supersedingReservations.SelectMany(pair => pair.Value.Values.Select(
-                    item => admission.ReturnUnsentAsync(pair.Key, item, drain.Token)))).ConfigureAwait(false);
+                    item => admission.ReturnUnsentAsync(pair.Key, item, shutdown)))).ConfigureAwait(false);
             }
             catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
         }

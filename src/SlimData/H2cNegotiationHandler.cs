@@ -2,8 +2,16 @@ using System.Net;
 
 namespace SlimData;
 
+internal sealed class DispatchInvalidatedException : InvalidOperationException
+{
+    public DispatchInvalidatedException() : base("HTTP target changed before dispatch.") { }
+    public DispatchInvalidatedException(string message) : base(message) { }
+    public DispatchInvalidatedException(string message, Exception innerException) : base(message, innerException) { }
+}
+
 internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long Ticks, long? Started = null)
 {
+    internal Func<bool>? IsCurrent { get; init; }
     internal static readonly HttpRequestOptionsKey<QueueDispatchDeadline> Option = new("SlimFaas.QueueDeadline");
 
     // Queue attempts use a committed UTC deadline. Sync waits use the original
@@ -14,6 +22,7 @@ internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long T
 
     internal void Check()
     {
+        if (IsCurrent?.Invoke() == false) throw new DispatchInvalidatedException();
         if (Remaining <= TimeSpan.Zero) throw new TimeoutException("HTTP wait expired before dispatch.");
     }
 }

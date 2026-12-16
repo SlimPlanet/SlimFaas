@@ -291,6 +291,7 @@ serviceCollectionSlimFaas.AddSingleton<AutoScaler>(sp =>
 serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<AdmissionState>());
 serviceCollectionSlimFaas.AddHostedService<AdmissionWorker>();
 serviceCollectionSlimFaas.AddSingleton<HttpAdmission>();
+serviceCollectionSlimFaas.AddHostedService(sp => sp.GetRequiredService<HttpAdmission>());
 serviceCollectionSlimFaas.AddHostedService<SlimQueuesWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimScheduleJobsWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimJobsWorker>();
