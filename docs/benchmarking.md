@@ -119,6 +119,10 @@ for samples in 5000 10000
 do
   dotnet "$driver" peer-probe --samples "$samples" --rounds 8
 done
+for expired in 1000 2000
+do
+  dotnet "$driver" peer-probe --expired "$expired" --rounds 8
+done
 for pods in 100 200
 do
   for workers in 1 8
@@ -128,7 +132,9 @@ do
 done
 ```
 
-The saturated follower probe compares the original per-pod lookup under the load lock with the current single occupancy calculation. It deserializes the same budget on each selection. Ten claims per pod are held by peers, so both arms must reject all requests before consensus. The four blocks run in reference, candidate, candidate, reference order after warmup. The one-thread control and eight concurrent callers report elapsed selection p50 and p99 including contention, in microseconds, and allocated bytes per selection.
+The expiration probe checks a full pass over 1,000 or 2,000 expired last attempts with outstanding strict returns. It compares a linear slot search per item with building one proof index and resuming in pages of 32. Both paths must protect every attempt. Each block reports slot inspections, indexed lookups, pages, elapsed microseconds and allocated bytes per full scan. The fixture and serialized state setup are outside the timed block.
+
+The saturated follower probe holds ten claims per pod on peers. All selections must reject before consensus. It runs the original per-pod lookup (`legacy`), a fresh decode per selection (`decode`) and repeated polls of the same committed value (`shared`). A single-reader control (`changed`) alternates two slot owners at the same policy revision and checks each decoded owner. After warmup, the blocks run in forward and reverse order. One and eight callers report p50 and p99 microseconds including contention and allocated bytes per selection.
 
 The grant probe checks commits and final idle slots in one state machine.
 The transport probe runs two reporters and a Kestrel endpoint on loopback.

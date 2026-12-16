@@ -18,6 +18,8 @@ internal static class AdmissionPeerProbe
 {
     internal static async Task<int> RunAsync(CommandArguments args)
     {
+        if (args.GetOptional("expired") is not null)
+            return MeasureExpiration(args.GetInt("expired", 1000, 1, 2000), args.GetInt("rounds", 8, 1, 100));
         if (args.GetOptional("saturated") is not null)
             return MeasureSaturation(args.GetInt("saturated", 100, 1, 200),
                 args.GetInt("workers", 8, 1, 32), args.GetInt("rounds", 64, 4, 1000));
@@ -214,6 +216,77 @@ internal static class AdmissionPeerProbe
         return 0;
     }
 
+    private static int MeasureExpiration(int count, int rounds)
+    {
+        const long start = 639000000000000000;
+        const long now = start + 2 * TimeSpan.TicksPerSecond;
+        var budget = new HttpBudget { Maximum = count };
+        var queue = IndexedQueue.Empty;
+        for (int i = 0; i < count; i++)
+        {
+            string id = $"job-{i}";
+            var item = new QueueElement(default, id, start, 1, [], [new(start, "pop", reservedIp: "pod")], []);
+            queue = queue.Set(item);
+            string proof = HttpAdmissionStore.Proof("worker", item);
+            budget.Awaiting.Add(id, "pending:" + proof);
+            budget.Slots.Add(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
+        }
+
+        long Scan(bool indexed)
+        {
+            long inspections = 0;
+            int protectedCount = 0;
+            if (indexed)
+            {
+                var pending = HttpAdmissionStore.PendingReturns.Index(budget);
+                inspections = budget.Slots.Count;
+                (long At, long Ordinal)? cursor = null;
+                do
+                {
+                    var page = queue.ExpiredPage(now, ref cursor, 32);
+                    if (page.Count is 0 or > 32) throw new InvalidOperationException("Invalid expiry page");
+                    foreach (var item in page)
+                        if (item.IsFinished(now) && pending.Contains(item.Id)) protectedCount++;
+                } while (cursor is not null);
+            }
+            else
+            {
+                foreach (var item in queue.Expired(now))
+                {
+                    if (!item.IsFinished(now) || !budget.Awaiting.TryGetValue(item.Id, out var proof)) continue;
+                    foreach (var slot in budget.Slots)
+                    {
+                        inspections++;
+                        if (slot.Uncertain || slot.Owner.Length != 0 || !proof.AsSpan("pending:".Length).SequenceEqual(slot.Id)) continue;
+                        protectedCount++;
+                        break;
+                    }
+                }
+            }
+            if (protectedCount != count) throw new InvalidOperationException("Missing protected attempts");
+            return inspections;
+        }
+
+        Scan(false);
+        Scan(true);
+        foreach (bool indexed in new[] { false, true, true, false })
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            long begin = Stopwatch.GetTimestamp();
+            long inspections = 0;
+            for (int i = 0; i < rounds; i++) inspections += Scan(indexed);
+            double us = Stopwatch.GetElapsedTime(begin).TotalMicroseconds / rounds;
+            long bytes = (GC.GetAllocatedBytesForCurrentThread() - before) / rounds;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                expired = count, rounds, indexed, slotInspections = inspections / rounds,
+                proofLookups = indexed ? count : 0, pages = indexed ? (count + 31) / 32 : 1,
+                allocationBytesPerScan = bytes, microsecondsPerScan = us
+            }));
+        }
+        return 0;
+    }
+
     // Reproduce the old per-pod lookup and the current selection on the same
     // serialized follower view. No request should reach Raft in either arm.
     private static int MeasureSaturation(int pods, int workers, int rounds)
@@ -239,11 +312,21 @@ internal static class AdmissionPeerProbe
                 MemoryPackPayload.Serialize(budget)),
             Hashsets = ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty
         };
-        void Select(bool baseline)
+        // Change a slot without changing the policy revision. The alternating
+        // single-reader control must decode on every transition.
+        budget.Slots[0] = budget.Slots[0] with { Owner = "replacement" };
+        var changed = image with { KeyValues = image.KeyValues.SetItem(HttpAdmissionStore.Prefix + name,
+            MemoryPackPayload.Serialize(budget)) };
+        void Select(string mode, int i)
         {
-            var view = HttpAdmissionStore.Read(image, name)!;
+            bool alternate = mode == "changed" && i % 2 == 0;
+            var payload = alternate ? changed : image;
+            var view = mode is "shared" or "changed"
+                ? load.ReadBudget(payload, name)!.Budget : HttpAdmissionStore.Read(payload, name)!;
+            if (view.Slots[0].Owner != (alternate ? "replacement" : "peer"))
+                throw new InvalidOperationException("Stale follower view");
             long now = DateTime.UtcNow.Ticks;
-            if (baseline)
+            if (mode == "legacy")
             {
                 if (load.TryStart(function, state, p =>
                 {
@@ -252,12 +335,14 @@ internal static class AdmissionPeerProbe
                         HttpAdmissionStore.Available(image, name, view, policy, now) > 0;
                 }) is not null) throw new InvalidOperationException("Unexpected legacy grant");
             }
-            else if (HttpAdmission.Candidates(image, name, view, now, false).Count != 0)
+            else if (HttpAdmission.Candidates(payload, name, view, now, false).Count != 0)
                 throw new InvalidOperationException("Unexpected candidate grant");
         }
 
-        for (int i = 0; i < 32; i++) { Select(true); Select(false); }
-        foreach (bool baseline in new[] { true, false, false, true })
+        string[] modes = workers == 1 ? ["legacy", "decode", "shared", "changed"] : ["legacy", "decode", "shared"];
+        foreach (string mode in modes)
+            for (int i = 0; i < 32; i++) Select(mode, i);
+        foreach (string mode in modes.Concat(modes.Reverse()))
         {
             using var start = new Barrier(workers + 1);
             var durations = new double[workers * rounds];
@@ -269,7 +354,7 @@ internal static class AdmissionPeerProbe
                 for (int i = 0; i < rounds; i++)
                 {
                     long begin = Stopwatch.GetTimestamp();
-                    Select(baseline);
+                    Select(mode, i);
                     durations[worker * rounds + i] = Stopwatch.GetElapsedTime(begin).TotalMicroseconds;
                 }
                 Interlocked.Add(ref allocated, GC.GetAllocatedBytesForCurrentThread() - before);
@@ -279,7 +364,7 @@ internal static class AdmissionPeerProbe
             Array.Sort(durations);
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                pods, slots = budget.Maximum, workers, rounds, baseline, rejections = durations.Length,
+                pods, slots = budget.Maximum, workers, rounds, mode, baseline = mode == "legacy", rejections = durations.Length,
                 allocationBytesPerSelection = allocated / durations.Length,
                 p50Us = durations[durations.Length / 2], p99Us = durations[(int)(durations.Length * .99)]
             }));
