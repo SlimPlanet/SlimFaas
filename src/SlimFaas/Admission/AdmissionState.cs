@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using System.Diagnostics.Metrics;
 using System.Text.Json.Serialization;
 using SlimData;
@@ -13,13 +14,18 @@ internal sealed record PodSample(string Function, string Incarnation, long Term,
     internal long ExpiresMs => TimestampMs + 2L * IntervalMs;
 }
 
-internal sealed record HttpDemand(int Waiting, int Executing)
+internal sealed record HttpDemand(int Waiting, int Executing, long RecentTicks = 0)
 {
     internal long Total => (long)Waiting + Executing;
 }
 
-internal sealed record AdmissionReport(string Node, Dictionary<string, HttpDemand> Demand, long Term, long Cursor);
-internal sealed record AdmissionSnapshot(long Term, long Cursor, PodSample[] Samples);
+internal sealed record AdmissionReport(string Node, Dictionary<string, HttpDemand> Demand, long Term, long Cursor,
+    long Incarnation, long Sequence, long ObservedMs, bool Reset, bool More = false)
+{
+    internal const int Limit = 128;
+}
+
+internal sealed record AdmissionSnapshot(long Term, long Cursor, PodSample[] Samples, long Ack, bool More = false);
 
 [JsonSerializable(typeof(AdmissionReport))]
 [JsonSerializable(typeof(AdmissionSnapshot))]
@@ -32,6 +38,8 @@ internal static class AdmissionTelemetry
     internal static readonly Histogram<double> Wait = Meter.CreateHistogram<double>("wait", "ms");
     internal static readonly Histogram<long> Age = Meter.CreateHistogram<long>("sample_age", "ms");
     internal static readonly Counter<long> Bytes = Meter.CreateCounter<long>("scrape_bytes", "By");
+    internal static readonly Counter<long> PeerRequests = Meter.CreateCounter<long>("peer_requests");
+    internal static readonly Counter<long> PeerBytes = Meter.CreateCounter<long>("peer_payload_bytes", "By");
     internal static readonly Counter<long> Rejections = Meter.CreateCounter<long>("rejections");
     internal static readonly Counter<long> Unexpected = Meter.CreateCounter<long>("uncertain");
 }
@@ -39,7 +47,16 @@ internal static class AdmissionTelemetry
 public sealed class AdmissionState(TimeProvider? timeProvider = null)
 {
     private readonly ConcurrentDictionary<string, FunctionLoad> _loads = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (long Seen, AdmissionReport Report)> _peers = new(StringComparer.Ordinal);
+    private sealed record Peer(long Term, long Incarnation, long Sequence, long Seen, bool Complete,
+        ImmutableDictionary<string, HttpDemand> Values);
+
+    private readonly ConcurrentDictionary<string, Peer> _peers = new(StringComparer.Ordinal);
+    private string[] _expected = [];
+    private long _term;
+    private const int LifetimeMs = 3000;
+    internal bool Incomplete => _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
+        peer.Term != _term || !peer.Complete || Now - peer.Seen >= LifetimeMs);
+    internal IEnumerable<KeyValuePair<string, FunctionLoad>> Loads => _loads;
     private readonly ConcurrentDictionary<(string Function, string Pod), PodSample> _samples = new();
     private readonly ConcurrentDictionary<string, HttpDemand> _async = new(StringComparer.Ordinal);
     private long _sequence;
@@ -62,38 +79,71 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         var queue = _async.GetValueOrDefault(name);
         int waiting = local.Waiting + (queue?.Waiting ?? 0);
         int running = local.Executing + (queue?.Executing ?? 0);
-        foreach (var (seen, report) in _peers.Values)
-            if (Now - seen < 3000 && report.Demand.TryGetValue(name, out var remote))
+        long recent = 0;
+        foreach (var peer in _peers.Values)
+            if (peer.Term == _term && Now - peer.Seen < LifetimeMs && peer.Values.TryGetValue(name, out var remote))
             {
                 waiting += remote.Waiting;
                 running += remote.Executing;
+                recent = Math.Max(recent, remote.RecentTicks);
             }
-        return new(waiting, running);
+        return new(waiting, running, recent);
     }
-
-    internal AdmissionReport Report(string node, long term, long cursor) => new(node,
-        _loads.ToDictionary(p => p.Key, p => p.Value.Snapshot(), StringComparer.Ordinal), term, cursor);
 
     internal AdmissionSnapshot Exchange(AdmissionReport report, long term)
     {
-        _peers[report.Node] = (Now, report);
-        long cursor = report.Term == term ? report.Cursor : 0;
         lock (_publication)
         {
-            var samples = _samples.Values.Where(s => s.Term == term && s.Sequence > cursor).ToArray();
-            return new(term, samples.Length == 0 ? cursor : samples.Max(s => s.Sequence), samples);
+            long now = Now;
+            AdmissionSnapshot Reset() => new(term, 0, [], 0);
+            if (report.Term != term || report.Sequence < 1 || report.Incarnation <= 0 ||
+                report.ObservedMs > now + 1000 || report.ObservedMs <= now - LifetimeMs ||
+                report.Demand.Count > AdmissionReport.Limit || term < _term)
+                return Reset();
+
+            _term = term;
+            _peers.TryGetValue(report.Node, out var previous);
+            if (previous is not null && previous.Term == term &&
+                (previous.Incarnation > report.Incarnation ||
+                 previous.Incarnation == report.Incarnation && previous.Sequence >= report.Sequence))
+                return Reset();
+            if (!report.Reset && (previous is null || previous.Term != term ||
+                report.Incarnation != previous.Incarnation || report.Sequence != previous.Sequence + 1 ||
+                now - previous.Seen >= LifetimeMs))
+            {
+                if (previous is not null) _peers[report.Node] = previous with { Complete = false };
+                return Reset();
+            }
+            var values = report.Reset ? ImmutableDictionary<string, HttpDemand>.Empty : previous!.Values;
+            foreach (var (name, value) in report.Demand)
+                values = value.Total == 0 && value.RecentTicks == 0 ? values.Remove(name) : values.SetItem(name, value);
+            _peers[report.Node] = new(term, report.Incarnation, report.Sequence,
+                Math.Min(now, report.ObservedMs), !report.More, values);
+
+            // There is one current sample per pod. Superseded sequence numbers
+            // are intentionally absent. Only acknowledge the page actually sent.
+            long cursor = report.Cursor;
+            var page = _samples.Values.Where(s => s.Term == term && s.Sequence > cursor && s.ExpiresMs > now)
+                .OrderBy(s => s.Sequence).Take(AdmissionReport.Limit + 1).ToArray();
+            bool more = page.Length > AdmissionReport.Limit;
+            if (more) Array.Resize(ref page, AdmissionReport.Limit);
+            return new(term, page.Length == 0 ? cursor : page[^1].Sequence, page, report.Sequence, more);
         }
     }
 
-    internal void Retain(DeploymentsInformations snapshot, long term)
+    internal void Retain(DeploymentsInformations snapshot, long term, string self)
     {
+        _term = term;
+        _expected = snapshot.SlimFaas.Pods.Where(p => p.Name != self && !p.IsTerminating).Select(p => p.Name).ToArray();
         foreach (var key in _samples.Keys)
             if (_samples.TryGetValue(key, out var sample) &&
                 (sample.Term != term || snapshot.FindFunction(key.Function)?.Pods.Any(p =>
                     p.Ready == true && Identity(p) == key.Pod) != true))
-                _samples.TryRemove(key, out _);
+                _samples.TryRemove(new(key, sample));
         foreach (var (node, peer) in _peers)
-            if (Now - peer.Seen >= 3000) _peers.TryRemove(node, out _);
+            if (peer.Term != term || !_expected.Contains(node)) _peers.TryRemove(new(node, peer));
+        foreach (string key in _loads.Keys)
+            if (snapshot.FindFunction(key) is null && _loads[key].Snapshot().Total == 0) _loads.TryRemove(key, out _);
     }
 
     internal bool PublishLocal(PodSample sample)

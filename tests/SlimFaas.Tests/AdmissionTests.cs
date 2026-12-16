@@ -123,9 +123,9 @@ public sealed class AdmissionTests
         load.StopWaiting();
         load.Finish("A");
         state.UpdateQueue("worker", new(3, 1, 100, []));
-        var peer = new AdmissionReport("gateway-2", new() { ["worker"] = new(1, 2) }, 1, 0);
+        var peer = new AdmissionReport("gateway-2", new() { ["worker"] = new(1, 2) }, 1, 0, 1, 1, clock.Now, true);
         state.Exchange(peer, 1);
-        Assert.Empty(state.Exchange(peer with { Cursor = 1 }, 1).Samples);
+        Assert.Empty(state.Exchange(peer with { Cursor = 1, Sequence = 2 }, 1).Samples);
         Assert.Equal(new HttpDemand(4, 9), state.Demand("worker"));
         clock.Now += 3001;
         Assert.Equal(new HttpDemand(3, 7), state.Demand("worker"));
@@ -199,12 +199,12 @@ public sealed class AdmissionTests
     {
         var state = new AdmissionState();
         var slow = new PodSample("worker", "A", 1, 0, state.Now, 250, 7, true, false);
-        var report = new AdmissionReport("gateway", new(), 1, 0);
+        var report = new AdmissionReport("gateway", new(), 1, 0, 1, 1, state.Now, true);
         state.PublishLocal(slow with { Incarnation = "B" });
         var first = state.Exchange(report, 1);
         Assert.Equal("B", Assert.Single(first.Samples).Incarnation);
         state.PublishLocal(slow);
-        var second = state.Exchange(report with { Cursor = first.Cursor }, 1);
+        var second = state.Exchange(report with { Cursor = first.Cursor, Sequence = 2 }, 1);
         Assert.Equal("A", Assert.Single(second.Samples).Incarnation);
         Assert.True(second.Cursor > first.Cursor);
     }
@@ -243,5 +243,78 @@ public sealed class AdmissionTests
         var service = new HttpAdmission(new(), null!, db.Object, null!, null!, null!, NullLogger<HttpAdmission>.Instance);
         await service.FinishAsync("worker", new(null, "A", claim), false);
         db.Verify(d => d.ExecuteHttpAdmissionAsync(release), Times.Exactly(2));
+    }
+
+    [Fact]
+    public void Follower_reports_deltas_zeroes_and_full_recovery_after_gaps_or_election()
+    {
+        var clock = new Clock();
+        var follower = new AdmissionState(clock);
+        var leader = new AdmissionState(clock);
+        var history = new HistoryHttpMemoryService();
+        var reporter = new AdmissionReporter();
+        var peer = Pod with { Name = "gateway" };
+        var snapshot = new DeploymentsInformations([Function(AdmissionMode.Local)], new(2, [peer]), []);
+        leader.Retain(snapshot, 1, "leader");
+        Assert.True(leader.Incomplete);
+        var load = follower.Load("worker");
+        load.StartDefault();
+        var full = reporter.Next(follower, history, "gateway", 1);
+        reporter.Accept(full, leader.Exchange(full, 1));
+        Assert.False(leader.Incomplete);
+        Assert.Equal(1, leader.Demand("worker").Executing);
+        var unchanged = reporter.Next(follower, history, "gateway", 1);
+        Assert.Empty(unchanged.Demand);
+        reporter.Accept(unchanged, leader.Exchange(unchanged, 1));
+        load.Finish("");
+        var zero = reporter.Next(follower, history, "gateway", 1);
+        Assert.Equal(0, zero.Demand["worker"].Total);
+        reporter.Accept(zero, leader.Exchange(zero, 1));
+        Assert.Equal(0, leader.Demand("worker").Total);
+        Assert.Equal(0, leader.Exchange(full, 1).Ack);
+        Assert.Equal(0, leader.Exchange(zero with { Sequence = 5 }, 1).Ack);
+        Assert.True(leader.Incomplete);
+        reporter.Reset();
+        var repair = reporter.Next(follower, history, "gateway", 1);
+        reporter.Accept(repair, leader.Exchange(repair, 1));
+        Assert.False(leader.Incomplete);
+        clock.Now += 3001;
+        Assert.True(leader.Incomplete);
+        Assert.Equal(0, leader.Exchange(repair with { Sequence = 6 }, 1).Ack);
+        leader.Retain(snapshot, 2, "leader");
+        Assert.Equal(0, leader.Exchange(full, 2).Ack);
+        var context = new ScalingFunctionContext(Function(AdmissionMode.Local), DateTime.UtcNow, 0, null,
+            0, 1, false, true, null, IncompleteHttpView: leader.Incomplete);
+        Assert.Equal(1, ScalingDecisionCalculator.Calculate(context, null, null).Target);
+    }
+
+    [Fact]
+    public void A_slow_peer_receives_bounded_pages_and_old_incarnations_cannot_overwrite_a_restart()
+    {
+        var state = new AdmissionState();
+        var leader = new AdmissionState();
+        var reporter = new AdmissionReporter();
+        var history = new HistoryHttpMemoryService();
+        for (int i = 0; i < 300; i++)
+        {
+            state.Load($"f-{i}").StartDefault();
+            leader.PublishLocal(new($"f-{i}", "pod", 1, 0, state.Now, 5000, 1, true, false));
+        }
+        int sent = 0, received = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            var page = reporter.Next(state, history, "node", 1);
+            var result = leader.Exchange(page, 1);
+            Assert.InRange(page.Demand.Count, 1, AdmissionReport.Limit);
+            Assert.InRange(result.Samples.Length, 1, AdmissionReport.Limit);
+            sent += page.Demand.Count;
+            received += result.Samples.Length;
+            reporter.Accept(page, result);
+        }
+        Assert.Equal(300, sent);
+        Assert.Equal(300, received);
+        var old = reporter.Next(state, history, "node", 1);
+        Assert.Equal(1, leader.Exchange(old with { Incarnation = old.Incarnation + 1, Sequence = 1, Reset = true }, 1).Ack);
+        Assert.Equal(0, leader.Exchange(old with { Reset = true }, 1).Ack);
     }
 }

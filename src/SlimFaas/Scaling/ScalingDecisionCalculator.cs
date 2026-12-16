@@ -71,6 +71,11 @@ internal static class ScalingDecisionCalculator
             // The orchestrator may choose any replica when reducing a deployment.
             if (context.ActiveHttp > 0 && desired < current) desired = current;
         }
+        if (context.IncompleteHttpView && desired < current)
+        {
+            desired = current;
+            reasons.Add(new("MissingGateway", "Waiting for current activity from every gateway before reducing replicas."));
+        }
         if (desired > current && context.InfrastructureFailure is not null)
         {
             desired = current;

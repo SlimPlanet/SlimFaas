@@ -100,6 +100,8 @@ public class ReplicasService(
         foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
         {
             long tickLastCall = historyHttpService.GetTicksLastCall(deploymentInformation.Deployment);
+            if (deploymentInformation.Admission?.SelectPod == true && admission is not null)
+                tickLastCall = Math.Max(tickLastCall, Math.Min(nowUtc.Ticks, admission.Demand(deploymentInformation.Deployment).RecentTicks));
             ticksLastCall.Add(deploymentInformation.Deployment, tickLastCall);
             maximumTicks = Math.Max(maximumTicks, tickLastCall);
         }
@@ -139,7 +141,10 @@ public class ReplicasService(
             var combined = StreamScaling.Include(context.Function, evaluation, streamWork);
             if (http.TryGetValue(deploymentInformation.Deployment, out var demand))
             {
-                context = context with { HttpDemand = demand.Total, ActiveHttp = demand.Executing };
+                context = context with
+                {
+                    HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = admission!.Incomplete
+                };
                 var trigger = HttpTrigger(deploymentInformation.NumberParallelRequestPerPod);
                 var config = combined.Function.Scale ?? new ScaleConfig();
                 combined = (combined.Function with { Scale = config with { Triggers = config.Triggers.Append(trigger).ToArray() } },

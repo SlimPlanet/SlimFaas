@@ -1,4 +1,3 @@
-using System.Net.Http.Json;
 using System.Text.Json;
 using DotNext;
 using DotNext.Net.Cluster.Consensus.Raft;
@@ -15,9 +14,9 @@ namespace SlimFaas;
 internal sealed class AdmissionWorker(AdmissionState state, IReplicasService replicas, IRaftCluster cluster,
     IMasterService master, IDatabaseService db, ISupplier<SlimDataPayload> data, StatusLeader leader,
     NetworkActivityTracker activity, IHttpClientFactory clients, IOptions<SlimFaasOptions> options,
-    INamespaceProvider ns, ILogger<AdmissionWorker> logger) : BackgroundService
+    INamespaceProvider ns, HistoryHttpMemoryService history, ILogger<AdmissionWorker> logger) : BackgroundService
 {
-    private long _cursor;
+    private readonly AdmissionReporter _reporter = new();
     private long _term;
 
     internal static void Map(IEndpointRouteBuilder app) =>
@@ -30,8 +29,8 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         if (!master.IsMaster) return Results.StatusCode(503);
         if (context.Request.ContentLength is null or > 262144) return Results.BadRequest();
         var report = await context.Request.ReadFromJsonAsync(AdmissionJson.Default.AdmissionReport, context.RequestAborted);
-        if (report?.Demand is null || !replicas.Deployments.SlimFaas.Pods.Any(p => p.Name == report.Node) ||
-            report.Demand.Values.Any(v => v is null || v.Waiting < 0 || v.Executing < 0))
+        if (report?.Demand is null || report.Demand.Count > AdmissionReport.Limit || !replicas.Deployments.SlimFaas.Pods.Any(p => p.Name == report.Node) ||
+            report.Demand.Values.Any(v => v is null || v.Waiting < 0 || v.Executing < 0 || v.RecentTicks < 0))
             return Results.BadRequest();
         return Results.Json(state.Exchange(report, cluster.AuditTrail.Term), AdmissionJson.Default.AdmissionSnapshot);
     }
@@ -47,13 +46,13 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                 long term = cluster.AuditTrail.Term;
                 if (_term != term)
                 {
-                    _cursor = 0;
+                    _reporter.Reset();
                     _term = term;
                 }
                 bool enabled = snapshot.Functions.Any(f => f.Admission?.SelectPod == true);
                 if (enabled)
                 {
-                    state.Retain(snapshot, term);
+                    state.Retain(snapshot, term, activity.NodeId);
                     if (master.IsMaster)
                     {
                         delay = 50;
@@ -62,39 +61,48 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                     }
                     else
                     {
-                        delay = 100;
-                        await SynchronizeAsync(snapshot, term, stoppingToken);
+                        delay = await SynchronizeAsync(snapshot, term, stoppingToken);
                     }
                 }
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                _cursor = 0;
+                _reporter.Reset();
                 logger.LogAdmissionSyncFailed(ex);
             }
             await Task.Delay(TimeSpan.FromMilliseconds(delay), state.Clock, stoppingToken);
         }
     }
 
-    private async Task SynchronizeAsync(DeploymentsInformations snapshot, long term, CancellationToken token)
+    private async Task<int> SynchronizeAsync(DeploymentsInformations snapshot, long term, CancellationToken token)
     {
         var peers = snapshot.SlimFaas.Pods;
         var name = leader.FindLeader(peers);
         var pod = peers.FirstOrDefault(p => p.Name == name);
-        if (pod is null || SlimFaasPeerEndpoint.Resolve(pod, options.Value, ns.CurrentNamespace) is not { } endpoint) return;
+        if (pod is null || SlimFaasPeerEndpoint.Resolve(pod, options.Value, ns.CurrentNamespace) is not { } endpoint) return 250;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(1000);
         using var client = clients.CreateClient(ScalingLeaderClient.HttpClientName);
-        using var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(
-            state.Report(activity.NodeId, term, _cursor), AdmissionJson.Default.AdmissionReport));
+        var report = _reporter.Next(state, history, activity.NodeId, term);
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(report, AdmissionJson.Default.AdmissionReport);
+        using var content = new ByteArrayContent(body);
+        AdmissionTelemetry.PeerRequests.Add(1);
+        AdmissionTelemetry.PeerBytes.Add(body.Length);
         content.Headers.ContentType = new("application/json");
         using var response = await client.PostAsync(new Uri(endpoint, "/internal/admission"), content, timeout.Token);
         response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync(AdmissionJson.Default.AdmissionSnapshot, timeout.Token);
-        if (result?.Term != term || term != cluster.AuditTrail.Term) return;
+        var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token);
+        AdmissionTelemetry.PeerBytes.Add(bytes.Length);
+        var result = JsonSerializer.Deserialize(bytes, AdmissionJson.Default.AdmissionSnapshot);
+        if (result?.Term != term || term != cluster.AuditTrail.Term || result.Ack != report.Sequence ||
+            result.Samples.Length > AdmissionReport.Limit || result.Cursor < report.Cursor)
+        {
+            _reporter.Reset();
+            return 250;
+        }
         foreach (var sample in result.Samples)
             if (sample.Term == term) state.Publish(sample);
-        _cursor = result.Cursor;
+        return _reporter.Accept(report, result);
     }
 
     private async Task ConfigureAsync(DeploymentsInformations snapshot, DeploymentInformation f, long term, CancellationToken token)

@@ -44,7 +44,7 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
 internal sealed record ScalingFunctionContext(DeploymentInformation Function, DateTime NowUtc,
     long LastHttpTicks, long? LastScheduleTicks, long EffectiveActivityTicks, double TimeoutSeconds,
     bool DependencyDemand, bool DependenciesReady, string? InfrastructureFailure, long StreamDemand = 0,
-    long HttpDemand = 0, int ActiveHttp = 0)
+    long HttpDemand = 0, int ActiveHttp = 0, bool IncompleteHttpView = false)
 {
     public long NowSeconds => new DateTimeOffset(NowUtc).ToUnixTimeSeconds();
     public double InactivityRemainingSeconds =>
