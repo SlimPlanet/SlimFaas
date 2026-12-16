@@ -134,7 +134,7 @@ public class SlimQueuesWorker(
                 }
             }
             catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
-            ClearLocalTracking(processingRequests, awaiting202Requests);
+            await ClearLocalTrackingAsync(processingRequests, awaiting202Requests).ConfigureAwait(false);
             _terminalOffloadCleanup.Writer.TryComplete();
             await cleanupTask.ConfigureAwait(false);
         }
@@ -154,7 +154,7 @@ public class SlimQueuesWorker(
             await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, stoppingToken).ConfigureAwait(false);
             if (!masterService.IsMaster)
             {
-                ClearLocalTracking(processingRequests, awaiting202Requests);
+                await ClearLocalTrackingAsync(processingRequests, awaiting202Requests).ConfigureAwait(false);
                 return;
             }
 
@@ -300,16 +300,16 @@ public class SlimQueuesWorker(
             messages,
             active,
             stoppingToken).ConfigureAwait(false);
-        if (stoppingToken.IsCancellationRequested)
-        {
-            await ReturnBeforeShutdownAsync(functionName, preparedMessages);
-            stoppingToken.ThrowIfCancellationRequested();
-        }
         // An offloaded body delays every member of its batch, including inline requests.
         bool selectPod = UsesAdmission(function);
         bool delayedBatch = !selectPod && admission is not null && offloaded;
         for (var index = 0; index < preparedMessages.Length; index++)
         {
+            if (stoppingToken.IsCancellationRequested)
+            {
+                await ReturnBeforeShutdownAsync(functionName, preparedMessages[index..]).ConfigureAwait(false);
+                stoppingToken.ThrowIfCancellationRequested();
+            }
             PreparedHttpMessage? prepared = preparedMessages[index];
             if (prepared is null)
                 continue;
@@ -649,7 +649,7 @@ public class SlimQueuesWorker(
                             next.Error is HttpPreparationException { Expired: true })
                             break;
                         pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
-                            owner.StrictToken ?? owner.DispatchToken, next.Source, worker: owner.StrictToken is null));
+                            owner.StrictToken ?? owner.DispatchToken, next.Source, worker: owner.StrictToken is null, shutdown: shutdown));
                     }
                     foreach (var result in await Task.WhenAll(pending).WaitAsync(shutdown))
                     {
@@ -959,10 +959,22 @@ public class SlimQueuesWorker(
             ? null
             : string.Join(", ", tags.Select(pair => $"{pair.Key}={pair.Value}"));
 
-    private void ClearLocalTracking(
+    private async Task ClearLocalTrackingAsync(
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
         Dictionary<string, List<Awaiting202Request>> awaiting202Requests)
     {
+        if (admission is not null && _supersedingReservations.Count > 0)
+        {
+            // These newer pops never entered transport. Their own proofs remain
+            // valid after demotion, independently of the older active sends.
+            using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try
+            {
+                await Task.WhenAll(_supersedingReservations.SelectMany(pair => pair.Value.Values.Select(
+                    item => admission.ReturnUnsentAsync(pair.Key, item, drain.Token)))).ConfigureAwait(false);
+            }
+            catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
+        }
         _supersedingReservations.Clear();
         if (processingRequests.Values.All(active => active.Count == 0) &&
             awaiting202Requests.Values.All(pending => pending.Count == 0))
@@ -983,14 +995,14 @@ public class SlimQueuesWorker(
                 try
                 {
                     request.OwnershipCancelled = true;
-                    request.Cancellation.Cancel();
+                    await request.Cancellation.CancelAsync().ConfigureAwait(false);
                 }
                 catch (ObjectDisposedException)
                 {
                 }
                 try
                 {
-                    request.OffloadedStream?.Dispose();
+                    if (request.OffloadedStream is { } stream) await stream.DisposeAsync().ConfigureAwait(false);
                 }
                 catch (ObjectDisposedException)
                 {

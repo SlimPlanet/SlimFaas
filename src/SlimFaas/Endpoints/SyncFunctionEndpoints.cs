@@ -45,7 +45,7 @@ public static class SyncFunctionEndpoints
             .AddEndpointFilter<HostPortEndpointFilter>();
     }
 
-    private static async Task<IResult> HandleSyncFunction(
+    internal static async Task<IResult> HandleSyncFunction(
         string functionName,
         string? functionPath,
         HttpContext context,
@@ -165,7 +165,7 @@ public static class SyncFunctionEndpoints
 
             var proxy = lease?.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
             ct.ThrowIfCancellationRequested();
-            if (lease?.Reservation is not null) context.Features.Set(lease);
+            if (lease is not null) context.Features.Set(lease);
             using var responseMessage = await sendClient.SendHttpRequestSync(
                 context,
                 functionName,

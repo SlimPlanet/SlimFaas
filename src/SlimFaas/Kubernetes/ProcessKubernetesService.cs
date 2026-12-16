@@ -56,10 +56,13 @@ public sealed class ProcessKubernetesService : IKubernetesService, IInstanceLogP
     {
         try
         {
+            // The supervisor can reply after an election. Date the observation
+            // on this node before the request, never during JSON deserialization.
+            long observedAt = DateTime.UtcNow.Ticks;
             DeploymentsInformations? result = await _client.GetFromJsonAsync(
                 $"v1/topology?namespace={Uri.EscapeDataString(kubeNamespace)}",
                 ProcessControlJsonContext.Default.DeploymentsInformations);
-            return result ?? previousDeployments;
+            return result is null ? previousDeployments : result with { ObservedAtTicks = observedAt };
         }
         catch (HttpRequestException)
         {

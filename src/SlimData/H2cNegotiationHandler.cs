@@ -2,15 +2,19 @@ using System.Net;
 
 namespace SlimData;
 
-internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long Ticks)
+internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long Ticks, long? Started = null)
 {
     internal static readonly HttpRequestOptionsKey<QueueDispatchDeadline> Option = new("SlimFaas.QueueDeadline");
 
-    internal TimeSpan Remaining => TimeSpan.FromTicks(Ticks - Clock.GetUtcNow().Ticks);
+    // Queue attempts use a committed UTC deadline. Sync waits use the original
+    // monotonic start and duration, including time spent waiting for capacity.
+    internal TimeSpan Remaining => Started is { } start
+        ? TimeSpan.FromTicks(Ticks) - Clock.GetElapsedTime(start)
+        : TimeSpan.FromTicks(Ticks - Clock.GetUtcNow().Ticks);
 
     internal void Check()
     {
-        if (Remaining <= TimeSpan.Zero) throw new TimeoutException("Queue attempt expired before dispatch.");
+        if (Remaining <= TimeSpan.Zero) throw new TimeoutException("HTTP wait expired before dispatch.");
     }
 }
 
@@ -48,7 +52,7 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
             if (request.Options.TryGetValue(QueueDispatchDeadline.Option, out var deadline))
             {
                 var remaining = deadline.Remaining;
-                if (remaining <= TimeSpan.Zero) throw new TimeoutException("Queue attempt expired before discovery.");
+                if (remaining <= TimeSpan.Zero) throw new TimeoutException("HTTP wait expired before discovery.");
                 observation = await probe.WaitAsync(remaining, deadline.Clock, cancellationToken).ConfigureAwait(false);
                 deadline.Check();
             }

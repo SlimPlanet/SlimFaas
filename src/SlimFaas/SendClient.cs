@@ -262,6 +262,11 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
             slimFaasSyncConfiguration.Transport.Apply(targetRequestMessage, functionName);
             finalToken.ThrowIfCancellationRequested();
             var lease = httpContext.Features.Get<DispatchLease>();
+            if (lease?.Deadline is { } deadline)
+            {
+                deadline.Check();
+                targetRequestMessage.Options.Set(QueueDispatchDeadline.Option, deadline);
+            }
             if (lease is not null) lease.TransportStarted = true;
             HttpResponseMessage responseMessage;
             try

@@ -88,7 +88,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                     }
                     foreach (var f in snapshot.Functions)
                     {
-                        var current = HttpAdmissionStore.Read(payload, f.Deployment);
+                        var current = CurrentBudget(state, payload, f.Deployment);
                         if (current is not null || f.Admission?.Strict == true)
                         {
                             _budgets?.Add(f.Deployment);
@@ -140,6 +140,10 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
             if (sample.Term == term) state.Publish(sample);
         return _reporter.Accept(report, result);
     }
+
+    internal static HttpBudget? CurrentBudget(AdmissionState state, SlimDataPayload payload, string function) =>
+        payload.KeyValues.ContainsKey(HttpAdmissionStore.Prefix + function)
+            ? state.Load(function).ReadBudget(payload, function)?.Budget : null;
 
     internal static HashSet<string> BudgetNames(SlimDataPayload payload) =>
         payload.KeyValues.Keys.Where(key => key.StartsWith(HttpAdmissionStore.Prefix, StringComparison.Ordinal))

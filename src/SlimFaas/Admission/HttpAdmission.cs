@@ -12,6 +12,7 @@ namespace SlimFaas;
 
 internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmissionMutation? Reservation, int Error = 0)
 {
+    internal QueueDispatchDeadline? Deadline { get; init; }
     internal bool TransportStarted { get; set; }
 }
 
@@ -54,7 +55,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                     {
                         if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
                         if (f.Admission.Async.UseMetrics) load.StartDefault();
-                        return new(null, f.Admission.Async.UseMetrics ? string.Empty : null, null);
+                        return new(null, f.Admission.Async.UseMetrics ? string.Empty : null, null)
+                        {
+                            Deadline = new(state.Clock, timeout.Ticks, started)
+                        };
                     }
                     if (f.Admission.Sync.Mode != AdmissionMode.Default)
                     {
@@ -143,8 +147,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 }
             }
             var latest = replicas.Deployments.FindFunction(name);
-            if (latest?.Pods.Any(p => AdmissionState.Ready(p) && AdmissionState.Identity(p) == uid) != true ||
-                state.Limit(latest, pod, false, out var current) == 0 ||
+            if (latest?.Pods.FirstOrDefault(p => AdmissionState.Ready(p) && AdmissionState.Identity(p) == uid) is not { } latestPod ||
+                state.Limit(latest, latestPod, false, out var current) == 0 ||
                 strict && (claim!.Term != cluster.AuditTrail.Term || cluster.ConsensusToken.IsCancellationRequested ||
                     HttpAdmissionStore.Read(data.Invoke(), name)?.Revision != claim.Revision))
             {
@@ -152,7 +156,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 return null;
             }
             if (current is not null) AdmissionTelemetry.Age.Record(state.Now - current.TimestampMs);
-            var lease = new DispatchLease(Address(pod), uid, claim);
+            var lease = new DispatchLease(Address(pod), uid, claim)
+            {
+                Deadline = new(state.Clock, timeout.Ticks, started)
+            };
             if (state.Clock.GetElapsedTime(started) >= timeout || token.IsCancellationRequested)
             {
                 if (claim is not null) await ReleaseAsync(claim, false);
@@ -188,7 +195,13 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     private async Task ReleaseAsync(HttpAdmissionMutation claim, bool uncertain)
     {
         var release = claim with { Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release };
-        try { await BeginSettlement(release, claim.Id).WaitAsync(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false); }
+        var settlement = BeginSettlement(release, claim.Id);
+        if (!uncertain && lifetime?.ApplicationStopping.IsCancellationRequested == true)
+        {
+            await settlement.ConfigureAwait(false);
+            return;
+        }
+        try { await settlement.WaitAsync(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false); }
         catch (TimeoutException) { /* The same charged claim continues settling in the background. */ }
     }
 
@@ -214,6 +227,13 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     private async Task SettleAsync(HttpAdmissionMutation release, string key, TaskCompletionSource completion)
     {
         var stopping = lifetime?.ApplicationStopping ?? CancellationToken.None;
+        // A graceful stop may start before an upstream finishes streaming. Keep
+        // the original settlement alive briefly, including an in-flight publish.
+        using var drain = stopping.CanBeCanceled && release.Action != HttpAdmissionAction.Uncertain
+            ? new CancellationTokenSource() : null;
+        using var registration = drain is null ? default :
+            stopping.Register(static source => ((CancellationTokenSource)source!).CancelAfter(TimeSpan.FromSeconds(2)), drain);
+        var deadline = drain?.Token ?? stopping;
         try
         {
             if (release.Action == HttpAdmissionAction.Uncertain)
@@ -221,9 +241,9 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 AdmissionTelemetry.Unexpected.Add(1);
                 logger.LogUncertainReservation(release.Function, release.Incarnation);
             }
-            await PublishSettlementAsync(release, stopping).ConfigureAwait(false);
+            await PublishSettlementAsync(release, deadline).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
         catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); }
         finally
         {
@@ -418,10 +438,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     {
         var latest = replicas.Deployments.FindFunction(original.Deployment);
         var selected = original.Pods.FirstOrDefault(p => Proxy.RoutingTarget(p) == target);
-        if (latest is null || selected is null || !latest.Pods.Any(p => AdmissionState.Ready(p) &&
-            AdmissionState.Identity(p) == AdmissionState.Identity(selected)) ||
+        if (latest is null || selected is null || latest.Pods.FirstOrDefault(p => AdmissionState.Ready(p) &&
+            AdmissionState.Identity(p) == AdmissionState.Identity(selected)) is not { } current ||
             latest.Admission?.Strict != original.Admission?.Strict ||
-            state.Limit(latest, selected, true, out var sample) == 0) return null;
+            state.Limit(latest, current, true, out var sample) == 0) return null;
         if (original.Admission!.Strict)
         {
             var budget = state.Load(latest.Deployment).ReadBudget(data.Invoke(), latest.Deployment)?.Budget;
@@ -433,15 +453,19 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         return Address(selected);
     }
 
-    internal async Task<SlimDataBatchOperationResult> CompleteAsync(string function, string id, int status, string? token, string source, bool worker = false)
+    internal async Task<SlimDataBatchOperationResult> CompleteAsync(string function, string id, int status, string? token,
+        string source, bool worker = false, CancellationToken shutdown = default)
     {
-        var result = await db.ExecuteHttpAdmissionAsync(new()
+        var mutation = new HttpAdmissionMutation
         {
             Function = function, Id = id, Status = status, Source = source,
             Action = worker ? HttpAdmissionAction.WorkerResponse :
                 source is "Callback" or "LegacyCallback" ? HttpAdmissionAction.Callback : HttpAdmissionAction.Response,
             ProofHash = token is null ? null : StreamPublication.HashText(token)
-        });
+        };
+        var result = shutdown.CanBeCanceled
+            ? await PublishSettlementAsync(mutation, shutdown).ConfigureAwait(false)
+            : await db.ExecuteHttpAdmissionAsync(mutation).ConfigureAwait(false);
         if (result.Applied && result.ElementId == id && token is null && source is "Callback" or "LegacyCallback")
         {
             long now = state.Now;
