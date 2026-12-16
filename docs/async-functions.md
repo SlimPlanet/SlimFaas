@@ -109,6 +109,17 @@ Retained DLQ payload references remain protected until their last owner is relea
 
 ### Admission before dequeue
 
+SlimData owns the durable attempt. The gateway owns the HTTP send and reports its outcome. Use the element ID to deduplicate work at the backend when an uncertain outcome could lead to another execution.
+
+| Event | Effect |
+| --- | --- |
+| Committed pop | Charge the queue reservation to the selected target. A pending strict exchange also protects capacity if the queue deadline passes. |
+| Invalidated before send | Return the exact transaction without spending a retry. With direct pod routing, losing that pod never redirects the reservation to a different pod. |
+| POST started | Only an outcome for this attempt can settle it. A leadership change alone cannot establish whether the backend executed it. |
+| Backend returns 202 | Keep the queue slot occupied until a callback or timeout, including after a change of mode. |
+| Confirmed final response | Apply retry or DLQ policy at commit. Only the committing node can authorize removal of the offloaded body. |
+| Unknown outcome | Preserve the strict charge until a confirmed result or retirement of that pod incarnation. |
+
 [Per-pod admission](functions.md#per-pod-admission) applies to initial deliveries and retries. The caller still receives 202 after durable enqueue. If a gateway loses contact with the backend before a response, the queue can retry according to policy. The unresolved exchange still occupies its strict slot until its outcome is known or that pod incarnation disappears. A saturated or ineligible pod leaves work queued without using an attempt. If the pod changes or becomes ineligible during preparation, the gateway returns the unsent delivery with its transaction proof. The next pop keeps the try number and issues a new proof. After preparing an offloaded batch, the worker checks the original deadline and transaction again before dispatch. It skips work that was swept to the DLQ or superseded during the file pull. A full command queue triggers a retry of the same unsent return. When the DLQ is absent or disabled, strict and metric-filtered pops keep a pending return across timeout sweeps. Other ready items can still run. An expired pending return contributes no dispatchable or waiting demand.
 
 ### Recover an ambiguous HTTP delivery
@@ -171,7 +182,7 @@ POST /async-function-callback/billing/{elementId}/success
 POST /async-function-callback/billing/{elementId}/error
 ```
 
-In `Strict` and `StrictBatched`, copy the exact `SlimFaas-Producer-Token` received on this HTTP delivery into the callback request header of the same name. Keep the token private. Send the callback after SlimFaas records the backend's 202. An invalid, stale, premature or duplicate completion returns 409. For compatibility a missing token is accepted only for an unambiguous first attempt already awaiting its callback, with a rate-limited warning. Every retry requires its own token. These checks apply with and without a Dead Letter Queue. The dispatched attempt determines which checks apply. If a strict 202 times out and a new delivery starts in Local or Default, an ID-only callback returns 409 both before and after the replacement 202. Use the replacement delivery’s token. An outstanding legacy attempt still accepts its original ID-only callback after a switch to Strict.
+In `Strict` and `StrictBatched`, copy the exact `SlimFaas-Producer-Token` received on this HTTP delivery into the callback request header of the same name. Keep the token private. Send the callback after SlimFaas records the backend's 202. An invalid, stale, premature or duplicate completion returns 409. For compatibility a missing token is accepted only for an unambiguous first attempt already awaiting its callback, with a rate-limited warning. Every retry requires its own token. These checks apply with and without a Dead Letter Queue. The dispatched attempt determines which checks apply. If a strict 202 times out, a deferred error triggers a retry or the gateway loses the backend response, the retry still requires its own token. Even after switching to Local or Default, an ID-only callback returns 409 both before and after the replacement 202. Use the replacement delivery’s token. An outstanding legacy attempt still accepts its original ID-only callback after a switch to Strict.
 
 A late HTTP response can release its own network reservation. It cannot authorize an ID-only callback after the strict attempt expires. A managed queue retires expired proofs during its normal sweep, retaining the DLQ payload and any unresolved transport reservations.
 

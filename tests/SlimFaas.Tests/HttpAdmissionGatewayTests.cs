@@ -440,8 +440,10 @@ public sealed class HttpAdmissionGatewayTests
         await gateway.Service.FinishAsync("worker", second, false);
     }
 
-    [Fact]
-    public async Task Admission_peers_reuse_the_private_route_across_h2c_and_a_legacy_leader()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Admission_peers_reuse_the_private_route_across_h2c_and_a_legacy_leader(bool failedFirst)
     {
         var gateway = new Gateway(AdmissionMode.Default);
         var ports = new List<int>();
@@ -508,7 +510,7 @@ public sealed class HttpAdmissionGatewayTests
         using var closed = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
         closed.Bind(new IPEndPoint(IPAddress.Loopback, 0));
         int unavailable = ((IPEndPoint)closed.LocalEndPoint!).Port;
-        var advertised = self with { Ports = [3262, legacy.Port, unavailable] };
+        var advertised = self with { Ports = failedFirst ? [3262, unavailable, legacy.Port] : [3262, legacy.Port, unavailable] };
         options.H2cPorts = [unavailable];
         var preferred = route.Resolve(advertised, options, "default")!;
         Assert.Equal(unavailable, preferred.Port);
@@ -522,7 +524,6 @@ public sealed class HttpAdmissionGatewayTests
         gateway.Cluster.SetupGet(c => c.AuditTrail.Term).Returns(term);
         var fallback = route.Resolve(advertised, options, "default")!;
         Assert.Equal(legacy, fallback);
-        Assert.Equal(legacy, route.Resolve(advertised with { Ports = [3262, unavailable, legacy.Port] }, options, "default"));
         await Post(fallback);
         clock.Elapsed += 30 * clock.TimestampFrequency;
         Assert.Equal(preferred, route.Resolve(advertised, options, "default"));

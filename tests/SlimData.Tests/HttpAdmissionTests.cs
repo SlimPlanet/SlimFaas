@@ -589,8 +589,11 @@ public sealed class HttpAdmissionTests
             })
         }).ToArray();
         var results = new SlimDataBatchOperationResult[commands.Length];
-        Assert.Equal(commands.Length, HttpAdmissionStore.ApplyRun(commands, 0, results, state, out int visits));
+        Assert.Equal(commands.Length, HttpAdmissionStore.ApplyRun(commands, 0, results, state, out int visits,
+            out int decoded, out int written));
         Assert.Equal(0, visits);
+        Assert.Equal(6, decoded);
+        if (!legacy) Assert.Equal(state.KeyValues[HttpAdmissionStore.Prefix + "worker"].Length, written);
         Assert.Equal([true, true, false, true], results.Select(r => r.Applied));
         Assert.Equal(4, original.Queue("Queue:worker").Count);
         Assert.Equal("held", Assert.Single(state.Queue("Queue:worker").Items).Id);

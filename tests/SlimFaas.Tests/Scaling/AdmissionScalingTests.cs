@@ -215,7 +215,11 @@ public sealed class AdmissionScalingTests
         fixture.Kubernetes.Verify(k => k.ScaleAsync(It.IsAny<ReplicaRequest>()), Times.Never);
         fixture.Admission.Retain(fixture.Replicas.Deployments, 1, "leader");
         Assert.True(fixture.Admission.Incomplete);
+        var missing = await fixture.Simulation.SimulateAsync(new("worker"), default);
+        Assert.Equal(2, missing.Current.Target);
         fixture.Admission.Exchange(new("C", [], 1, 0, 1, 1, fixture.Admission.Now, true), 1);
+        var complete = await fixture.Simulation.SimulateAsync(new("worker"), default);
+        Assert.True(complete.Current.Target < 2);
         await fixture.Replicas.CheckScaleAsync("default");
         fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas < 2)), Times.Once);
     }

@@ -58,7 +58,9 @@ proof and result of each command, then publishes one immutable state view.
 A different queue, producer, configuration, dequeue or operation family ends
 the run. Producer replay still returns the individual cached results.
 
-Within a completion run, the interpreter indexes transport proofs once, applies each response against the staged budget and compacts released slots once at the end. Managed sweeps use that same budget and prune proofs only for the attempts that transition. A protected timeout remains outside the dispatchable count. Ordinary pops remove the callback proof when a timeout closes the job without a retry.
+SlimData keeps limits, pod policies and synchronous grants in a compact header. Two immutable per-function tables hold the callback contract by queue ID and the outstanding strict HTTP exchange by transaction proof. Completing a batch updates the header and the affected rows in one staged state. Queue sweeps prune only the attempts that transition.
+
+Earlier builds of this feature stored all three sets in the header. Readers accept that layout and migrate the rows on the first committed update. Snapshot export includes the tables. Upgrade the gateways together before using admission. Earlier builds cannot read the split tables, so keep a pre-upgrade snapshot for rollback.
 
 The queue indexes protected returns by deadline and element ID. With DLQ capture disabled, sweeps use a separate set of unprotected deadlines across producer batches. A filtered 202 or late transport settlement immediately restores the deadline to that set. Quarantine pages seek past the last deadline and ID. The gauge uses the index count without computing delivery proofs. Running capacity uses the rank of the last elapsed deadline across the queue and per target, including ties. An index of queue positions by transaction returns the selected batch in FIFO order. Snapshot restore rebuilds these indexes from existing queue attempts and admission contracts.
 
@@ -72,10 +74,11 @@ reconstructs the indexes in that order. FIFO positions never cross the wire.
 At fixed concurrency and bounded retry history, draining successful work
 takes O(N log N) tree updates. A pop also visits expired attempts, due
 retries and active reservations. A backwards clock may require checking
-promoted retries again. Budget encoding scales with outstanding claims,
-pods and deferred callbacks. Snapshot export and administrative listing
-still enumerate payloads. DLQ retention sorts the retained dead letters
-and stream capacity checks inspect stream deliveries. A large failing
+promoted retries again. Header encoding scales with pods and synchronous grants.
+Capacity reads also inspect outstanding strict transports. Snapshot export
+and administrative listing enumerate payloads. DLQ retention sorts the
+retained dead letters. Stream occupancy is grouped by function and target
+for the lifetime of the immutable active delivery table. A large failing
 backlog with unbounded retention has a different cost from a successful drain.
 
 StrictBatched keeps disjoint idle slots that a committed dequeue, Stream
