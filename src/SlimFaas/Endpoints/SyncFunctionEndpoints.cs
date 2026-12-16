@@ -152,6 +152,9 @@ public static class SyncFunctionEndpoints
                     replicasService,
                     functionName,
                     function);
+                // The original cold-start wait already consumed its budget. Never
+                // bypass a policy introduced while waiting for the first pod.
+                if (function is null || function.Admission is { Sync.Mode: not AdmissionMode.Default }) return Results.StatusCode(503);
             }
 
             if (!functionWasReady)

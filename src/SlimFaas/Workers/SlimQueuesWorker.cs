@@ -89,6 +89,8 @@ public class SlimQueuesWorker(
             AllowSynchronousContinuations = false
         });
     private long _trackingGeneration;
+    private CancellationToken _shutdown;
+    private Task _returning = Task.CompletedTask;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -100,6 +102,7 @@ public class SlimQueuesWorker(
         // Arm one drain deadline at host stop, including a publication already
         // in progress. Never resubmit the same prefix just because stop started.
         using var shutdown = new CancellationTokenSource();
+        _shutdown = shutdown.Token;
         using var registration = stoppingToken.Register(static source =>
             ((CancellationTokenSource)source!).CancelAfter(TimeSpan.FromSeconds(2)), shutdown);
         Task cleanupTask = RunTerminalOffloadCleanupAsync(stoppingToken);
@@ -138,6 +141,8 @@ public class SlimQueuesWorker(
                 }
             }
             catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
+            try { await _returning.WaitAsync(shutdown.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (shutdown.IsCancellationRequested) { }
             await ClearLocalTrackingAsync(processingRequests, awaiting202Requests, shutdown.Token).ConfigureAwait(false);
             _terminalOffloadCleanup.Writer.TryComplete();
             await cleanupTask.ConfigureAwait(false);
@@ -163,6 +168,7 @@ public class SlimQueuesWorker(
                 return;
             }
 
+            var leadership = admission?.CaptureLeadership();
             DeploymentsInformations deployments = replicasService.Deployments;
             foreach (DeploymentInformation function in deployments.Functions)
             {
@@ -180,6 +186,8 @@ public class SlimQueuesWorker(
                         .GetDispatchStateAsync(functionName)
                         .ConfigureAwait(false);
                 }
+                stoppingToken.ThrowIfCancellationRequested();
+                if (leadership is { } original && !admission!.IsLeader(original)) return;
                 if (function.Admission?.SelectPod == true) admission?.UpdateQueue(functionName, queueState);
                 CompleteAwaiting202(functionName, awaiting202, queueState.RunningReservations);
 
@@ -228,7 +236,7 @@ public class SlimQueuesWorker(
                     Math.Min(availableSlots, queueState.Available),
                     queueState.RunningReservations,
                     function,
-                    stoppingToken).ConfigureAwait(false);
+                    leadership, stoppingToken).ConfigureAwait(false);
             }
         }
         catch (Exception exception)
@@ -245,15 +253,16 @@ public class SlimQueuesWorker(
         int maximumMessages,
         IReadOnlyList<QueueRunningReservation> runningReservations,
         DeploymentInformation function,
-        CancellationToken stoppingToken)
+        HttpAdmission.Leadership? leadership, CancellationToken stoppingToken)
     {
+        stoppingToken.ThrowIfCancellationRequested();
         string functionName = function.Deployment;
         var proxy = new Proxy(replicasService, functionName);
         if (UsesAdmission(function))
         {
-            var admitted = await admission!.DequeueAsync(function, slimFaasQueue, runningReservations, maximumMessages);
+            var admitted = await admission!.DequeueAsync(function, slimFaasQueue, runningReservations, maximumMessages, leadership, stoppingToken);
             if (admitted.Count > 0)
-                await DispatchReservedMessagesAsync(active, admitted, [], function, stoppingToken);
+                await DispatchReservedMessagesAsync(active, admitted, [], function, stoppingToken, leadership);
             return;
         }
         string[] alreadyUsedIps = runningReservations
@@ -273,6 +282,8 @@ public class SlimQueuesWorker(
         IList<QueueData>? messages;
         using (AsyncQueueTelemetry.MeasureDequeue("http"))
         {
+            stoppingToken.ThrowIfCancellationRequested();
+            if (leadership is { } original && !admission!.IsLeader(original)) return;
             messages = await slimFaasQueue
                 .DequeueAsync(functionName, reservedIps.Count, reservedIps)
                 .ConfigureAwait(false);
@@ -295,7 +306,7 @@ public class SlimQueuesWorker(
         IList<QueueData> messages,
         IList<string> reservedIps,
         DeploymentInformation function,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken, HttpAdmission.Leadership? leadership = null)
     {
         string functionName = function.Deployment;
         var proxy = new Proxy(replicasService, functionName);
@@ -340,7 +351,8 @@ public class SlimQueuesWorker(
             string? pinned = null;
             if (abort || selectPod || delayedBatch && message.ProducerToken is not null)
             {
-                bool current = !abort && admission!.OwnsAttempt(functionName, message);
+                bool current = !abort && (leadership is null || admission!.IsLeader(leadership.Value)) &&
+                    admission!.OwnsAttempt(functionName, message);
                 if (current && selectPod) pinned = admission!.AsyncAddress(function, reservedIp);
                 if (!current || selectPod && pinned is null)
                 {
@@ -352,7 +364,7 @@ public class SlimQueuesWorker(
             var configuration = new SlimFaasDefaultConfiguration
             {
                 DispatchDeadline = message.ProducerToken is not null && message.HttpTimeoutTicks > 0
-                    ? admission?.Deadline(message, function, reservedIp, pinned) : null,
+                    ? admission?.Deadline(message, function, reservedIp, pinned, leadership) : null,
                 RequireDeliveryOutcome = function.Admission?.Strict == true,
                 Transport = function.Configuration.HttpTransport,
                 HttpTimeout = function.Configuration.DefaultAsync.HttpTimeout,
@@ -414,14 +426,33 @@ public class SlimQueuesWorker(
 
     private async Task ReturnBeforeShutdownAsync(string function, PreparedHttpMessage?[] prepared)
     {
+        // Start all proof-bound returns before touching a body. The hosted
+        // worker drains known outcomes concurrently under the same stop timer.
+        using var standalone = _shutdown.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var token = standalone?.Token ?? _shutdown;
+        List<Task> pending = [];
+        if (admission is not null)
+            foreach (var item in prepared)
+                if (item?.Message.ProducerToken is not null)
+                    pending.Add(ReturnAsync(item.Message));
         foreach (var item in prepared)
-            if (item?.OffloadedStream is { } stream) await stream.DisposeAsync().ConfigureAwait(false);
-        if (admission is null) return;
-        using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        var returns = prepared.OfType<PreparedHttpMessage>().Where(p => p.Message.ProducerToken is not null)
-            .Select(p => admission.ReturnUnsentAsync(function, p.Message, shutdown.Token));
-        try { await Task.WhenAll(returns).ConfigureAwait(false); }
-        catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
+            if (item?.OffloadedStream is { } stream) pending.Add(DisposeAsync(stream));
+        _returning = Task.WhenAll(pending);
+        if (standalone is null) return;
+        try { await _returning.WaitAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+
+        async Task ReturnAsync(QueueData message)
+        {
+            try { await admission!.ReturnUnsentAsync(function, message, token).ConfigureAwait(false); }
+            catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
+        }
+
+        async Task DisposeAsync(Stream stream)
+        {
+            try { await stream.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
+        }
     }
 
     private async Task<(PreparedHttpMessage?[] Items, bool Offloaded, bool Abort)> PrepareMessagesAsync(

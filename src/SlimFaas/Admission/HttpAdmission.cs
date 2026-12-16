@@ -204,7 +204,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         if (claim is null) return true;
         var budget = state.Load(name).ReadBudget(data.Invoke(), name)?.Budget;
         return claim.Term == cluster.AuditTrail.Term && !cluster.ConsensusToken.IsCancellationRequested &&
-            budget?.Term == claim.Term && budget.Revision == claim.Revision;
+            budget?.Term == claim.Term && (budget.Revision == claim.Revision ||
+                budget.Revision > claim.Revision && budget.Maximum > 0 &&
+                budget.Pods.Any(p => p.Sync && p.Capacity > 0 && p.Incarnation == uid && p.Target == Proxy.RoutingTarget(pod)) &&
+                budget.Slots.Any(s => s.Id == claim.Id && s.Owner == claim.Owner && s.Incarnation == uid &&
+                    s.Target == Proxy.RoutingTarget(pod) && !s.Uncertain));
     }
 
     private async Task ReleaseLateAsync(Task<SlimDataBatchOperationResult> operation, HttpAdmissionMutation claim)
@@ -355,9 +359,17 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
 
     internal void UpdateQueue(string function, QueueDispatchState snapshot) => state.UpdateQueue(function, snapshot);
 
+    internal readonly record struct Leadership(long Term, CancellationToken Token);
+    internal Leadership CaptureLeadership() => new(cluster.AuditTrail.Term, cluster.LeadershipToken);
+    internal bool IsLeader(Leadership original) => !original.Token.IsCancellationRequested &&
+        original.Term == cluster.AuditTrail.Term && !cluster.LeadershipToken.IsCancellationRequested;
+
     internal async Task<IList<QueueData>> DequeueAsync(DeploymentInformation f, ISlimFaasQueue queue,
-        IReadOnlyList<QueueRunningReservation> running, int count)
+        IReadOnlyList<QueueRunningReservation> running, int count, Leadership? leadership = null,
+        CancellationToken stoppingToken = default)
     {
+        var original = leadership ?? CaptureLeadership();
+        if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
         bool strict = f.Admission!.Strict;
         var payload = strict ? data.Invoke() : default;
         var budget = strict ? state.Load(f.Deployment).ReadBudget(payload, f.Deployment)?.Budget : null;
@@ -374,7 +386,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             int limit = state.Limit(f, pod, true, out var sample);
             int available = Math.Min(Math.Min(count, 1024), limit - counts.GetValueOrDefault(target));
             if (available <= 0) continue;
-            if (sample is not null && sample.Term != cluster.AuditTrail.Term) continue;
+            if (sample is not null && sample.Term != original.Term) continue;
+            if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
             if (!strict && !f.Admission.Async.UseMetrics)
                 return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
             if (strict && !eligible!.Contains((AdmissionState.Identity(pod), target))) continue;
@@ -383,10 +396,12 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 : new HttpAdmissionMutation
                 {
                     Action = HttpAdmissionAction.DequeueFiltered, Function = f.Deployment,
-                    Id = Guid.NewGuid().ToString("N"), Term = sample?.Term ?? cluster.AuditTrail.Term, Count = available,
+                    Id = Guid.NewGuid().ToString("N"), Term = original.Term, Count = available,
+                    Maximum = f.NumberParallelRequest,
                     Pods = [new(target, AdmissionState.Identity(pod), limit, false, true)],
                     ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
                 };
+            if (request.Term != original.Term || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
             var result = await db.ExecuteHttpAdmissionAsync(request);
             if (!result.Applied || result.QueueItems is null) return [];
             foreach (var item in result.QueueItems)
@@ -396,11 +411,15 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         return [];
     }
 
-    internal QueueDispatchDeadline Deadline(QueueData item, DeploymentInformation function, string target, string? address) =>
+    internal QueueDispatchDeadline Deadline(QueueData item, DeploymentInformation function, string target, string? address,
+        Leadership? leadership = null) =>
         new(state.Clock, item.LastRetryTimeTicks + item.HttpTimeoutTicks)
         {
-            IsCurrent = address is null ? null : () =>
-                OwnsAttempt(function.Deployment, item) && AsyncAddress(function, target) == address
+            IsCurrent = address is null
+                ? () => replicas.Deployments.FindFunction(function.Deployment) is { } latest &&
+                    latest.Admission is not ({ Strict: true } or { Async.UseMetrics: true })
+                : () => (leadership is null || IsLeader(leadership.Value)) &&
+                    OwnsAttempt(function.Deployment, item) && AsyncAddress(function, target) == address
         };
 
     internal Task ReturnUnsentAsync(string function, QueueData item, CancellationToken shutdown = default) =>
@@ -482,7 +501,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     {
         var latest = replicas.Deployments.FindFunction(original.Deployment);
         var selected = original.Pods.FirstOrDefault(p => Proxy.RoutingTarget(p) == target);
-        if (latest is null || selected is null || latest.Pods.FirstOrDefault(p => AdmissionState.Ready(p) &&
+        if (cluster.LeadershipToken.IsCancellationRequested || latest is null || selected is null || latest.Pods.FirstOrDefault(p => AdmissionState.Ready(p) &&
             AdmissionState.Identity(p) == AdmissionState.Identity(selected)) is not { } current ||
             !latest.EndpointReady || latest.Admission?.Strict != original.Admission?.Strict ||
             Proxy.RoutingTarget(current) != target || Address(current) != Address(selected) ||

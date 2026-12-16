@@ -115,7 +115,7 @@ Retained DLQ payload references remain protected until their last owner is relea
 
 If a gateway disappears after a pop, the backend may already have processed the request. SlimFaas keeps the job and its offloaded body in the queue. Once the deadline passes, the job appears in quarantine until a matching outcome or return arrives, or an operator explicitly requeues it. This also covers pending attempts restored from a snapshot. Enabled DLQ capture continues to use its normal timeout policy.
 
-Use the [DLQ access policy](#dead-letter-queues) even for a function with capture disabled. The gauge `slimfaas_http_quarantined_attempts{function="worker"}` is available at `/data/dead-letters/-/metrics`. List attempts with the following request. Use `NextCursor` as the URL-encoded `after` parameter to read the next page.
+Use the [DLQ access policy](#dead-letter-queues) even for a function with capture disabled. The gauge `slimfaas_http_quarantined_attempts{function="worker"}` is available at `/data/dead-letters/-/metrics`. Attempts are ordered by expiry time, then by element ID. Use `NextCursor` as the URL-encoded `after` parameter to read the next page.
 
 ```bash
 curl -fsS "$BASE_URL/data/dead-letters/worker/quarantine?limit=100"
@@ -132,11 +132,13 @@ curl -i -X POST -H "If-Match: \"$version\"" \
   "$BASE_URL/data/dead-letters/worker/quarantine/$id/requeue"
 ```
 
-HTTP 202 confirms the original item is back in the queue with its try number preserved. The next pop issues a fresh producer token. SlimData rechecks the version, deadline and reservation at commit. A competing return, a changed attempt or a duplicate replay returns HTTP 409. A missing or malformed version header returns HTTP 400.
+HTTP 202 confirms the original item is back in the queue with its try number preserved. SlimFaas checks that it can open the retained body before submitting the replay. If the file is unavailable, the attempt remains in quarantine and you can retry the same version once access is restored. SlimData rechecks the version, deadline and reservation at commit.
+
+**After an ambiguous replay, callbacks must include the new delivery’s producer token.** The requirement survives snapshot restoration, another unsent return and a switch to Local or Default. An ID alone or an earlier delivery’s token returns HTTP 409. A competing return, a changed attempt or a duplicate replay returns HTTP 409. A missing or malformed version header returns HTTP 400.
 
 On loss of leadership, cancelling a local send leaves the queue to apply its timeout policy. A real HTTP response can still settle the exact transaction after failover. The worker returns retries reserved behind a local send when ownership changes or the host stops. A new dispatch clears the previous attempt’s callback flag even if DLQ capture has since been disabled.
 
-During graceful shutdown the worker stops starting new sends. It allows up to two seconds to return the unstarted part of a batch and a separate two seconds to persist responses already observed. Only an explicit rejection before publication triggers a retry. Each response settles independently.
+During graceful shutdown the worker stops starting new sends. It uses one two-second window to persist observed responses and return unstarted deliveries concurrently. A slow or failed body close cannot prevent the other returns. Only an explicit rejection before publication triggers a retry. Each response settles independently.
 
 A protocol configuration error before transport counts as a preparation failure. A lost transport response keeps the strict reservation charged. Sync wait limits never expire queued work. In either strict mode, a delivery occupies shared capacity through its response or, for a deferred 202, through callback or attempt timeout. With `Async.UseMetrics: false`, a queue-depth rule may block sync calls while an async delivery uses a free slot. An unavailable or zero dynamic capacity still blocks both paths.
 

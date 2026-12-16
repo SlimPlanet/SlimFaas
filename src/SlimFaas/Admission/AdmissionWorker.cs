@@ -16,6 +16,30 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
     NetworkActivityTracker activity, IHttpClientFactory clients, IOptions<SlimFaasOptions> options,
     INamespaceProvider ns, HistoryHttpMemoryService history, ILogger<AdmissionWorker> logger) : BackgroundService
 {
+    internal const string ClientName = "AdmissionPeer";
+
+    internal static HttpMessageHandler CreateHandler()
+    {
+        var sockets = InternalHttpClientHandler.CreateForClusterPeers(allowUnsecureSsl: false);
+        sockets.AllowAutoRedirect = false;
+        sockets.UseCookies = false;
+        return new H2cNegotiationHandler(new H2cProtocolCache()) { InnerHandler = sockets };
+    }
+
+    internal static async Task<byte[]> PostAsync(HttpClient client, Uri endpoint, byte[] body, CancellationToken token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, "/internal/admission"))
+        {
+            Version = System.Net.HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            Content = new ByteArrayContent(body)
+        };
+        request.Content.Headers.ContentType = new("application/json");
+        using var response = await client.SendAsync(request, token);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsByteArrayAsync(token);
+    }
+
     private readonly AdmissionReporter _reporter = new();
     private long _term;
     private long? _leaderSince;
@@ -116,20 +140,16 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         var peers = snapshot.SlimFaas.Pods;
         var name = leader.FindLeader(peers);
         var pod = peers.FirstOrDefault(p => p.Name == name);
-        if (pod is null || SlimFaasPeerEndpoint.Resolve(pod, options.Value, ns.CurrentNamespace) is not { } endpoint) return 250;
+        if (pod is null || SlimFaasPeerEndpoint.Resolve(pod, options.Value, ns.CurrentNamespace, preferH2c: true) is not { } endpoint) return 250;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(1000);
-        using var client = clients.CreateClient(ScalingLeaderClient.HttpClientName);
+        using var client = clients.CreateClient(ClientName);
         var self = peers.FirstOrDefault(p => p.Name == activity.NodeId);
         var report = _reporter.Next(state, history, activity.NodeId, term, self?.Uid);
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(report, AdmissionJson.Default.AdmissionReport);
-        using var content = new ByteArrayContent(body);
         AdmissionTelemetry.PeerRequests.Add(1);
         AdmissionTelemetry.PeerBytes.Add(body.Length);
-        content.Headers.ContentType = new("application/json");
-        using var response = await client.PostAsync(new Uri(endpoint, "/internal/admission"), content, timeout.Token);
-        response.EnsureSuccessStatusCode();
-        var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token);
+        var bytes = await PostAsync(client, endpoint, body, timeout.Token);
         AdmissionTelemetry.PeerBytes.Add(bytes.Length);
         var result = JsonSerializer.Deserialize(bytes, AdmissionJson.Default.AdmissionSnapshot);
         if (result?.Term != term || term != cluster.AuditTrail.Term || result.Ack != report.Sequence ||
