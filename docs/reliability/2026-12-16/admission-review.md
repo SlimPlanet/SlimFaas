@@ -160,6 +160,19 @@ The loopback transport probe uses one Kestrel process, two reporting followers, 
 
 Duplex reduced request count and cold p99. Polling had lower p95 and allocation. CPU was noisy. This short test does not establish a consistent transport winner or a production bandwidth saving. The runtime keeps the existing pooled peer client and coalesced adaptive polling. The duplex implementation is confined to the benchmark. DotNext Raft remains on HTTP/1.1.
 
+## Leader sample paging under concurrent publication
+
+The follow-up compared `a1439574` with `8ec601d0` on the same host. Both used the `peer-probe --samples` source from `9d575204` (SHA-256 prefix `0580340ca3`), with managed Release runtime hashes `f6162cc586` and `81778a2f2a`. The reader requests pages of 128 from cursor zero. A second thread updates a separate pod once per page. Each process warms up once, then checks the identity and order of all seeded samples over eight full refreshes. Each pair of values below follows the run order within a revision. The overall sequence was reference, candidate, candidate, reference.
+
+| Pods | Runtime | Pages | Exchange bytes per refresh | Exchange ms per refresh | Sample age p95 / p99 ms by run | Publication p99 ms |
+| ---: | --- | ---: | ---: | ---: | --- | ---: |
+| 5,000 | Reference | 40 | 3,713,192 | 7.16 / 6.69 | 15 / 17 and 14 / 16 | 0.263 / 0.211 |
+| 5,000 | Indexed | 40 | 102,728 | 0.57 / 0.58 | 16 / 18 and 14 / 17 | 0.030 / 0.030 |
+| 10,000 | Reference | 79 | 14,451,896 | 20.27 / 20.48 | 21 / 22 and 22 / 23 | 0.985 / 1.391 |
+| 10,000 | Indexed | 79 | 205,144 | 1.05 / 1.40 | 16 / 18 and 15 / 17 | 0.026 / 0.030 |
+
+All 480,000 measured samples arrived in order. The index maintains one current local publication per pod and seeks past each acknowledged cursor. Exchange allocation counts only the reader thread inside the leader call. Age includes seeding and waiting for earlier pages. At 5,000 pods age was similar despite fewer reader allocations. The index adds work and retained memory on publication. This in-memory probe excludes serialization, transport, polling delays and production scrape scheduling. It cannot establish end-to-end freshness or overall non-regression.
+
 ## Warm and mixed HTTP
 
 Warm uses 3,000 ordinary calls with the annotation absent. Mixed uses 240 calls divided equally among HTTP, SSE, streaming chat and durable enqueues. One prepublished Fibonacci worker and three warmed gateways, concurrency 16. Response rate includes 202s before drain. p95 and p99 are response times in ms. First p99 covers first body byte for the two streaming routes. CPU ms and allocated B are per successful client response, including queue drain. MiB is sampled peak aggregate working set. Diagnostics updates can lag process samples.
@@ -197,6 +210,16 @@ The next block uses the same traffic mix with driver and Fibonacci SHA-256 prefi
 | 08 | StrictBatched | PR | 97.3 | 569.2 | 821.0 | 675.7 | 29.83 | 613.0 | 598342 | 284 | 888 |
 
 In this block StrictBatched first-byte p99 rose from 830.5 and 675.7 ms on the references to 1,242.1 and 1,112.2 ms. Strict moved in the opposite direction. These small samples include time spent waiting for admission. The higher tail remains a regression signal even though delivery reconciliation passed.
+
+## Review follow-up on the Native AOT runtime
+
+The runtime from `8ec601d0` (macOS ARM64 executable SHA-256 prefix `79451d588d`) and driver from `9d575204` passed the following correctness checks on three fresh local nodes per run.
+
+* Two StrictBatched mixed repetitions at concurrency eight each completed 64 requests with zero failures. Each included 16 SSE feeds and 16 chat streams with verified final events. The independent worker ledger matched all 16 enqueues in each repetition. The report grouped repetitions 1 and 2 as `OBSERVED`.
+* A separate StrictBatched backlog with deferred callbacks, DLQ and offload matched 128 of 128 deliveries at concurrency eight. The node logs include transient leader-unavailable errors on queue state reads. The driver reported no drain error and the exported report had no evidence gaps.
+* The failover exercise observed nine concurrent streams in Local and seven in each strict mode. The strict cases each delivered the queued request once after election and detected the truncated HTTP/2 stream.
+
+These checks cover integrity. The earlier throughput and resource figures retain their original revision identities.
 
 ## Fault and recovery checks
 
