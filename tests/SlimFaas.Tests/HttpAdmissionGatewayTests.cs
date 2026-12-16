@@ -8,6 +8,7 @@ using SlimFaas.Options;
 using DotNext;
 using DotNext.Net.Cluster.Consensus.Raft;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Hosting;
 using Moq;
 using SlimData;
 using SlimData.Commands;
@@ -41,7 +42,7 @@ public sealed class HttpAdmissionGatewayTests
         internal DeploymentInformation Function;
         internal HttpBudget Budget => HttpAdmissionStore.Read(Data.CapturePayload(), "worker")!;
 
-        internal Gateway(AdmissionMode mode, int pending = 0, TimeProvider? clock = null)
+        internal Gateway(AdmissionMode mode, int pending = 0, TimeProvider? clock = null, IHostApplicationLifetime? lifetime = null)
         {
             State = new(clock);
             Function = new("worker", "local", [Pod], new(), 1, EndpointReady: true, Admission: new()
@@ -56,7 +57,7 @@ public sealed class HttpAdmissionGatewayTests
             Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>()))
                 .ReturnsAsync((HttpAdmissionMutation command) => Apply(command));
             Service = new HttpAdmission(State, replicas.Object, Database.Object, supplier.Object, Cluster.Object,
-                Microsoft.Extensions.Options.Options.Create(new SlimFaas.Options.SlimFaasOptions()), NullLogger<HttpAdmission>.Instance);
+                Microsoft.Extensions.Options.Options.Create(new SlimFaas.Options.SlimFaasOptions()), NullLogger<HttpAdmission>.Instance, lifetime);
             State.Publish(new("worker", "A", 1, 1, State.Now, 5000, 1, true, false, Function.Admission!.Shared.Version));
             if (Function.Admission!.Strict)
                 Apply(new()
@@ -74,17 +75,17 @@ public sealed class HttpAdmissionGatewayTests
             return result;
         }
 
-        internal SlimQueuesWorker Worker(SlimDataQueueSignal? signal = null, ISendClient? sender = null)
+        internal SlimQueuesWorker Worker(SlimDataQueueSignal? signal = null, ISendClient? sender = null, IMasterService? master = null)
         {
             var ready = new Mock<ISlimDataStatus>();
             ready.Setup(s => s.WaitForReadyAsync()).Returns(Task.CompletedTask);
             return new(Queue.Object, Replicas.Object, new(), NullLogger<SlimQueuesWorker>.Instance, sender ?? Sender.Object,
-                ready.Object, Mock.Of<IMasterService>(m => m.IsMaster), Files.Object, Database.Object,
+                ready.Object, master ?? Mock.Of<IMasterService>(m => m.IsMaster), Files.Object, Database.Object,
                 Microsoft.Extensions.Options.Options.Create(new WorkersOptions { QueuesDelayMilliseconds = 20 }),
                 new(), signal, admission: Service);
         }
 
-        internal async Task<IList<QueueData>> ReserveAsync(int count = 1, bool managed = false, bool offloaded = true, bool retry = false, bool inlineLast = false)
+        internal async Task<IList<QueueData>> ReserveAsync(int count = 1, bool managed = false, bool offloaded = true, bool retry = false, bool inlineLast = false, int retryStatus = 0)
         {
             long now = State.Clock.GetUtcNow().Ticks;
             if (managed)
@@ -112,7 +113,7 @@ public sealed class HttpAdmissionGatewayTests
                 {
                     Key = "Queue:worker", Identifier = id, NowTicks = now,
                     Value = MemoryPackSerializer.Serialize(request), RetryTimeout = 2,
-                    Retries = retry ? [1] : [], HttpStatusCodesWorthRetrying = [500, 504]
+                    Retries = retry ? [1] : [], HttpStatusCodesWorthRetrying = retryStatus == 0 ? [500, 504] : [retryStatus]
                 });
                 Database.Setup(d => d.GetAsync(DataFileKeys.MetaKey(file))).ReturnsAsync(
                     MemoryPackSerializer.Serialize(new DataSetMetadata("sha", 10, "text/plain", file)));
@@ -534,14 +535,24 @@ public sealed class HttpAdmissionGatewayTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_rejected_unsent_return_does_not_strand_the_batch_or_open_bodies(bool expire)
+    [InlineData(false, 0, false)]
+    [InlineData(true, 0, false)]
+    [InlineData(true, 0, true)]
+    [InlineData(true, 500, false)]
+    [InlineData(true, 504, false)]
+    [InlineData(true, 504, true)]
+    public async Task A_rejected_unsent_return_does_not_strand_the_batch_or_open_bodies(bool expire, int retryStatus, bool disableDlq)
     {
         var clock = new ManualClock();
         var gateway = new Gateway(AdmissionMode.Strict, clock: clock);
         var original = gateway.Function;
-        var messages = await gateway.ReserveAsync(2);
+        var messages = await gateway.ReserveAsync(2, managed: disableDlq, retry: retryStatus != 0, retryStatus: retryStatus);
+        if (disableDlq)
+            DeadLetterStateMachine.Apply(new()
+            {
+                Action = DeadLetterAction.Policy, Function = "worker", NowTicks = clock.Utc.Ticks,
+                Policy = new() { Enabled = false, MaxAgeSeconds = 600, MaxLength = 100 }
+            }, gateway.Data);
         using var first = new MemoryStream([1]);
         using var second = new MemoryStream([2]);
         gateway.Files.Setup(f => f.PullFileIfMissingAsync("file-0", "sha", null, It.IsAny<CancellationToken>()))
@@ -575,10 +586,16 @@ public sealed class HttpAdmissionGatewayTests
             {
                 clock.Utc = clock.Utc.AddSeconds(3);
                 await gateway.Service.ExpireCallbacksAsync("worker", _ => Assert.Fail("Deleted unsent body"));
+                if (disableDlq)
+                    DeadLetterStateMachine.Apply(new()
+                    {
+                        Action = DeadLetterAction.Sweep, Function = "worker", NowTicks = clock.Utc.Ticks
+                    }, gateway.Data);
                 var pop = new SlimDataBatchOperationResult();
                 SlimDataInterpreter.Pop(new() { Key = "Queue:worker", TransactionId = "sweep", Count = 0,
                     NowTicks = clock.Utc.Ticks }, gateway.Data, pop);
-                Assert.NotNull(gateway.Data.Queue("Queue:worker").Find(messages[0].Id));
+                var held = gateway.Data.Queue("Queue:worker").Find(messages[0].Id)!;
+                Assert.Equal(0, Assert.Single(held.RetryQueueElements).EndTimeStamp);
             }
             gateway.Sender.VerifyNoOtherCalls();
         }
@@ -674,9 +691,18 @@ public sealed class HttpAdmissionGatewayTests
     [InlineData(true)]
     public async Task Cancellation_before_dispatch_returns_the_whole_batch_without_spending_an_attempt(bool duringPull)
     {
-        var gateway = new Gateway(AdmissionMode.Strict);
-        var messages = await gateway.ReserveAsync(2, inlineLast: true);
         using var stop = new CancellationTokenSource();
+        var lifetime = Mock.Of<IHostApplicationLifetime>(x => x.ApplicationStopping == stop.Token);
+        var gateway = new Gateway(AdmissionMode.Strict, lifetime: lifetime);
+        var messages = await gateway.ReserveAsync(2, inlineLast: true);
+        int submissions = 0;
+        gateway.Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.Is<HttpAdmissionMutation>(
+            m => m.Action == HttpAdmissionAction.ReturnUnsent))).Returns((HttpAdmissionMutation command) =>
+        {
+            Assert.True(lifetime.ApplicationStopping.IsCancellationRequested);
+            if (Interlocked.Increment(ref submissions) == 1) throw new BatchQueueFullException("full");
+            return Task.FromResult(gateway.Apply(command));
+        });
         gateway.Files.Setup(f => f.PullFileIfMissingAsync("file-0", "sha", null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() =>
             {
@@ -687,11 +713,82 @@ public sealed class HttpAdmissionGatewayTests
         using var worker = gateway.Worker();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             worker.DispatchReservedMessagesAsync([], messages, [], gateway.Function, stop.Token));
+        Assert.Equal(3, submissions);
         gateway.Sender.VerifyNoOtherCalls();
         Assert.Empty(gateway.Budget.Slots);
         var again = await gateway.Service.DequeueAsync(gateway.Function, gateway.Queue.Object, [], 2);
         Assert.Equal(2, again.Count);
         Assert.All(again, m => Assert.Equal(0, m.TryNumber));
+    }
+
+    [Theory]
+    [InlineData(AdmissionMode.Local, false)]
+    [InlineData(AdmissionMode.Local, true)]
+    [InlineData(AdmissionMode.Default, false)]
+    [InlineData(AdmissionMode.Default, true)]
+    public async Task Demotion_never_acknowledges_ownership_cancellation_alongside_a_real_response(
+        AdmissionMode mode, bool successFirst)
+    {
+        var gateway = new Gateway(mode);
+        var messages = await gateway.ReserveAsync(2, offloaded: false, retry: true, retryStatus: 504);
+        var pending = new Dictionary<string, TrackedHttpRequest>();
+        var requests = new Dictionary<string, Dictionary<string, TrackedHttpRequest>> { ["worker"] = pending };
+        using var worker = gateway.Worker(master: Mock.Of<IMasterService>(m => !m.IsMaster));
+        using var first = new CancellationTokenSource();
+        using var second = new CancellationTokenSource();
+        TrackedHttpRequest Track(QueueData item, CancellationTokenSource cancellation) =>
+            pending[item.Id] = new(0, "worker", MemoryPackSerializer.Deserialize<CustomRequest>(item.Data),
+                item.Id, 0, Pod.Ip, "activity", null, cancellation, new HashSet<int> { 504 }, null, item.ProducerToken);
+        var cancelled = Track(messages[0], first);
+        var success = Track(messages[1], second);
+        var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var confirmed = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observeCancellation = worker.ObserveCompletionAsync(held.Task, cancelled);
+        var observeSuccess = worker.ObserveCompletionAsync(confirmed.Task, success);
+        await worker.DoOneCycleAsync([], requests, [], CancellationToken.None);
+        Assert.True(first.IsCancellationRequested);
+        if (successFirst)
+        {
+            confirmed.SetResult(new(HttpStatusCode.OK));
+            await observeSuccess;
+        }
+        held.SetCanceled(first.Token);
+        await observeCancellation;
+        if (!successFirst)
+        {
+            confirmed.SetResult(new(HttpStatusCode.OK));
+            await observeSuccess;
+        }
+        await worker.DoOneCycleAsync([], requests, [], CancellationToken.None);
+        gateway.Database.Verify(d => d.ExecuteHttpAdmissionAsync(It.Is<HttpAdmissionMutation>(
+            m => m.Action == HttpAdmissionAction.WorkerResponse && m.Id == cancelled.Id)), Times.Never);
+        Assert.Equal(cancelled.Id, Assert.Single(gateway.Data.Queue("Queue:worker").Items).Id);
+    }
+
+    [Fact]
+    public async Task Host_stop_during_strict_send_commits_the_observed_success_without_another_cycle()
+    {
+        var gateway = new Gateway(AdmissionMode.Strict);
+        var original = Assert.Single(await gateway.ReserveAsync(offloaded: false));
+        await gateway.Service.ReturnUnsentAsync("worker", original);
+        gateway.Queue.Setup(q => q.GetDispatchStateAsync("worker")).ReturnsAsync(new QueueDispatchState(1, 0, 0, []));
+        var signal = new SlimDataQueueSignal();
+        using var worker = gateway.Worker(signal);
+        var stopped = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Sender.Setup(c => c.SendHttpRequestAsync(It.IsAny<CustomRequest>(), It.IsAny<SlimFaasDefaultConfiguration>(),
+            It.IsAny<string?>(), It.IsAny<CancellationTokenSource?>(), It.IsAny<IProxy?>(), It.IsAny<string?>(),
+            It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<Stream?>(), It.IsAny<string?>(), It.IsAny<string?>()))
+            .Returns(() =>
+            {
+                stopped.TrySetResult(worker.StopAsync(CancellationToken.None));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            });
+        await worker.StartAsync(CancellationToken.None);
+        signal.Pulse();
+        await stopped.Task.Unwrap().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(gateway.Data.Queue("Queue:worker").Items);
+        Assert.Empty(gateway.Budget.Slots);
+        Assert.Empty(gateway.Budget.Awaiting);
     }
 
     [Fact]
@@ -711,6 +808,49 @@ public sealed class HttpAdmissionGatewayTests
         Assert.Empty(gateway.Data.Queues["Queue:worker"]);
         var value = Assert.Single(gateway.Data.Hashsets[DeadLetterKeys.Payloads("worker")]).Value;
         Assert.Equal("file-0", MemoryPackSerializer.Deserialize<CustomRequest>(value.Span).OffloadedFileId);
+    }
+
+    [Fact]
+    public async Task Protected_deadlines_do_not_starve_a_terminal_callback_at_the_end_of_the_index()
+    {
+        var clock = new ManualClock();
+        var gateway = new Gateway(AdmissionMode.Strict, clock: clock);
+        gateway.Function = gateway.Function with { NumberParallelRequestPerPod = 65, NumberParallelRequest = 65 };
+        var batch = await gateway.ReserveAsync(65);
+        var last = batch[^1];
+        await gateway.Service.CompleteAsync("worker", last.Id, 202, last.ProducerToken, "Http");
+        clock.Utc = clock.Utc.AddSeconds(3);
+        List<string> deleted = [];
+        for (int i = 0; i < 2; i++)
+            await gateway.Service.ExpireCallbacksAsync("worker", deleted.Add);
+        Assert.Empty(deleted);
+        await gateway.Service.ExpireCallbacksAsync("worker", deleted.Add);
+        Assert.Equal(["file-64"], deleted);
+        Assert.Equal(64, gateway.Data.Queue("Queue:worker").Count);
+    }
+
+    [Fact]
+    public async Task Read_view_is_shared_only_for_the_exact_committed_value_and_rechecks_time()
+    {
+        var clock = new ManualClock();
+        var gateway = new Gateway(AdmissionMode.Strict, clock: clock);
+        var load = gateway.State.Load("worker");
+        var before = load.ReadBudget(gateway.Data.CapturePayload(), "worker")!;
+        var item = Assert.Single(await gateway.ReserveAsync());
+        var payload = gateway.Data.CapturePayload();
+        var active = load.ReadBudget(payload, "worker")!;
+        Assert.Equal(before.Budget.Revision, active.Budget.Revision);
+        Assert.Empty(before.Budget.Slots);
+        Assert.Single(active.Budget.Slots);
+        Assert.Same(active, load.ReadBudget(payload, "worker"));
+        Assert.Empty(HttpAdmission.Candidates(payload, "worker", active.Budget, clock.Utc.Ticks, false));
+        clock.Utc = clock.Utc.AddSeconds(3);
+        Assert.Empty(HttpAdmission.Candidates(payload, "worker", active.Budget, clock.Utc.Ticks, false));
+        await gateway.Service.ReturnUnsentAsync("worker", item);
+        var released = load.ReadBudget(gateway.Data.CapturePayload(), "worker")!;
+        Assert.Empty(released.Budget.Slots);
+        Assert.Single(active.Budget.Slots);
+        Assert.Single(HttpAdmission.Candidates(gateway.Data.CapturePayload(), "worker", released.Budget, clock.Utc.Ticks, false));
     }
 
     [Fact]

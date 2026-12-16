@@ -25,7 +25,10 @@ internal sealed record TrackedHttpRequest(
     CancellationTokenSource Cancellation,
     IReadOnlySet<int> HttpStatusRetries,
     string? StrictToken = null,
-    string? DispatchToken = null);
+    string? DispatchToken = null)
+{
+    internal volatile bool OwnershipCancelled;
+}
 
 internal readonly record struct CompletedHttpRequest(
     TrackedHttpRequest Request,
@@ -118,6 +121,19 @@ public class SlimQueuesWorker(
         }
         finally
         {
+            // The final send can finish after the cycle's initial drain. Flush
+            // observed results only. Never start another delivery during shutdown.
+            using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try
+            {
+                while (!_completedRequests.IsEmpty)
+                {
+                    shutdown.Token.ThrowIfCancellationRequested();
+                    await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests,
+                        stoppingToken, shutdown.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
             ClearLocalTracking(processingRequests, awaiting202Requests);
             _terminalOffloadCleanup.Writer.TryComplete();
             await cleanupTask.ConfigureAwait(false);
@@ -334,7 +350,7 @@ public class SlimQueuesWorker(
                 if (!current || selectPod && pinned is null)
                 {
                     if (offloadedStream is not null) await offloadedStream.DisposeAsync();
-                    await admission!.ReturnUnsentAsync(functionName, message);
+                    await admission!.ReturnUnsentAsync(functionName, message, CancellationToken.None);
                     continue;
                 }
             }
@@ -393,9 +409,10 @@ public class SlimQueuesWorker(
         foreach (var item in prepared)
             if (item?.OffloadedStream is { } stream) await stream.DisposeAsync().ConfigureAwait(false);
         if (admission is null) return;
+        using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         var returns = prepared.OfType<PreparedHttpMessage>().Where(p => p.Message.ProducerToken is not null)
-            .Select(p => admission.ReturnUnsentAsync(function, p.Message));
-        try { await Task.WhenAll(returns).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            .Select(p => admission.ReturnUnsentAsync(function, p.Message, shutdown.Token));
+        try { await Task.WhenAll(returns).ConfigureAwait(false); }
         catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
     }
 
@@ -419,7 +436,7 @@ public class SlimQueuesWorker(
                 // instead of overwriting the owner or starting a parallel send.
                 if (message.TryNumber > owned.TryNumber)
                 {
-                    if (strict || owned.StrictToken is not null) await admission!.ReturnUnsentAsync(functionName, message);
+                    if (strict || owned.StrictToken is not null) await admission!.ReturnUnsentAsync(functionName, message, CancellationToken.None);
                     else GetOrAdd(_supersedingReservations, functionName)[message.Id] = message;
                 }
                 logger.LogAsyncDeliveryStage("reservation-already-locally-owned", functionName, message.Id,
@@ -555,6 +572,12 @@ public class SlimQueuesWorker(
             using HttpResponseMessage response = await responseTask.ConfigureAwait(false);
             statusCode = (int)response.StatusCode;
         }
+        catch (OperationCanceledException) when (request.OwnershipCancelled)
+        {
+            // Demotion is not an HTTP outcome. Keep it out of both the head
+            // and the batched prefix, while forwarding any real late response.
+            return;
+        }
         catch (Exception exception)
         {
             error = exception;
@@ -581,7 +604,7 @@ public class SlimQueuesWorker(
     private async Task DrainCompletedRequestsAsync(
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
         Dictionary<string, List<Awaiting202Request>> awaiting202Requests,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken, CancellationToken shutdown = default)
     {
         long generation = Volatile.Read(ref _trackingGeneration);
         var callbacks = new Dictionary<string, List<QueueItemStatus>>(StringComparer.Ordinal);
@@ -598,13 +621,13 @@ public class SlimQueuesWorker(
                     superseding.TryGetValue(request.Id, out var newer))
                 {
                     // The older proof cannot settle this locally held, undispatched retry.
-                    await admission.ReturnUnsentAsync(request.FunctionName, newer);
+                    await admission.ReturnUnsentAsync(request.FunctionName, newer, shutdown);
                     superseding.Remove(request.Id);
                 }
                 if (completed.Error is HttpPreparationException { Expired: true } && request.DispatchToken is { } token)
                 {
                     if (callbacks.Count != 0) break;
-                    await admission!.ReturnUnsentAsync(request.FunctionName, request.Id, request.TryNumber, token);
+                    await admission!.ReturnUnsentAsync(request.FunctionName, request.Id, request.TryNumber, token, shutdown);
                     _completedRequests.TryDequeue(out _);
                     if (processingRequests.TryGetValue(request.FunctionName, out var activeRequests) &&
                         activeRequests.TryGetValue(request.Id, out var tracked) && ReferenceEquals(request, tracked))
@@ -628,7 +651,7 @@ public class SlimQueuesWorker(
                         pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
                             owner.StrictToken ?? owner.DispatchToken, next.Source, worker: owner.StrictToken is null));
                     }
-                    foreach (var result in await Task.WhenAll(pending))
+                    foreach (var result in await Task.WhenAll(pending).WaitAsync(shutdown))
                     {
                         if (!_completedRequests.TryDequeue(out var settled)) break;
                         var owner = settled.Request;
@@ -660,7 +683,7 @@ public class SlimQueuesWorker(
                 {
                     bool nonterminal = completed.Error is not null || completed.StatusCode == StatusCodes.Status202Accepted ||
                                        request.HttpStatusRetries.Contains(completed.StatusCode);
-                    if (nonterminal && masterService.IsMaster)
+                    if (nonterminal && !shutdown.CanBeCanceled && masterService.IsMaster)
                     {
                         if (retry.LastRetryTimeTicks > 0 && retry.HttpTimeoutTicks > 0 &&
                             DateTime.UtcNow.Ticks - retry.LastRetryTimeTicks >= retry.HttpTimeoutTicks)
@@ -730,7 +753,7 @@ public class SlimQueuesWorker(
                 {
                     var function = replicasService.Deployments.FindFunction(request.FunctionName);
                     if (function is not null)
-                        await deadLetters.ConfigureAsync(function).ConfigureAwait(false);
+                        await deadLetters.ConfigureAsync(function).WaitAsync(shutdown).ConfigureAwait(false);
                     bool awaiting = completed.StatusCode == 202 && completed.Error is null;
                     logger.LogAsyncDeliveryStage("managed-ack-request", request.FunctionName, request.Id,
                         request.TryNumber, request.Generation, request.TargetIp, completed.StatusCode);
@@ -740,7 +763,7 @@ public class SlimQueuesWorker(
                         Function = request.FunctionName, ElementId = request.Id, HttpStatus = completed.StatusCode,
                         Source = completed.Error is OperationCanceledException ? "DeliveryTimeout"
                             : completed.Error is not null ? "Transport" : "Http"
-                    }).ConfigureAwait(false);
+                    }).WaitAsync(shutdown).ConfigureAwait(false);
                     logger.LogAsyncDeliveryStage("managed-ack-command-confirmed", request.FunctionName, request.Id,
                         request.TryNumber, request.Generation, request.TargetIp, completed.StatusCode);
                     _completedRequests.TryDequeue(out _);
@@ -796,7 +819,7 @@ public class SlimQueuesWorker(
                 }
                 await slimFaasQueue.ListCallbackAsync(
                     functionName,
-                    new ListQueueItemStatus { Items = statuses }).ConfigureAwait(false);
+                    new ListQueueItemStatus { Items = statuses }).WaitAsync(shutdown).ConfigureAwait(false);
                 List<CompletedHttpRequest> committed = completedBatches[functionName];
                 completedBatches.Remove(functionName);
                 foreach (CompletedHttpRequest completed in committed)
@@ -959,6 +982,7 @@ public class SlimQueuesWorker(
                     request.TryNumber, request.Generation, request.TargetIp, null);
                 try
                 {
+                    request.OwnershipCancelled = true;
                     request.Cancellation.Cancel();
                 }
                 catch (ObjectDisposedException)

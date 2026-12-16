@@ -313,6 +313,47 @@ public sealed class HttpAdmissionTests
         Assert.Empty(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Awaiting);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ordinary_worker_success_retires_only_the_superseded_callback(bool unrelatedSlot)
+    {
+        var state = Create();
+        Apply(state, Policy);
+        if (unrelatedSlot) Apply(state, Claim(3));
+        await EnqueueAsync(state);
+        var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
+        Apply(state, pop);
+        Assert.True(Apply(state, new()
+        {
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 202,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        }).Applied);
+        Apply(state, Policy with { Revision = 2, Maximum = 0, Pods = [] });
+        long now = Now + 12 * TimeSpan.TicksPerSecond;
+        SlimDataInterpreter.Pop(new() { Key = "Queue:worker", NowTicks = now, Count = 1, TransactionId = "timeout" }, state, new());
+        now += 2 * TimeSpan.TicksPerSecond;
+        var result = new SlimDataBatchOperationResult();
+        SlimDataInterpreter.Pop(new() { Key = "Queue:worker", NowTicks = now, Count = 1, TransactionId = "retry" }, state, result);
+        Assert.Equal(1, Assert.Single(result.QueueItems!).TryNumber);
+        var reply = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.WorkerResponse, Id = "job", Function = "worker", Status = 200,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 1, "retry"))
+        };
+        Assert.False(Apply(state, reply with { ProofHash = "wrong" }, now).Applied);
+        Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Awaiting);
+        Assert.True(Apply(state, reply, now).Applied);
+        Assert.Empty(state.Queue("Queue:worker").Items);
+        var budget = HttpAdmissionStore.Read(state.CapturePayload(), "worker");
+        if (unrelatedSlot)
+        {
+            Assert.Empty(budget!.Awaiting);
+            Assert.Equal(Claim(3).Id, Assert.Single(budget.Slots).Id);
+        }
+        else Assert.Null(budget);
+    }
+
     [Fact]
     public async Task Returning_a_superseding_attempt_keeps_the_next_delivery_and_rejects_the_original_proof()
     {
@@ -322,6 +363,11 @@ public sealed class HttpAdmissionTests
         await EnqueueAsync(state, "B");
         var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
         Apply(state, pop);
+        Assert.True(Apply(state, new()
+        {
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 202,
+            ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
+        }).Applied);
         long now = Now + 12 * TimeSpan.TicksPerSecond;
         var next = Apply(state, pop with { Id = "new", Count = 2 }, now);
         Assert.Equal(["job", "B"], next.QueueItems!.Select(x => x.Id));

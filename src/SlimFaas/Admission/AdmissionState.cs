@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Diagnostics.Metrics;
 using System.Text.Json.Serialization;
 using SlimData;
+using SlimData.Commands;
 using SlimFaas.Kubernetes;
 using SlimFaas.Workers;
 
@@ -261,8 +262,46 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     }
 }
 
+// Scoped to one function. Only readers share this view. The interpreter always
+// deserializes a separate mutable budget for each staged transaction.
+internal sealed class BudgetView(ReadOnlyMemory<byte> value)
+{
+    internal ReadOnlyMemory<byte> Value { get; } = value;
+    internal HttpBudget Budget { get; } = MemoryPackPayload.Deserialize<HttpBudget>(value.Span)!;
+    private HttpAdmissionStore.PendingReturns? _pending;
+    internal HttpAdmissionStore.PendingReturns Pending =>
+        LazyInitializer.EnsureInitialized(ref _pending, () => HttpAdmissionStore.PendingReturns.Index(Budget));
+}
+
 internal sealed class FunctionLoad
 {
+    private readonly Lock _budgetGate = new();
+    private BudgetView? _view;
+    private (long At, long Ordinal)? _expiryCursor;
+
+    internal BudgetView? ReadBudget(SlimDataPayload payload, string function)
+    {
+        if (!payload.KeyValues.TryGetValue(HttpAdmissionStore.Prefix + function, out var value))
+        {
+            lock (_budgetGate) Volatile.Write(ref _view, null);
+            return null;
+        }
+        // ReadOnlyMemory equality includes backing storage, offset and length.
+        // Slot changes do not necessarily change the configuration revision.
+        var view = Volatile.Read(ref _view);
+        if (view is not null && view.Value.Equals(value)) return view;
+        lock (_budgetGate)
+        {
+            if (_view is null || !_view.Value.Equals(value)) Volatile.Write(ref _view, new(value));
+            return _view;
+        }
+    }
+
+    internal List<QueueElement> ExpiredPage(IndexedQueue queue, long now)
+    {
+        lock (_budgetGate) return queue.ExpiredPage(now, ref _expiryCursor, 32);
+    }
+
     private readonly Lock _gate = new();
     private readonly Dictionary<string, int> _active = new(StringComparer.Ordinal);
     private int _waiting;

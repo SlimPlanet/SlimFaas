@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using SlimFaas.Database;
 using DotNext;
 using DotNext.Net.Cluster.Consensus.Raft;
@@ -103,7 +104,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         string name = f.Deployment;
         var strict = f.Admission!.Strict;
         var payload = strict ? data.Invoke() : default;
-        var budget = strict ? HttpAdmissionStore.Read(payload, name) : null;
+        var budget = strict ? load.ReadBudget(payload, name)?.Budget : null;
         if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.ConsensusToken.IsCancellationRequested))
             return null;
         var eligible = strict ? Candidates(payload, name, budget!, state.Clock.GetUtcNow().Ticks, false) : null;
@@ -220,21 +221,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 AdmissionTelemetry.Unexpected.Add(1);
                 logger.LogUncertainReservation(release.Function, release.Incarnation);
             }
-            int delayMs = 10;
-            while (!stopping.IsCancellationRequested)
-            {
-                try
-                {
-                    await db.ExecuteHttpAdmissionAsync(release).WaitAsync(stopping).ConfigureAwait(false);
-                    break;
-                }
-                catch (BatchQueueFullException)
-                {
-                    // Only a rejection before publication is safe to resubmit.
-                    await Task.Delay(delayMs, stopping).ConfigureAwait(false);
-                    delayMs = Math.Min(500, delayMs * 2);
-                }
-            }
+            await PublishSettlementAsync(release, stopping).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
         catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); }
@@ -246,26 +233,53 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         }
     }
 
+    private async Task<SlimDataBatchOperationResult> PublishSettlementAsync(HttpAdmissionMutation mutation,
+        CancellationToken stopping)
+    {
+        int delayMs = 10;
+        while (true)
+        {
+            stopping.ThrowIfCancellationRequested();
+            try
+            {
+                return await db.ExecuteHttpAdmissionAsync(mutation).WaitAsync(stopping).ConfigureAwait(false);
+            }
+            catch (BatchQueueFullException)
+            {
+                // Only a rejection before publication is safe to resubmit.
+                await Task.Delay(delayMs, stopping).ConfigureAwait(false);
+                delayMs = Math.Min(500, delayMs * 2);
+            }
+        }
+    }
+
     // Only a selection hint. SlimData validates the chosen pod again at commit.
     // Build this once outside the local load lock, including stream and queue work.
-    internal static HashSet<(string Uid, string Target)> Candidates(SlimDataPayload payload, string function,
+    internal static IReadOnlySet<(string Uid, string Target)> Candidates(SlimDataPayload payload, string function,
         HttpBudget budget, long now, bool asyncPath)
     {
+        var empty = FrozenSet<(string, string)>.Empty;
+        if (budget.Slots.Count >= budget.Maximum)
+        {
+            int remaining = budget.Maximum;
+            foreach (var slot in budget.Slots)
+                if (slot.CountsAt(now) && --remaining <= 0) return empty;
+        }
         var byUid = new Dictionary<string, int>(StringComparer.Ordinal);
         int occupied = 0;
         foreach (var slot in budget.Slots)
         {
             if (!slot.CountsAt(now)) continue;
-            if (++occupied >= budget.Maximum) return [];
+            occupied++;
             byUid[slot.Incarnation] = byUid.GetValueOrDefault(slot.Incarnation) + 1;
         }
         var targets = DurableStreamStore.CountRunning(payload, function, out int streams);
         occupied += streams;
-        if (occupied >= budget.Maximum) return [];
+        if (occupied >= budget.Maximum) return empty;
         foreach (var attempt in payload.Queue("Queue:" + function).Active)
         {
             if (!attempt.IsRunning(now)) continue;
-            if (++occupied >= budget.Maximum) return [];
+            if (++occupied >= budget.Maximum) return empty;
             string target = attempt.GetLastReservedIp();
             targets[target] = targets.GetValueOrDefault(target) + 1;
         }
@@ -294,7 +308,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     {
         bool strict = f.Admission!.Strict;
         var payload = strict ? data.Invoke() : default;
-        var budget = strict ? HttpAdmissionStore.Read(payload, f.Deployment) : null;
+        var budget = strict ? state.Load(f.Deployment).ReadBudget(payload, f.Deployment)?.Budget : null;
         if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.LeadershipToken.IsCancellationRequested)) return [];
         var eligible = strict ? Candidates(payload, f.Deployment, budget!, state.Clock.GetUtcNow().Ticks, true) : null;
         if (eligible is { Count: 0 }) return [];
@@ -325,10 +339,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     internal QueueDispatchDeadline Deadline(QueueData item) =>
         new(state.Clock, item.LastRetryTimeTicks + item.HttpTimeoutTicks);
 
-    internal Task ReturnUnsentAsync(string function, QueueData item) =>
-        item.ProducerToken is null ? Task.CompletedTask : ReturnUnsentAsync(function, item.Id, item.TryNumber, item.ProducerToken);
+    internal Task ReturnUnsentAsync(string function, QueueData item, CancellationToken shutdown = default) =>
+        item.ProducerToken is null ? Task.CompletedTask : ReturnUnsentAsync(function, item.Id, item.TryNumber, item.ProducerToken, shutdown);
 
-    internal async Task ReturnUnsentAsync(string function, string id, int attempt, string token)
+    internal async Task ReturnUnsentAsync(string function, string id, int attempt, string token,
+        CancellationToken shutdown = default)
     {
         var mutation = new HttpAdmissionMutation
         {
@@ -337,7 +352,9 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         };
         try
         {
-            var result = await db.ExecuteHttpAdmissionAsync(mutation).ConfigureAwait(false);
+            var result = shutdown.CanBeCanceled
+                ? await PublishSettlementAsync(mutation, shutdown).ConfigureAwait(false)
+                : await db.ExecuteHttpAdmissionAsync(mutation).ConfigureAwait(false);
             if (result.Applied) state.Changed.Pulse();
             else logger.LogUnsentAttemptRejected(function, id, attempt);
         }
@@ -377,13 +394,14 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         string key = "Queue:" + function;
         var queue = payload.Queue(key);
         long now = state.Clock.GetUtcNow().Ticks;
-        if (!queue.HasExpired(now) || payload.KeyValues.ContainsKey(DeadLetterKeys.Policy(function)) ||
-            HttpAdmissionStore.Read(payload, function) is not { Awaiting.Count: > 0 } budget) return;
-
-        int remaining = 32;
-        foreach (var item in queue.Expired(now))
+        if (!queue.HasExpired(now) || payload.KeyValues.ContainsKey(DeadLetterKeys.Policy(function))) return;
+        var load = state.Load(function);
+        if (load.ReadBudget(payload, function) is not { Budget.Awaiting.Count: > 0 } view) return;
+        var pending = view.Pending;
+        foreach (var item in load.ExpiredPage(queue, now))
         {
-            if (!item.IsFinished(now) || HttpAdmissionStore.Recoverable(budget, item, now) || !budget.Awaiting.TryGetValue(item.Id, out var proof) ||
+            if (!item.IsFinished(now) || pending.Contains(item.Id) ||
+                !view.Budget.Awaiting.TryGetValue(item.Id, out var proof) ||
                 !HttpAdmissionStore.MatchesProof(function, item, proof)) continue;
             var result = await db.ExecuteHttpAdmissionAsync(new()
             {
@@ -394,7 +412,6 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 var request = MemoryPack.MemoryPackSerializer.Deserialize<CustomRequest>(item.Value.Span);
                 if (request.OffloadedFileId is { Length: > 0 } fileId) cleanup(fileId);
             }
-            if (--remaining == 0) break;
         }
     }
 
@@ -408,7 +425,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             state.Limit(latest, selected, true, out var sample) == 0) return null;
         if (original.Admission!.Strict)
         {
-            var budget = HttpAdmissionStore.Read(data.Invoke(), latest.Deployment);
+            var budget = state.Load(latest.Deployment).ReadBudget(data.Invoke(), latest.Deployment)?.Budget;
             if (cluster.LeadershipToken.IsCancellationRequested || budget?.Term != cluster.AuditTrail.Term ||
                 sample is not null && sample.Term != budget.Term ||
                 !budget.Pods.Any(p => p.Async && p.Incarnation == AdmissionState.Identity(selected))) return null;

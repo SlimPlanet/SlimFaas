@@ -188,20 +188,22 @@ public static class SlimDataInterpreter
 
     public static string TtlKey(string key) => key + TimeToLivePostfix;
 
-    internal static ValueTask DoListRightPopAsync(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState)
+    internal static ValueTask DoListRightPopAsync(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState,
+        HttpBudget? strictBudget = null)
     {
         if (!DeadLetterStateMachine.IsManaged(slimDataState, listRightPopCommand.Key))
         {
-            DoListRightPopCore(listRightPopCommand, slimDataState);
+            DoListRightPopCore(listRightPopCommand, slimDataState, strictBudget);
             return default;
         }
         var staged = slimDataState.Fork();
-        DoListRightPopCore(listRightPopCommand, staged);
+        DoListRightPopCore(listRightPopCommand, staged, strictBudget);
         slimDataState.Replace(staged.Capture());
         return default;
     }
 
-    private static void DoListRightPopCore(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState)
+    private static void DoListRightPopCore(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState,
+        HttpBudget? strictBudget)
     {
         DeadLetterStateMachine.SweepQueue(slimDataState, listRightPopCommand.Key, listRightPopCommand.NowTicks);
         var queue = slimDataState.Queue(listRightPopCommand.Key);
@@ -216,11 +218,20 @@ public static class SlimDataInterpreter
         if (streamCapacity is { } capacity)
             maximum = Math.Min(maximum, capacity.Available);
 
-        var http = streamFunction is not null && queue.HasExpired(nowTicks)
-            ? HttpAdmissionStore.Read(slimDataState.CapturePayload(), streamFunction) : null;
-        foreach (var element in queue.Expired(nowTicks))
-            if (!HttpAdmissionStore.Recoverable(http, element, nowTicks))
-                queue = queue.Set(element.End(nowTicks, 504));
+        // Managed queues have already applied their timeout policy in SweepQueue.
+        if (queue.HasExpired(nowTicks) && !DeadLetterStateMachine.IsManaged(slimDataState, listRightPopCommand.Key))
+        {
+            var budget = strictBudget ?? (streamFunction is null ? null :
+                HttpAdmissionStore.Read(slimDataState.CapturePayload(), streamFunction));
+            var pending = HttpAdmissionStore.PendingReturns.Index(budget);
+            foreach (var element in queue.Expired(nowTicks))
+            {
+                if (pending.Contains(element.Id)) continue;
+                // Strict dequeue preserves the original backoff even if admission was blocked.
+                long end = strictBudget is null ? nowTicks : element.GetLastRetryTimeTicks() + element.HttpTimeoutTicks;
+                queue = queue.Set(element.End(end, 504));
+            }
+        }
         foreach (var element in queue.Finished)
             queue = queue.Remove(element.Id);
 
@@ -908,7 +919,8 @@ public static class SlimDataInterpreter
         return result;
     }
 
-    internal static void Pop(SlimDataBatchOperation operation, SlimDataState state, SlimDataBatchOperationResult result)
+    internal static void Pop(SlimDataBatchOperation operation, SlimDataState state, SlimDataBatchOperationResult result,
+        HttpBudget? strictBudget = null)
     {
         Apply(DoListRightPopAsync(
             new ListRightPopCommand
@@ -919,7 +931,7 @@ public static class SlimDataInterpreter
                 IdTransaction = operation.TransactionId,
                 ReservedIps = operation.ReservedIps.ToList()
             },
-            state));
+            state, strictBudget));
         result.QueueItems = GetPoppedQueueItems(operation, state);
     }
 

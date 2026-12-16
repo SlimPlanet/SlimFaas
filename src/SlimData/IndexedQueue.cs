@@ -33,6 +33,24 @@ internal sealed class IndexedQueue
         }
     }
 
+    // A removed cursor resumes at the insertion point. Ordinals disambiguate equal deadlines.
+    internal List<QueueElement> ExpiredPage(long now, ref (long At, long Ordinal)? after, int limit)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        int start = 0;
+        if (after is { } cursor)
+        {
+            int index = _timeouts.IndexOf(cursor);
+            start = index < 0 ? ~index : index + 1;
+        }
+        List<QueueElement> page = new(limit);
+        int i = start;
+        while (i < _timeouts.Count && _timeouts[i].At <= now && page.Count < limit)
+            page.Add(_items[_timeouts[i++].Ordinal]);
+        after = i < _timeouts.Count && _timeouts[i].At <= now ? _timeouts[i - 1] : null;
+        return page;
+    }
+
     internal QueueElement? Find(string id) => _ids.TryGetValue(id, out long i) ? _items[i] : null;
     internal bool HasTransaction(string id) => _transactions.ContainsKey(id);
     internal int Running(long now, string? pod = null)

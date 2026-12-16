@@ -335,8 +335,12 @@ internal static class DeadLetterStateMachine
         var queue = state.Queue(key);
         if (queue.Count == 0) return;
         bool expired = queue.HasExpired(now);
+        var pending = expired && !policy.Enabled
+            ? HttpAdmissionStore.PendingReturns.Index(HttpAdmissionStore.Read(state.CapturePayload(), function))
+            : null;
         foreach (var original in queue.Expired(now).Concat(queue.Finished))
         {
+            if (pending?.Contains(original.Id) == true) continue;
             var element = original;
             var active = Active(state, function, element.Id);
             if (element.IsTimeout(now))

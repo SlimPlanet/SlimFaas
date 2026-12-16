@@ -191,20 +191,11 @@ internal static class HttpAdmissionStore
                         Count = Math.Min(available, m.Count)
                     };
                     operation.ReservedIps = Enumerable.Repeat(pod.Target, operation.Count).ToArray();
-                    // Preserve the original retry deadline even when capacity
-                    // was unavailable for longer than the entire backoff.
-                    if (!DeadLetterStateMachine.IsManaged(state, operation.Key))
-                    {
-                        var queue = state.Queue(operation.Key);
-                        foreach (var item in queue.Expired(now))
-                            if (!Recoverable(budget, item, now))
-                                queue = queue.Set(item.End(item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks, 504));
-                        state.SetQueue(operation.Key, queue);
-                    }
-                    SlimDataInterpreter.Pop(operation, state, result);
+                    SlimDataInterpreter.Pop(operation, state, result, budget);
                     var current = state.Queue(operation.Key);
                     foreach (string id in budget.Awaiting.Keys.ToArray())
-                        if (current.Find(id) is not { } open || !open.IsRunning(now) && !Recoverable(budget, open, now))
+                        if (current.Find(id) is not { } open || open.RetryQueueElements.IsDefaultOrEmpty ||
+                            open.RetryQueueElements[^1].EndTimeStamp != 0)
                             budget.Awaiting.Remove(id);
                     // Expiry can be the only effect of a dequeue.
                     if (result.QueueItems is not { Length: > 0 }) break;
@@ -250,7 +241,7 @@ internal static class HttpAdmissionStore
                 if (DeadLetterStateMachine.IsManaged(state, key) ||
                     expired.Find(m.Id) is not { } terminal || !terminal.IsTimeout(now) || !terminal.IsFinished(now) ||
                     m.ProofHash is null || budget.Awaiting.GetValueOrDefault(m.Id) != m.ProofHash ||
-                    Recoverable(budget, terminal, now) || !MatchesProof(m.Function, terminal, m.ProofHash)) return;
+                    PendingReturns.Index(budget).Contains(m.Id) || !MatchesProof(m.Function, terminal, m.ProofHash)) return;
                 state.SetQueue(key, expired.Remove(m.Id));
                 budget.Awaiting.Remove(m.Id);
                 result.ElementId = m.Id;
@@ -332,12 +323,30 @@ internal static class HttpAdmissionStore
 
     private const string Pending = "pending:";
 
-    // A terminal timeout must not destroy an unsent return waiting for publication.
-    // A committed 202 has a bare proof. A late response has already settled its slot.
-    internal static bool Recoverable(HttpBudget? budget, QueueElement item, long now) =>
-        budget is not null && item.IsFinished(now) && budget.Awaiting.TryGetValue(item.Id, out var contract) &&
-        contract.StartsWith(Pending, StringComparison.Ordinal) &&
-        budget.Slots.Any(s => !s.Uncertain && s.Owner.Length == 0 && contract.AsSpan(Pending.Length).SequenceEqual(s.Id));
+    // A timeout cannot distinguish a lost sender from an unsent return blocked
+    // before publication. Only an outstanding transport with its pending contract
+    // can still be returned. A committed 202 has a bare proof.
+    internal sealed class PendingReturns
+    {
+        private readonly Dictionary<string, string>? _contracts;
+        private readonly HashSet<string> _proofs = new(StringComparer.Ordinal);
+
+        private PendingReturns(HttpBudget? budget)
+        {
+            if (budget is not { Awaiting.Count: > 0 }) return;
+            _contracts = budget.Awaiting;
+            foreach (var slot in budget.Slots)
+                if (!slot.Uncertain && slot.Owner.Length == 0 && slot.Id.Length != 0)
+                    _proofs.Add(Pending + slot.Id);
+        }
+
+        private static readonly PendingReturns Empty = new(null);
+        internal static PendingReturns Index(HttpBudget? budget) =>
+            budget is { Awaiting.Count: > 0 } ? new(budget) : Empty;
+
+        internal bool Contains(string id) =>
+            _contracts is not null && _contracts.TryGetValue(id, out var contract) && _proofs.Contains(contract);
+    }
 
     internal static bool MatchesProof(string function, QueueElement item, string contract)
     {
@@ -404,11 +413,10 @@ internal static class HttpAdmissionStore
 
             if (m.Action == HttpAdmissionAction.Response && !pending) return false;
             bool awaiting = m.Status == 202;
-            if (m.Action != HttpAdmissionAction.WorkerResponse)
-            {
-                if (awaiting) budget.Awaiting[m.Id] = expected;
-                else budget.Awaiting.Remove(m.Id);
-            }
+            // The validated ordinary pop supersedes any older strict callback proof.
+            // Transport slots are settled separately, by their own proof.
+            if (awaiting && m.Action != HttpAdmissionAction.WorkerResponse) budget.Awaiting[m.Id] = expected;
+            else budget.Awaiting.Remove(m.Id);
             if (DeadLetterStateMachine.IsManaged(state, key))
             {
                 DeadLetterStateMachine.Apply(new DeadLetterMutation
