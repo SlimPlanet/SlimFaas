@@ -135,7 +135,15 @@ public sealed class AdmissionTests
         Assert.False(load.TryWait(1));
         load.StopWaiting();
         load.Finish("A");
-        state.UpdateQueue("worker", new(3, 1, 100, []));
+        var queue = IndexedQueue.Empty;
+        long start = clock.GetUtcNow().Ticks;
+        for (int i = 0; i < 4; i++)
+            queue = queue.Set(new QueueElement(default, $"job-{i}", start, 30, [],
+                i == 0 ? [new(start, "pop")] : [], []));
+        state.ReadQueues = () => new()
+        {
+            Indexes = System.Collections.Immutable.ImmutableDictionary<string, IndexedQueue>.Empty.Add("Queue:worker", queue)
+        };
         var peer = new AdmissionReport("gateway-2", new() { ["worker"] = new(1, 2) }, 1, 0, 1, 1, clock.Now, true);
         state.Exchange(peer, 1);
         Assert.Empty(state.Exchange(peer with { Cursor = 1, Sequence = 2 }, 1).Samples);

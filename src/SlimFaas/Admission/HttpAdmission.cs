@@ -12,8 +12,27 @@ namespace SlimFaas;
 
 internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmissionMutation? Reservation, int Error = 0)
 {
-    internal QueueDispatchDeadline? Deadline { get; init; }
+    internal QueueDispatchDeadline? Deadline { get; set; }
     internal bool TransportStarted { get; set; }
+    internal FunctionLoad? DefaultLoad { get; private set; }
+
+    internal static DispatchLease Default(string name, IReplicasService replicas, HttpAdmission? admission,
+        QueueDispatchDeadline deadline, bool track)
+    {
+        var lease = new DispatchLease(null, null, null);
+        if (track) lease.DefaultLoad = admission!.TrackDefault(name);
+        lease.Deadline = deadline with { IsCurrent = Recheck };
+        return lease;
+
+        bool Recheck()
+        {
+            var current = replicas.Deployments.FindFunction(name);
+            if (current is null || current.Admission is { Sync.Mode: not AdmissionMode.Default }) return false;
+            if (current.Admission?.Async.UseMetrics != true) return true;
+            lease.DefaultLoad ??= admission?.TrackDefault(name);
+            return lease.DefaultLoad is not null;
+        }
+    }
 }
 
 public sealed class HttpAdmission(AdmissionState state, IReplicasService replicas, IDatabaseService db,
@@ -28,7 +47,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     private readonly Lock _releaseGate = new();
     private readonly Dictionary<string, Task> _releases = new(StringComparer.Ordinal);
 
-    Task IHostedService.StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    Task IHostedService.StartAsync(CancellationToken cancellationToken)
+    {
+        state.ReadQueues = data.Invoke;
+        return Task.CompletedTask;
+    }
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
@@ -40,6 +63,15 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         try { await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false); }
         catch (TimeoutException ex) { logger.LogAdmissionSyncFailed(ex); }
     }
+
+    internal FunctionLoad TrackDefault(string name)
+    {
+        var load = state.Load(name);
+        load.StartDefault();
+        return load;
+    }
+
+    internal bool RoutesToPod => options.Value.BaseFunctionUrl.Contains("{pod_ip}", StringComparison.Ordinal);
 
     internal string Address(PodInformation pod) => pod.EndpointUrl ??
         SendClient.BuildPodTargetUrl(options.Value.BaseFunctionUrl, "", pod.Ip, pod.Ports!);
@@ -67,14 +99,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                     if (f.Admission.Sync.Mode == AdmissionMode.Default && f.Pods.Any(p => p.Ready == true))
                     {
                         if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
-                        if (f.Admission.Async.UseMetrics) load.StartDefault();
-                        return new(null, f.Admission.Async.UseMetrics ? string.Empty : null, null)
-                        {
-                            Deadline = new(state.Clock, timeout.Ticks, started)
-                            {
-                                IsCurrent = () => replicas.Deployments.FindFunction(name)?.Admission?.Sync.Mode == AdmissionMode.Default
-                            }
-                        };
+                        return DispatchLease.Default(name, replicas, this, new(state.Clock, timeout.Ticks, started),
+                            f.Admission.Async.UseMetrics);
                     }
                     if (f.Admission.Sync.Mode != AdmissionMode.Default)
                     {
@@ -222,6 +248,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
 
     internal async Task FinishAsync(string name, DispatchLease lease, bool uncertain)
     {
+        lease.DefaultLoad?.Finish(string.Empty);
         if (lease.Uid is null) return;
         state.Load(name).Finish(lease.Uid);
         state.Changed.Pulse();
@@ -315,7 +342,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         HttpBudget budget, long now, bool asyncPath)
     {
         var empty = FrozenSet<(string, string)>.Empty;
-        if (budget.Slots.Count >= budget.Maximum)
+        if (budget.Grants.Count + budget.Transports.Count >= budget.Maximum)
         {
             int remaining = budget.Maximum;
             foreach (var slot in budget.Slots)
@@ -351,13 +378,19 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
     };
 
-    internal void UpdateQueue(string function, QueueDispatchState snapshot) => state.UpdateQueue(function, snapshot);
-    internal void Reserved(string function, int count) => state.Reserved(function, count);
-
     internal readonly record struct Leadership(long Term, CancellationToken Token);
     internal Leadership CaptureLeadership() => new(cluster.AuditTrail.Term, cluster.LeadershipToken);
     internal bool IsLeader(Leadership original) => !original.Token.IsCancellationRequested &&
         original.Term == cluster.AuditTrail.Term && !cluster.LeadershipToken.IsCancellationRequested;
+
+    // Closed metrics need no occupancy lookup, even for a large Stream inventory.
+    internal static bool HasEligibleTarget(AdmissionState state, DeploymentInformation function, long term)
+    {
+        foreach (var pod in function.Pods)
+            if (AdmissionState.Ready(pod) && state.Limit(function, pod, true, out var sample) > 0 &&
+                (sample is null || sample.Term == term)) return true;
+        return false;
+    }
 
     internal async Task<IList<QueueData>> DequeueAsync(DeploymentInformation f, ISlimFaasQueue queue,
         IReadOnlyList<QueueRunningReservation> running, int count, Leadership? leadership = null,
@@ -367,6 +400,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
         bool strict = f.Admission!.Strict;
         bool filtered = !strict && f.Admission.Async.UseMetrics;
+        if ((strict || filtered) && !HasEligibleTarget(state, f, original.Term)) return [];
         var payload = strict || filtered ? data.Invoke() : default;
         var budget = strict || filtered ? state.Load(f.Deployment).ReadBudget(payload, f.Deployment)?.Budget : null;
         if (filtered && budget is { Maximum: > 0 }) return [];
@@ -425,11 +459,9 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 };
             if (request.Term != original.Term || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
             var result = await db.ExecuteHttpAdmissionAsync(request);
-            if (!result.Applied || result.QueueItems is null)
-            {
-                if (filtered && !result.Applied) continue;
-                return [];
-            }
+            // The snapshot used to rank all targets is now stale. One proposal
+            // per pass bounds global refusals independently of the pod count.
+            if (!result.Applied || result.QueueItems is null) return [];
             foreach (var item in result.QueueItems)
                 item.ProducerToken = StreamPublication.Token(f.Deployment, item.Id, item.TryNumber, request.Id);
             return result.QueueItems;
@@ -443,10 +475,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         {
             StopBeforeSend = stoppingToken,
             IsCurrent = () => (leadership is null || IsLeader(leadership.Value)) &&
-                (address is null
+                OwnsAttempt(function.Deployment, item) && (address is null
                     ? replicas.Deployments.FindFunction(function.Deployment) is { } latest &&
                         latest.Admission is not ({ Strict: true } or { Async.UseMetrics: true })
-                    : OwnsAttempt(function.Deployment, item) && AsyncAddress(function, target) == address)
+                    : AsyncAddress(function, target) == address)
         };
 
     internal Task ReturnUnsentAsync(string function, QueueData item, CancellationToken shutdown = default) =>
@@ -506,12 +538,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         long now = state.Clock.GetUtcNow().Ticks;
         if (!queue.HasExpired(now) || payload.KeyValues.ContainsKey(DeadLetterKeys.Policy(function))) return;
         var load = state.Load(function);
-        if (load.ReadBudget(payload, function) is not { Budget.Awaiting.Count: > 0 } view) return;
+        if (load.ReadBudget(payload, function) is not { Budget.Contracts.Count: > 0 } view) return;
         foreach (var item in load.ExpiredPage(queue, now))
         {
-            if (!item.IsFinished(now) || HttpAdmissionStore.PendingReturn(view.Budget, item.Id) ||
-                !view.Budget.Awaiting.TryGetValue(item.Id, out var proof) ||
-                !HttpAdmissionStore.MatchesProof(function, item, proof)) continue;
+            if (!item.IsFinished(now) || HttpAdmissionStore.ExpiryProof(function, item, view.Budget) is not { } proof)
+                continue;
             var result = await db.ExecuteHttpAdmissionAsync(new()
             {
                 Action = HttpAdmissionAction.ExpireCallback, Function = function, Id = item.Id, ProofHash = proof
@@ -530,11 +561,12 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var selected = original.Pods.FirstOrDefault(p => Proxy.RoutingTarget(p) == target);
         if (cluster.LeadershipToken.IsCancellationRequested || latest is null || selected is null || latest.Pods.FirstOrDefault(p => AdmissionState.Ready(p) &&
             AdmissionState.Identity(p) == AdmissionState.Identity(selected)) is not { } current ||
-            !latest.EndpointReady || latest.Admission?.Strict != original.Admission?.Strict ||
+            !latest.EndpointReady || (latest.Admission?.Strict == true) != (original.Admission?.Strict == true) ||
+            (latest.Admission?.Async.UseMetrics == true) != (original.Admission?.Async.UseMetrics == true) ||
             Proxy.RoutingTarget(current) != target || Address(current) != Address(selected) ||
             state.Limit(latest, current, true, out var sample) == 0 ||
             sample is not null && sample.Term != cluster.AuditTrail.Term) return null;
-        if (original.Admission!.Strict)
+        if (original.Admission?.Strict == true)
         {
             var budget = state.Load(latest.Deployment).ReadBudget(data.Invoke(), latest.Deployment)?.Budget;
             if (cluster.LeadershipToken.IsCancellationRequested || budget?.Term != cluster.AuditTrail.Term ||

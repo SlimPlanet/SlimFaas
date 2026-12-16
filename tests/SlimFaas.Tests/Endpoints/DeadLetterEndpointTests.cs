@@ -242,7 +242,7 @@ public sealed class DeadLetterEndpointTests
         Assert.Equal(409, await Callback(StreamPublication.Token("billing", job.Id, 0, "lost-pop")));
         Assert.Equal(200, await Callback(current));
         Assert.Empty(state.Queue(key).Items);
-        Assert.Empty(HttpAdmissionStore.Read(state.CapturePayload(), "billing")?.Awaiting ?? []);
+        Assert.Empty(HttpAdmissionStore.Read(state.CapturePayload(), "billing")?.Contracts ?? ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty);
     }
 
     [Fact]
@@ -259,7 +259,7 @@ public sealed class DeadLetterEndpointTests
             string id = $"job-{i:D4}";
             var item = new QueueElement(default, id, start, 1, [], [new(start, "pop")], []);
             queue = queue.Set(item);
-            budget.Awaiting[id] = "pending:" + HttpAdmissionStore.Proof("billing", item);
+            budget.SetContract(id, "pending:" + HttpAdmissionStore.Proof("billing", item));
         }
         HttpAdmissionStore.Save(state, "billing", budget);
         state.SetQueue("Queue:billing", queue);

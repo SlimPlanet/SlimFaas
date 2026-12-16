@@ -20,7 +20,7 @@ internal sealed class SlimDataStateSnapshot(
         ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> hashsets,
         ImmutableDictionary<string, ReadOnlyMemory<byte>> keyValues,
         ImmutableDictionary<string, ImmutableArray<QueueElement>> queues)
-        : this(hashsets, keyValues, IndexedQueue.Restore(queues, keyValues)) { }
+        : this(hashsets, keyValues, IndexedQueue.Restore(queues, keyValues, hashsets)) { }
 
     internal static readonly SlimDataStateSnapshot Empty = new(
         ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,

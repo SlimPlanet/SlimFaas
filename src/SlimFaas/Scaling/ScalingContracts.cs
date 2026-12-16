@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using SlimFaas.Kubernetes;
+using SlimFaas.Streams;
 
 namespace SlimFaas.Scaling;
 
@@ -40,7 +41,36 @@ public sealed record ScalingError(string Error);
 internal sealed record ScalingHistory(IReadOnlyList<AutoScaleSample> Decisions,
     IReadOnlyList<AutoScaleSample> Recommendations);
 internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, IReadOnlyDictionary<string, long> HttpTicks,
-    bool TurnOnByDefault, DateTime NowUtc, IReadOnlyDictionary<string, long>? StreamDemand = null);
+    bool TurnOnByDefault, DateTime NowUtc, IReadOnlyDictionary<string, long>? StreamDemand = null,
+    IReadOnlyDictionary<string, HttpDemand>? Http = null, bool Incomplete = false)
+{
+    internal IReadOnlyDictionary<string, long>? Work()
+    {
+        if (Http is null) return StreamDemand;
+        var total = StreamDemand is null ? new Dictionary<string, long>(StringComparer.Ordinal)
+            : new Dictionary<string, long>(StreamDemand, StringComparer.Ordinal);
+        foreach (var (name, value) in Http) total[name] = total.GetValueOrDefault(name) + value.Total;
+        return total;
+    }
+
+    internal (ScalingFunctionContext Context, ScalerEvaluation? Evaluation) Include(
+        ScalingFunctionContext context, ScalerEvaluation? evaluation)
+    {
+        var (function, combined) = StreamScaling.Include(context.Function, evaluation, StreamDemand);
+        string name = function.Deployment;
+        context = context with { Function = function, StreamDemand = StreamDemand?.GetValueOrDefault(name) ?? 0 };
+        if (Http is null || !Http.TryGetValue(name, out var demand)) return (context, combined);
+
+        var trigger = ReplicasService.HttpTrigger(function.NumberParallelRequestPerPod);
+        var config = function.Scale ?? new ScaleConfig();
+        var signal = new ScalerTriggerResult(trigger, new(ScalerState.Valid, demand.Total, demand.Total > 0), config.Triggers.Count);
+        return (context with
+        {
+            Function = function with { Scale = config with { Triggers = [.. config.Triggers, trigger] } },
+            HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = Incomplete
+        }, new ScalerEvaluation([.. combined?.Triggers ?? [], signal]));
+    }
+}
 internal sealed record ScalingFunctionContext(DeploymentInformation Function, DateTime NowUtc,
     long LastHttpTicks, long? LastScheduleTicks, long EffectiveActivityTicks, double TimeoutSeconds,
     bool DependencyDemand, bool DependenciesReady, string? InfrastructureFailure, long StreamDemand = 0,

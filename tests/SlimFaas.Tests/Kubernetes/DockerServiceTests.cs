@@ -73,7 +73,7 @@ public class DockerServiceTests
         string id = "function-" + started.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var function = new DeploymentInformation("worker", "default", [], new(), 1);
         var previous = new DeploymentsInformations([function], new(1, []), []) { PresentReplicaIds = [id] };
-        var budget = new HttpBudget { Maximum = 1, Slots = [new("gateway", id, "10.0.0.20", "stream")] };
+        var budget = new HttpBudget { Maximum = 1, Grants = [new("gateway", id, "10.0.0.20", "stream")] };
         var failed = await service.ListFunctionsAsync("default", previous);
         if (inspectFails) Assert.Null(failed.PresentReplicaIds);
         else Assert.Same(previous, failed);

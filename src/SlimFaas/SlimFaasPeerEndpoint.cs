@@ -5,7 +5,7 @@ namespace SlimFaas;
 
 internal static class SlimFaasPeerEndpoint
 {
-    internal static Uri? Resolve(PodInformation pod, SlimFaasOptions options, string ns, bool preferH2c = false)
+    internal static Uri? Resolve(PodInformation pod, SlimFaasOptions options, string ns, bool preferH2c = false, int? exclude = null)
     {
         var applicationPod = pod with { EndpointUrl = null };
         if (options.BaseFunctionPodUrl.Contains("{pod_port}", StringComparison.Ordinal))
@@ -14,6 +14,7 @@ internal static class SlimFaasPeerEndpoint
             var ports = pod.Ports?.Where(port => port != raft.Port &&
                 (options.PrivatePort is null || port == options.PrivatePort)).Distinct().ToList();
             if (ports is not { Count: > 0 }) return null;
+            if (options.PrivatePort is null && ports.Count > 1 && exclude is { } failed) ports.Remove(failed);
             if (preferH2c && options.PrivatePort is null &&
                 options.BaseFunctionPodUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
@@ -41,7 +42,7 @@ internal sealed class AdmissionPeerRoute(TimeProvider clock)
     {
         var preferred = SlimFaasPeerEndpoint.Resolve(pod, options, ns, preferH2c: true);
         return preferred is not null && preferred == _failed && clock.GetElapsedTime(_failedAt) < TimeSpan.FromSeconds(30)
-            ? SlimFaasPeerEndpoint.Resolve(pod, options, ns)
+            ? SlimFaasPeerEndpoint.Resolve(pod, options, ns, exclude: preferred.Port)
             : preferred;
     }
 

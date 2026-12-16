@@ -27,6 +27,24 @@ public sealed class HttpAdmissionTests
     }
 
     [Theory]
+    [InlineData(1, 2, false)]
+    [InlineData(2, 1, false)]
+    [InlineData(0, 1, true)]
+    public void Delayed_stream_obeys_the_current_limits(int maximum, int capacity, bool allowed)
+    {
+        var state = Create();
+        Apply(state, Policy with { Maximum = 2, Pods = [new("10.0.0.1", "pod1", 2, true, true)] });
+        Assert.True(Apply(state, Claim(0)).Applied);
+        bool CanReserve() => DurableStreamStore.CanReserve(state.CapturePayload(), "worker", "10.0.0.1", 2, 2, Now);
+        Assert.True(CanReserve());
+        Assert.True(Apply(state, Policy with
+        {
+            Revision = 2, Maximum = maximum, Pods = [new("10.0.0.1", "pod1", capacity, true, true)]
+        }).Applied);
+        Assert.Equal(allowed, CanReserve());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Earlier_stream_reservation_cannot_skip_a_later_uncertain_exchange(bool perPod)
@@ -88,7 +106,7 @@ public sealed class HttpAdmissionTests
         {
             var item = new QueueElement(default, $"old-{i}", start, 1, [], [new(start, "old", reservedIp: "pod")], []);
             queue = queue.Set(item).Protect(item.Id);
-            budget.Awaiting.Add(item.Id, "filtered:" + HttpAdmissionStore.Proof("worker", item));
+            budget.SetContract(item.Id, "filtered:" + HttpAdmissionStore.Proof("worker", item));
         }
         int visits = 0;
         queue = queue.Set(new QueueElement(default, "first", Now, 3, [], [], []))
@@ -174,7 +192,7 @@ public sealed class HttpAdmissionTests
         Apply(state, policy);
         Assert.True(Apply(state, Claim(0)).Applied);
         Assert.True(Apply(state, Claim(0) with { Action = HttpAdmissionAction.Uncertain }).Applied);
-        Assert.Equal(batched ? 4 : 1, HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Slots.Count);
+        Assert.Equal(batched ? 4 : 1, HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Slots.Count());
         var snapshot = state.Capture();
         state = new(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
         Assert.True(Apply(state, policy with { Term = 2, Maximum = 1 }).Applied);
@@ -366,7 +384,7 @@ public sealed class HttpAdmissionTests
         Assert.Empty(state.Queues["Queue:worker"]);
         var budget = HttpAdmissionStore.Read(state.CapturePayload(), "worker");
         if (ordinary && !unrelated) Assert.Null(budget);
-        else Assert.Empty(budget!.Awaiting);
+        else Assert.Empty(budget!.Contracts);
         if (unrelated) Assert.Equal(Claim(3).Id, Assert.Single(budget!.Slots).Id);
     }
 
@@ -443,7 +461,7 @@ public sealed class HttpAdmissionTests
             ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 1, "retry"))
         };
         Assert.False(Apply(state, reply with { ProofHash = "wrong" }, now).Applied);
-        Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Awaiting);
+        Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Contracts);
         var callback = reply with { Action = HttpAdmissionAction.Callback, Source = "LegacyCallback", ProofHash = null };
         var late = callback with { ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id)) };
         Assert.False(Apply(state, callback, now).Applied);
@@ -459,7 +477,7 @@ public sealed class HttpAdmissionTests
         var budget = HttpAdmissionStore.Read(state.CapturePayload(), "worker");
         if (unrelatedSlot)
         {
-            Assert.Empty(budget!.Awaiting);
+            Assert.Empty(budget!.Contracts);
             Assert.Equal(Claim(3).Id, Assert.Single(budget.Slots).Id);
         }
         else Assert.Null(budget);
@@ -532,8 +550,10 @@ public sealed class HttpAdmissionTests
         }, now).Applied);
     }
 
-    [Fact]
-    public async Task Disabled_dlq_completion_run_only_prunes_transitioned_proofs()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Disabled_dlq_completion_run_only_prunes_transitioned_proofs(bool legacy)
     {
         var state = Create();
         Apply(state, Policy);
@@ -548,7 +568,16 @@ public sealed class HttpAdmissionTests
         long now = Now + 12 * TimeSpan.TicksPerSecond;
         foreach (string id in new[] { "one", "two", "three" }) await EnqueueAsync(state, id);
         Assert.Equal(3, Apply(state, pop with { Id = "batch", Count = 3 }, now).QueueItems!.Length);
+        if (legacy)
+        {
+            var packed = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
+            packed.Grants = packed.Slots.ToList();
+            foreach (string key in packed.Contracts.Keys) packed.LegacyContracts[key] = packed.Contract(key)!;
+            state.Hashsets = state.Hashsets.Remove(HttpBudget.ContractKey("worker")).Remove(HttpBudget.TransportKey("worker"));
+            state.KeyValues = state.KeyValues.SetItem(HttpAdmissionStore.Prefix + "worker", MemoryPackPayload.Serialize(packed));
+        }
         var original = state.CapturePayload();
+        state = new(original.Hashsets, original.KeyValues, original.Queues);
         string[] ids = ["three", "one", "one", "two"];
         var commands = ids.Select((id, i) => new SlimDataBatchOperation
         {
@@ -565,9 +594,12 @@ public sealed class HttpAdmissionTests
         Assert.Equal([true, true, false, true], results.Select(r => r.Applied));
         Assert.Equal(4, original.Queue("Queue:worker").Count);
         Assert.Equal("held", Assert.Single(state.Queue("Queue:worker").Items).Id);
-        var current = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
+        var saved = state.CapturePayload();
+        var restored = new SlimDataState(saved.Hashsets, saved.KeyValues, saved.Queues);
+        Assert.Equal(4, HttpAdmissionStore.Read(original, "worker")!.Contracts.Count);
+        var current = HttpAdmissionStore.Read(restored.CapturePayload(), "worker")!;
         Assert.Single(current.Slots);
-        Assert.Single(current.Awaiting);
+        Assert.Single(current.Contracts);
         Assert.True(HttpAdmissionStore.PendingReturn(current, "held"));
     }
 

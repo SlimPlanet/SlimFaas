@@ -313,7 +313,7 @@ internal static class AdmissionPeerProbe
     {
         const long now = 639000000000000000;
         int protectedAttempts = count;
-        int visits = 0;
+        int visits = 0, decoded = 0, written = 0;
         var budget = new HttpBudget { Maximum = count + protectedAttempts };
         var fixture = new SlimDataState(ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
             ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty, ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
@@ -326,8 +326,8 @@ internal static class AdmissionPeerProbe
             var item = new QueueElement(default, id, start, 1, [], [new(start, "pop", reservedIp: "pod")], []);
             queue = queue.Set(item).Protect(item.Id);
             string proof = HttpAdmissionStore.Proof("worker", item);
-            budget.Awaiting.Add(id, "pending:" + proof);
-            budget.Slots.Add(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
+            budget.SetContract(id, "pending:" + proof);
+            budget.SetTransport(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
             if (i < protectedAttempts) continue;
             operations[i - protectedAttempts] = new()
             {
@@ -354,14 +354,16 @@ internal static class AdmissionPeerProbe
             {
                 var state = fixture.Fork();
                 var results = groups.Select(group => new SlimDataBatchOperationResult[group.Length]).ToArray();
-                visits = 0;
+                visits = decoded = written = 0;
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 long begin = Stopwatch.GetTimestamp();
                 for (int j = 0; j < groups.Length; j++)
                 {
-                    if (HttpAdmissionStore.ApplyRun(groups[j], 0, results[j], state, out int inspected) != groups[j].Length)
+                    if (HttpAdmissionStore.ApplyRun(groups[j], 0, results[j], state, out int inspected, out int reads, out int bytesWritten) != groups[j].Length)
                         throw new InvalidOperationException("Incomplete drain");
                     visits += inspected;
+                    decoded += reads;
+                    written += bytesWritten;
                 }
                 if (i >= 0)
                 {
@@ -371,15 +373,15 @@ internal static class AdmissionPeerProbe
                 var saved = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
                 if (results.SelectMany(r => r).Any(r => !r.Applied || r.ElementId != r.RequestId) ||
                     visits != 0 || state.Queue("Queue:worker").Count != protectedAttempts ||
-                    saved.Slots.Count != protectedAttempts || saved.Awaiting.Count != protectedAttempts ||
-                    !saved.Slots.SequenceEqual(budget.Slots.Take(protectedAttempts)) ||
+                    saved.Transports.Count != protectedAttempts || saved.Contracts.Count != protectedAttempts ||
+                    saved.Slots.Any(slot => budget.Transport(slot.Id) != slot) ||
                     state.Queue("Queue:worker").Items.Any(item => !item.IsTimeout(now) ||
                         !HttpAdmissionStore.PendingReturn(saved, item.Id)))
                     throw new InvalidOperationException("Unexpected sibling completion or lost pending return");
             }
             Console.WriteLine(JsonSerializer.Serialize(new
             {
-                siblings = count, rounds, width, groups = groups.Length, protectedAttempts, expiryVisits = visits,
+                siblings = count, rounds, width, groups = groups.Length, protectedAttempts, expiryVisits = visits, contractsDecoded = decoded, bytesRewritten = written,
                 microsecondsPerDrain = us / rounds, allocatedBytesPerDrain = bytes / rounds,
                 allocatedBytesPerSuccess = bytes / (rounds * count)
             }));
@@ -401,7 +403,7 @@ internal static class AdmissionPeerProbe
         {
             var item = new QueueElement(default, $"job-{i}", start, 1, [], [new(start, "old", reservedIp: "pod")], []);
             queue = queue.Set(item).Protect(item.Id);
-            budget.Awaiting.Add(item.Id, "filtered:" + HttpAdmissionStore.Proof("worker", item));
+            budget.SetContract(item.Id, "filtered:" + HttpAdmissionStore.Proof("worker", item));
         }
         int visits = 0;
         queue = queue.Set(new QueueElement(default, "ready", now, 1, [], [], [])).ObserveExpiryVisits(() => visits++);
@@ -488,7 +490,59 @@ internal static class AdmissionPeerProbe
             blockedPods = pods, waiters, rounds, checks = (long)pods * waiters * rounds,
             allocatedBytes = bytes, microsecondsPerPoll = us / (rounds * waiters)
         }));
+        MeasureBlockedQueues(state, function);
         return 0;
+    }
+
+    private static void MeasureBlockedQueues(AdmissionState state, DeploymentInformation template)
+    {
+        const int activeStreams = 2000;
+        var active = ImmutableDictionary.CreateBuilder<string, ReadOnlyMemory<byte>>();
+        for (int i = 0; i < activeStreams; i++)
+            active.Add($"id-{i}", MemoryPackPayload.Serialize(new DurableStreamDelivery
+            {
+                Function = "other", ElementId = $"id-{i}", Replica = "other-pod"
+            }));
+        var payload = new SlimDataPayload
+        {
+            Hashsets = ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty
+                .Add("\0stream:active-attempts", active.ToImmutable())
+        };
+        var policy = template.Admission! with { Async = new(true) };
+        var functions = Enumerable.Range(0, 100).Select(i =>
+            template with { Deployment = $"queue-{i}", Admission = policy }).ToArray();
+        foreach (var function in functions)
+            foreach (var pod in function.Pods)
+                state.Publish(new(function.Deployment, pod.Uid!, 1, 1, state.Now, 300000, 10, false, true,
+                    policy.Shared.Version, pod.MetricsTarget()));
+
+        // Replay the former scan order on the exact same values as a control.
+        foreach (bool preflight in new[] { false, true })
+        {
+            int decoded = 0;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            foreach (var function in functions)
+            {
+                if (preflight && !HttpAdmission.HasEligibleTarget(state, function, 1)) continue;
+                foreach (var bytes in active.Values)
+                {
+                    if (MemoryPackPayload.Deserialize<DurableStreamDelivery>(bytes.Span)!.Function == function.Deployment)
+                        throw new InvalidOperationException("Unrelated stream fixture is invalid.");
+                    decoded++;
+                }
+                if (HttpAdmission.HasEligibleTarget(state, function, 1)) throw new InvalidOperationException("Open queue");
+            }
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            if (decoded != (preflight ? 0 : functions.Length * activeStreams))
+                throw new InvalidOperationException("Unexpected stream scan.");
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                blockedPods = template.Pods.Count, queues = functions.Length, activeStreams, preflight, decoded, allocated
+            }));
+        }
+        if (DurableStreamStore.Running(payload, "other") != activeStreams ||
+            DurableStreamStore.Running(payload, functions[0].Deployment) != 0)
+            throw new InvalidOperationException("Stream occupancy mismatch");
     }
 
     private static int MeasureLeader(int pods, int rounds)
@@ -505,13 +559,13 @@ internal static class AdmissionPeerProbe
         var budget = new HttpBudget { Term = 1, Revision = 1, Maximum = policy.Maximum, Pods = policy.Pods };
         foreach (var pod in policy.Pods)
             for (int i = 0; i < 10; i++)
-                budget.Slots.Add(new("peer", pod.Incarnation, pod.Target, $"{pod.Incarnation}-{i}", CountFromTicks: 1));
+                budget.Grants.Add(new("peer", pod.Incarnation, pod.Target, $"{pod.Incarnation}-{i}", CountFromTicks: 1));
         var first = new SlimDataPayload
         {
             KeyValues = ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty.Add(HttpAdmissionStore.Prefix + name,
                 MemoryPackPayload.Serialize(budget))
         };
-        budget.Slots[0] = budget.Slots[0] with { Owner = "replacement" };
+        budget.Grants[0] = budget.Grants[0] with { Owner = "replacement" };
         var second = first with { KeyValues = first.KeyValues.SetItem(HttpAdmissionStore.Prefix + name,
             MemoryPackPayload.Serialize(budget)) };
         void Pass(string mode, int i)
@@ -520,7 +574,7 @@ internal static class AdmissionPeerProbe
             var payload = replaced ? second : first;
             var view = mode == "decode" ? HttpAdmissionStore.Read(payload, name)! :
                 AdmissionWorker.CurrentBudget(state, payload, name)!;
-            if (view.Slots[0].Owner != (replaced ? "replacement" : "peer") ||
+            if (view.Grants[0].Owner != (replaced ? "replacement" : "peer") ||
                 AdmissionWorker.Configuration(state, snapshot, function, view, 1) is not null)
                 throw new InvalidOperationException("Stale budget or unexpected configuration proposal");
         }
@@ -552,8 +606,8 @@ internal static class AdmissionPeerProbe
             var item = new QueueElement(default, id, start, 1, [], [new(start, "pop", reservedIp: "pod")], []);
             queue = queue.Set(item);
             string proof = HttpAdmissionStore.Proof("worker", item);
-            budget.Awaiting.Add(id, "pending:" + proof);
-            budget.Slots.Add(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
+            budget.SetContract(id, "pending:" + proof);
+            budget.SetTransport(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
         }
 
         long Scan(bool indexed)
@@ -575,7 +629,7 @@ internal static class AdmissionPeerProbe
             {
                 foreach (var item in queue.Expired(now))
                 {
-                    if (!item.IsFinished(now) || !budget.Awaiting.TryGetValue(item.Id, out var proof)) continue;
+                    if (!item.IsFinished(now) || budget.Contract(item.Id) is not { } proof) continue;
                     foreach (var slot in budget.Slots)
                     {
                         inspections++;
@@ -627,7 +681,7 @@ internal static class AdmissionPeerProbe
         };
         foreach (var pod in budget.Pods)
             for (int i = 0; i < 10; i++)
-                budget.Slots.Add(new("peer", pod.Incarnation, pod.Target, $"{pod.Incarnation}-{i}"));
+                budget.Grants.Add(new("peer", pod.Incarnation, pod.Target, $"{pod.Incarnation}-{i}"));
         var image = new SlimDataPayload
         {
             KeyValues = ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty.Add(HttpAdmissionStore.Prefix + name,
@@ -636,7 +690,7 @@ internal static class AdmissionPeerProbe
         };
         // Change a slot without changing the policy revision. The alternating
         // single-reader control must decode on every transition.
-        budget.Slots[0] = budget.Slots[0] with { Owner = "replacement" };
+        budget.Grants[0] = budget.Grants[0] with { Owner = "replacement" };
         var changed = image with { KeyValues = image.KeyValues.SetItem(HttpAdmissionStore.Prefix + name,
             MemoryPackPayload.Serialize(budget)) };
         void Select(string mode, int i)
@@ -645,7 +699,7 @@ internal static class AdmissionPeerProbe
             var payload = alternate ? changed : image;
             var view = mode is "shared" or "changed"
                 ? load.ReadBudget(payload, name)!.Budget : HttpAdmissionStore.Read(payload, name)!;
-            if (view.Slots[0].Owner != (alternate ? "replacement" : "peer"))
+            if (view.Grants[0].Owner != (alternate ? "replacement" : "peer"))
                 throw new InvalidOperationException("Stale follower view");
             long now = DateTime.UtcNow.Ticks;
             if (mode == "legacy")

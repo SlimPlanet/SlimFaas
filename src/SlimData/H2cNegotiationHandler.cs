@@ -21,9 +21,11 @@ internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long T
         ? TimeSpan.FromTicks(Ticks) - Clock.GetElapsedTime(start)
         : TimeSpan.FromTicks(Ticks - Clock.GetUtcNow().Ticks);
 
+    internal bool Invalidated => StopBeforeSend.IsCancellationRequested || IsCurrent?.Invoke() == false;
+
     internal void Check()
     {
-        if (StopBeforeSend.IsCancellationRequested || IsCurrent?.Invoke() == false) throw new DispatchInvalidatedException();
+        if (Invalidated) throw new DispatchInvalidatedException();
         if (Remaining <= TimeSpan.Zero) throw new TimeoutException("HTTP wait expired before dispatch.");
     }
 }
@@ -72,7 +74,7 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
                     observation = await probe.WaitAsync(remaining, deadline.Clock, wait?.Token ?? cancellationToken)
                         .ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (deadline.StopBeforeSend.IsCancellationRequested)
+                catch (OperationCanceledException) when (deadline.Invalidated)
                 {
                     throw new DispatchInvalidatedException();
                 }

@@ -168,35 +168,28 @@ public class ReplicasService(
                 if (value.ExpiresAtUnixSeconds is not { } expiry ||
                     expiry > nowUnixSeconds && (current is null || ReferenceEquals(current, value.Observation))) continue;
                 updated ??= evaluation.Triggers.ToArray();
-                var status = current is { State: not ScalerState.Valid } ? current.State : ScalerState.Stale;
-                updated[i] = trigger with { Result = new(status) };
+                var refreshed = new ScalerResult(current is { State: not ScalerState.Valid } ? current.State : ScalerState.Stale);
+                if (current is { State: ScalerState.Valid } && !ReferenceEquals(current, value.Observation) &&
+                    currentDeployments.FindFunction(name) is { Scale: { } scale } function)
+                {
+                    // Evaluate just this trigger against the newer local sample.
+                    try
+                    {
+                        refreshed = await autoScaler.ReadTriggerAsync(
+                            new(function.Namespace, name, scale, trigger.Trigger, nowUnixSeconds), leadership);
+                    }
+                    catch (OperationCanceledException) when (leadership.IsCancellationRequested) { return; }
+                }
+                updated[i] = trigger with { Result = refreshed };
             }
             if (updated is null) continue;
             evaluations[name] = new(updated);
-            (missingEvaluation ??= new(StringComparer.Ordinal)).Add(name);
+            if (updated.Any(t => t.Result.State != ScalerState.Valid))
+                (missingEvaluation ??= new(StringComparer.Ordinal)).Add(name);
         }
-        var peers = currentDeployments.Functions.Any(f => f.Admission?.SelectPod == true)
-            ? admission?.CapturePeers(currentDeployments) : null;
-        var streamWork = streamDemand?.Capture();
-        var http = currentDeployments.Functions.Where(f => f.Admission?.SelectPod == true && admission is not null)
-            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
-        long maximumTicks = 0L;
-        var ticksLastCall = new Dictionary<string, long>(StringComparer.Ordinal);
-
-        foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
-        {
-            long tickLastCall = historyHttpService.GetTicksLastCall(deploymentInformation.Deployment);
-            if (http.TryGetValue(deploymentInformation.Deployment, out var observed))
-                tickLastCall = Math.Max(tickLastCall, Math.Min(nowUtc.Ticks, observed.RecentTicks));
-            ticksLastCall.Add(deploymentInformation.Deployment, tickLastCall);
-            maximumTicks = Math.Max(maximumTicks, tickLastCall);
-        }
-
-        var allWork = streamWork is null ? new Dictionary<string, long>(StringComparer.Ordinal)
-            : new Dictionary<string, long>(streamWork, StringComparer.Ordinal);
-        foreach (var (function, demand) in http)
-            allWork[function] = allWork.GetValueOrDefault(function) + demand.Total;
-        var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, allWork);
+        var environment = CaptureEnvironment(currentDeployments, nowUtc);
+        long maximumTicks = environment.HttpTicks.Values.DefaultIfEmpty(0).Max();
+        var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, environment.Work());
         diagnostics?.Retain(currentDeployments.Functions.AsValueEnumerable()
             .Select(static f => f.Deployment).ToHashSet(StringComparer.Ordinal));
 
@@ -205,33 +198,18 @@ public class ReplicasService(
         foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
         {
             var context = CaptureContext(currentDeployments, deploymentInformation, nowUtc,
-                ticksLastCall, maximumTicks, dependencyDemand, _isTurnOnByDefault) with
-                { StreamDemand = streamWork?.GetValueOrDefault(deploymentInformation.Deployment) ?? 0 };
+                environment.HttpTicks, maximumTicks, dependencyDemand, _isTurnOnByDefault);
             if (logger.IsEnabled(LogLevel.Debug))
                 logger.LogTimeLeftWithoutRequestForScale(deploymentInformation.Deployment, TimeSpan.FromTicks(context.EffectiveActivityTicks)
                         + TimeSpan.FromSeconds(context.TimeoutSeconds) - TimeSpan.FromTicks(nowUtc.Ticks));
             int currentScale = deploymentInformation.Replicas;
             evaluations.TryGetValue(deploymentInformation.Deployment, out var evaluation);
-            var combined = StreamScaling.Include(context.Function, evaluation, streamWork);
-            var appliedScale = deploymentInformation.Scale;
-            if (http.TryGetValue(deploymentInformation.Deployment, out var demand))
-            {
-                context = context with
-                {
-                    HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = peers!.Incomplete
-                };
-                var trigger = HttpTrigger(deploymentInformation.NumberParallelRequestPerPod);
-                var config = combined.Function.Scale ?? new ScaleConfig();
-                combined = (combined.Function with { Scale = config with { Triggers = config.Triggers.Append(trigger).ToArray() } },
-                    new ScalerEvaluation((combined.Evaluation?.Triggers ?? []).Append(new ScalerTriggerResult(trigger,
-                        new ScalerResult(ScalerState.Valid, demand.Total, demand.Total > 0), config.Triggers.Count)).ToArray()));
-                appliedScale = combined.Function.Scale;
-            }
-            context = context with { Function = combined.Function };
-            evaluation = combined.Evaluation;
+            (context, evaluation) = environment.Include(context, evaluation);
+            var appliedScale = environment.Http?.ContainsKey(deploymentInformation.Deployment) == true
+                ? context.Function.Scale : deploymentInformation.Scale;
             MetricsScalingDecision? metrics = null;
             if (ScalingDecisionCalculator.NeedsMetrics(context, evaluation))
-                metrics = autoScaler.ComputeDecision(combined.Function, nowUnixSeconds, evaluation!, recordDecision: false);
+                metrics = autoScaler.ComputeDecision(context.Function, nowUnixSeconds, evaluation!, recordDecision: false);
             var decision = ScalingDecisionCalculator.Calculate(context, evaluation, metrics,
                 SourceDiagnostics(deploymentInformation, nowUnixSeconds));
             if (decision.Reasons.Any(r => r.Code == "InfrastructureBlocked"))
@@ -308,12 +286,23 @@ public class ReplicasService(
         }
     }
 
-    internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc)
+    internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc) => CaptureEnvironment(Deployments, nowUtc);
+
+    private ScalingEnvironment CaptureEnvironment(DeploymentsInformations deployments, DateTime nowUtc)
     {
-        var deployments = Deployments;
-        var ticks = deployments.Functions.ToDictionary(f => f.Deployment,
-            f => historyHttpService.GetTicksLastCall(f.Deployment), StringComparer.Ordinal);
-        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture());
+        var peers = deployments.Functions.Any(f => f.Admission?.SelectPod == true)
+            ? admission?.CapturePeers(deployments) : null;
+        var http = peers is null ? null : deployments.Functions.Where(f => f.Admission?.SelectPod == true)
+            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
+        var ticks = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var f in deployments.Functions)
+        {
+            long last = historyHttpService.GetTicksLastCall(f.Deployment);
+            if (http?.TryGetValue(f.Deployment, out var observed) == true)
+                last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.RecentTicks));
+            ticks.Add(f.Deployment, last);
+        }
+        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true);
     }
 
     internal IReadOnlyList<ScalingSourceDiagnostic> SourceDiagnostics(DeploymentInformation function, long now)

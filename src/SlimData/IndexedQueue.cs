@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using SlimData.Commands;
 
 namespace SlimData;
 
@@ -131,7 +132,7 @@ internal sealed class IndexedQueue
         return deadlines.Count - (index < 0 ? ~index : index + 1);
     }
 
-    internal (int Available, int Waiting) Counts(long now, HttpBudget? protectedBudget = null)
+    internal (int Available, int Waiting) Counts(long now, HttpBudget? protectedBudget = null, bool includeProtected = true)
     {
         // Retry delays are inclusive. Account for a wall clock moving backwards
         // without changing the state machine from a local read.
@@ -142,7 +143,7 @@ internal sealed class IndexedQueue
         if (now < _promotedThrough)
             foreach (long i in _ready)
                 if (_items[i].IsWaitingForRetry(now)) { available--; waiting++; }
-        foreach (var item in Expired(now, includeProtected: protectedBudget is null))
+        foreach (var item in Expired(now, includeProtected && protectedBudget is null))
         {
             if (HttpAdmissionStore.PendingReturn(protectedBudget, item.Id)) continue;
             var state = item.GetState(now);
@@ -252,14 +253,16 @@ internal sealed class IndexedQueue
 
     internal static ImmutableDictionary<string, IndexedQueue> Restore(
         ImmutableDictionary<string, ImmutableArray<QueueElement>> queues,
-        ImmutableDictionary<string, ReadOnlyMemory<byte>>? values) =>
+        ImmutableDictionary<string, ReadOnlyMemory<byte>>? values,
+        ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>? tables) =>
         queues.ToImmutableDictionary(p => p.Key, p =>
         {
             var queue = Restore(p.Value);
             if (values is not null && p.Key.StartsWith("Queue:", StringComparison.Ordinal) &&
                 values.TryGetValue(HttpAdmissionStore.Prefix + p.Key["Queue:".Length..], out var bytes))
             {
-                var budget = MemoryPackPayload.Deserialize<HttpBudget>(bytes.Span);
+                var budget = MemoryPackPayload.Deserialize<HttpBudget>(bytes.Span)!;
+                budget.Attach(new SlimDataPayload { Hashsets = tables! }, p.Key["Queue:".Length..]);
                 foreach (var item in queue.Active)
                     if (HttpAdmissionStore.PendingReturn(budget, item.Id)) queue = queue.Protect(item.Id);
             }

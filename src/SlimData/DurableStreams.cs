@@ -252,44 +252,56 @@ public static partial class DurableStreamStore
         return true;
     }
 
-    public static int Running(SlimDataPayload payload, string function, string? replica = null) =>
-        Hash(payload, ActiveAttemptKey).Values.Select(Decode<DurableStreamDelivery>)
-            .Count(item => item is not null && item.Function == function &&
-                item.State is "Running" or "WaitingForCallback" && (replica is null || item.Replica == replica));
+    // A snapshot can serve every queue in a worker pass. Keep one derived
+    // index for its immutable active table, with exactly the table's lifetime.
+    private sealed class StreamOccupancy
+    {
+        internal int Total;
+        internal readonly Dictionary<string, int> Replicas = new(StringComparer.Ordinal);
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        ImmutableDictionary<string, ReadOnlyMemory<byte>>, Dictionary<string, StreamOccupancy>> Occupancy = new();
+
+    public static int Running(SlimDataPayload payload, string function, string? replica = null)
+    {
+        var counts = CountRunning(payload, function, out int total);
+        return replica is null ? total : counts.GetValueOrDefault(replica);
+    }
 
     public static IReadOnlyDictionary<string, int> RunningByReplica(SlimDataPayload payload, string function) =>
         CountRunning(payload, function, out _);
 
-    internal static Dictionary<string, int> CountRunning(SlimDataPayload payload, string function, out int total)
+    internal static IReadOnlyDictionary<string, int> CountRunning(SlimDataPayload payload, string function, out int total)
     {
+        var active = Hash(payload, ActiveAttemptKey);
         total = 0;
-        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var bytes in Hash(payload, ActiveAttemptKey).Values)
+        if (!active.IsEmpty && Occupancy.GetValue(active, static table =>
         {
-            var delivery = Decode<DurableStreamDelivery>(bytes);
-            if (delivery is null || delivery.Function != function || delivery.State is not ("Running" or "WaitingForCallback"))
-                continue;
-            total++;
-            if (delivery.Replica is { } replica) counts[replica] = counts.GetValueOrDefault(replica) + 1;
+            var index = new Dictionary<string, StreamOccupancy>(StringComparer.Ordinal);
+            foreach (var bytes in table.Values)
+            {
+                var item = Decode<DurableStreamDelivery>(bytes);
+                if (item?.State is not ("Running" or "WaitingForCallback")) continue;
+                if (!index.TryGetValue(item.Function, out var group)) index[item.Function] = group = new();
+                group.Total++;
+                if (item.Replica is { } replica)
+                    group.Replicas[replica] = group.Replicas.GetValueOrDefault(replica) + 1;
+            }
+            return index;
+        }).TryGetValue(function, out var running))
+        {
+            total = running.Total;
+            return running.Replicas;
         }
-        return counts;
+        return ImmutableDictionary<string, int>.Empty;
     }
 
     internal static (int Total, int Replica) ReservationRunning(SlimDataPayload payload, string function, string replica, long now)
     {
-        int total = 0, perReplica = 0;
-        foreach (var bytes in Hash(payload, ActiveAttemptKey).Values)
-        {
-            var delivery = Decode<DurableStreamDelivery>(bytes);
-            if (delivery is null || delivery.Function != function || delivery.State is not ("Running" or "WaitingForCallback"))
-                continue;
-            total++;
-            if (delivery.Replica == replica) perReplica++;
-        }
+        var counts = CountRunning(payload, function, out int total);
         var queue = payload.Queue("Queue:" + function);
-        total += queue.Running(now);
-        perReplica += queue.Running(now, replica);
-        return (total, perReplica);
+        return (total + queue.Running(now), counts.GetValueOrDefault(replica) + queue.Running(now, replica));
     }
 
     public static (int Available, int PerReplica)? QueueCapacity(SlimDataPayload payload, string function, long now)

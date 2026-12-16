@@ -13,6 +13,8 @@ using SlimFaas.Workers;
 using System.Globalization;
 namespace SlimFaas;
 
+internal enum DispatchKind { Ordinary, Filtered, Strict }
+
 internal sealed record TrackedHttpRequest(
     long Generation,
     string FunctionName,
@@ -24,11 +26,10 @@ internal sealed record TrackedHttpRequest(
     Stream? OffloadedStream,
     CancellationTokenSource Cancellation,
     IReadOnlySet<int> HttpStatusRetries,
-    string? StrictToken = null,
-    string? DispatchToken = null)
+    string? DispatchToken = null,
+    DispatchKind Kind = DispatchKind.Ordinary)
 {
     internal volatile bool OwnershipCancelled;
-    internal bool PreserveOnDemotion { get; init; }
 }
 
 internal readonly record struct CompletedHttpRequest(
@@ -195,11 +196,10 @@ public class SlimQueuesWorker(
                 {
                     queueState = await slimFaasQueue
                         .GetDispatchStateAsync(functionName)
-                        .ConfigureAwait(false);
+                        .WaitAsync(stoppingToken).ConfigureAwait(false);
                 }
                 stoppingToken.ThrowIfCancellationRequested();
                 if (leadership is { } original && !admission!.IsLeader(original)) return;
-                if (function.Admission?.SelectPod == true) admission?.UpdateQueue(functionName, queueState);
                 CompleteAwaiting202(functionName, awaiting202, queueState.RunningReservations);
 
                 int locallyReserved = 0;
@@ -224,7 +224,7 @@ public class SlimQueuesWorker(
                 int maximumParallelism = Math.Min(
                     function.NumberParallelRequest,
                     readyPods * function.NumberParallelRequestPerPod);
-                int inFlight = deadLetters?.IsManaged(functionName) == true || UsesAdmission(function) ? Math.Max(active.Count, queueState.Running) : active.Count;
+                int inFlight = Math.Max(active.Count, queueState.Running);
                 int availableSlots = Math.Max(0, maximumParallelism - inFlight);
                 UpdateLastCallIfWorkRemains(
                     function.Replicas,
@@ -322,18 +322,16 @@ public class SlimQueuesWorker(
         string functionName = function.Deployment;
         var proxy = new Proxy(replicasService, functionName);
         leadership ??= admission?.CaptureLeadership();
-        // Publish the committed reservation before a body pull or another
-        // function can suspend this worker until after the next scaling pass.
-        if (function.Admission?.SelectPod == true) admission?.Reserved(functionName, messages.Count);
-        var (preparedMessages, offloaded, abort) = await PrepareMessagesAsync(
+        var (preparedMessages, abort) = await PrepareMessagesAsync(
             functionName,
             function.Admission?.Strict == true,
             messages,
             active,
             stoppingToken).ConfigureAwait(false);
-        // An offloaded body delays every member of its batch, including inline requests.
         bool selectPod = UsesAdmission(function);
-        bool delayedBatch = !selectPod && admission is not null && offloaded;
+        // Keep service-URL routing when configured. An addressable reservation
+        // is always pinned, so a failed lookup cannot spill onto another pod.
+        bool pin = selectPod || admission?.RoutesToPod == true;
         for (var index = 0; index < preparedMessages.Length; index++)
         {
             if (stoppingToken.IsCancellationRequested)
@@ -369,14 +367,13 @@ public class SlimQueuesWorker(
                 ? message.ReservedIp
                 : index < reservedIps.Count ? reservedIps[index] : string.Empty;
             string? pinned = null;
-            if (selectPod || delayedBatch && message.ProducerToken is not null)
+            if (admission is not null && message.ProducerToken is not null)
             {
-                bool current = admission!.OwnsAttempt(functionName, message);
-                if (current && selectPod) pinned = admission!.AsyncAddress(function, reservedIp);
-                if (!current || selectPod && pinned is null)
+                if (pin) pinned = admission.AsyncAddress(function, reservedIp);
+                if (pin && pinned is null || !admission.OwnsAttempt(functionName, message))
                 {
-                    await ReturnBatchAsync(functionName, [prepared], stoppingToken).ConfigureAwait(false);
-                    continue;
+                    await ReturnBatchAsync(functionName, preparedMessages[index..], stoppingToken).ConfigureAwait(false);
+                    return;
                 }
             }
             var configuration = new SlimFaasDefaultConfiguration
@@ -433,10 +430,8 @@ public class SlimQueuesWorker(
                 offloadedStream,
                 requestCancellation,
                 function.Configuration.DefaultAsync.HttpStatusRetries.ToHashSet(),
-                function.Admission?.Strict == true ? message.ProducerToken : null, message.ProducerToken)
-            {
-                PreserveOnDemotion = selectPod && message.ProducerToken is not null
-            };
+                message.ProducerToken, function.Admission?.Strict == true ? DispatchKind.Strict :
+                    selectPod ? DispatchKind.Filtered : DispatchKind.Ordinary);
             active[message.Id] = tracked;
             _ = ObserveCompletionAsync(responseTask, tracked);
         }
@@ -486,7 +481,7 @@ public class SlimQueuesWorker(
         }
     }
 
-    private async Task<(PreparedHttpMessage?[] Items, bool Offloaded, bool Abort)> PrepareMessagesAsync(
+    private async Task<(PreparedHttpMessage?[] Items, bool Abort)> PrepareMessagesAsync(
         string functionName,
         bool strict,
         IList<QueueData> messages,
@@ -506,7 +501,10 @@ public class SlimQueuesWorker(
                 // instead of overwriting the owner or starting a parallel send.
                 if (message.TryNumber > owned.TryNumber)
                 {
-                    if (strict || owned.StrictToken is not null) await admission!.ReturnUnsentAsync(functionName, message, CancellationToken.None);
+                    // An undispatched retry with a proof can be returned now.
+                    // Only legacy queues without transaction tokens need local handoff.
+                    if (admission is not null && message.ProducerToken is not null)
+                        await admission.ReturnUnsentAsync(functionName, message, CancellationToken.None);
                     else GetOrAdd(_supersedingReservations, functionName)[message.Id] = message;
                 }
                 logger.LogAsyncDeliveryStage("reservation-already-locally-owned", functionName, message.Id,
@@ -533,7 +531,7 @@ public class SlimQueuesWorker(
         }
 
         if (offloadedIndexes.Count == 0 || abort)
-            return (prepared, offloadedIndexes.Count > 0, abort);
+            return (prepared, abort);
 
         try
         {
@@ -563,24 +561,15 @@ public class SlimQueuesWorker(
                         Volatile.Write(ref abort, true);
                 }).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            await ReturnBatchAsync(functionName, prepared, cancellationToken);
-            throw;
-        }
         catch
         {
-            foreach (PreparedHttpMessage message in prepared.OfType<PreparedHttpMessage>())
-            {
-                if (message.OffloadedStream is not null)
-                    await message.OffloadedStream.DisposeAsync().ConfigureAwait(false);
-            }
+            await ReturnBatchAsync(functionName, prepared, cancellationToken);
             throw;
         }
 
         // Preparation may complete out of order, but dispatch below consumes this indexed
         // array in the original dequeue order and therefore preserves FIFO delivery order.
-        return (prepared, true, abort);
+        return (prepared, abort);
     }
 
     private async Task<Stream?> OpenOffloadedBodyAsync(
@@ -686,14 +675,6 @@ public class SlimQueuesWorker(
             while (_completedRequests.TryPeek(out CompletedHttpRequest completed))
             {
                 TrackedHttpRequest request = completed.Request;
-                if (admission is not null && request.DispatchToken is not null &&
-                    _supersedingReservations.TryGetValue(request.FunctionName, out var superseding) &&
-                    superseding.TryGetValue(request.Id, out var newer))
-                {
-                    // The older proof cannot settle this locally held, undispatched retry.
-                    await admission.ReturnUnsentAsync(request.FunctionName, newer, shutdown);
-                    superseding.Remove(request.Id);
-                }
                 if (completed.Error is HttpPreparationException { Expired: true } && request.DispatchToken is { } token)
                 {
                     if (callbacks.Count != 0) break;
@@ -705,7 +686,7 @@ public class SlimQueuesWorker(
                     RecordCompletion(request.FunctionName, request.TargetIp, request.ActivityId);
                     continue;
                 }
-                if (admission is not null && (request.StrictToken ?? request.DispatchToken) is not null)
+                if (admission is not null && request.DispatchToken is not null)
                 {
                     if (callbacks.Count != 0) break;
                     // One reader. Leave the prefix intact until persistence succeeds.
@@ -713,13 +694,13 @@ public class SlimQueuesWorker(
                     foreach (var next in _completedRequests)
                     {
                         var owner = next.Request;
-                        if (pending.Count == 128 || (owner.StrictToken ?? owner.DispatchToken) is null ||
+                        if (pending.Count == 128 || owner.DispatchToken is null ||
                             owner.FunctionName != request.FunctionName ||
                             _supersedingReservations.GetValueOrDefault(owner.FunctionName)?.ContainsKey(owner.Id) == true ||
                             next.Error is HttpPreparationException { Expired: true })
                             break;
                         pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
-                            owner.StrictToken ?? owner.DispatchToken, next.Source, worker: owner.StrictToken is null, shutdown: shutdown));
+                            owner.DispatchToken, next.Source, worker: owner.Kind != DispatchKind.Strict, shutdown: shutdown));
                     }
                     foreach (var result in await Task.WhenAll(pending).WaitAsync(shutdown))
                     {
@@ -733,7 +714,7 @@ public class SlimQueuesWorker(
                         else
                         {
                             RecordCompletion(owner.FunctionName, owner.TargetIp, owner.ActivityId);
-                            if (result.ElementId == owner.Id && deadLetters?.IsManaged(owner.FunctionName) != true &&
+                            if (result.ElementId == owner.Id &&
                                 owner.CustomRequest.OffloadedFileId is { Length: > 0 } fileId)
                                 terminalOffloads.Add(fileId);
                         }
@@ -1033,18 +1014,6 @@ public class SlimQueuesWorker(
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
         Dictionary<string, List<Awaiting202Request>> awaiting202Requests, CancellationToken shutdown = default)
     {
-        if (admission is not null && _supersedingReservations.Count > 0)
-        {
-            // These newer pops never entered transport. Their own proofs remain
-            // valid after demotion, independently of the older active sends.
-            // Demotion leaves the hosted settlement retry alive. Only host stop has a cutoff.
-            try
-            {
-                await Task.WhenAll(_supersedingReservations.SelectMany(pair => pair.Value.Values.Select(
-                    item => admission.ReturnUnsentAsync(pair.Key, item, shutdown)))).ConfigureAwait(false);
-            }
-            catch (Exception exception) { logger.LogGlobalErrorInSlimFaasWorker(exception); }
-        }
         _supersedingReservations.Clear();
         if (processingRequests.Values.All(active => active.Count == 0) &&
             awaiting202Requests.Values.All(pending => pending.Count == 0))
@@ -1059,7 +1028,7 @@ public class SlimQueuesWorker(
             {
                 // A proof-bound response can still be forwarded after failover.
                 // Keep observing the backend until its own HTTP deadline.
-                if (request.StrictToken is not null || request.PreserveOnDemotion) continue;
+                if (request.Kind != DispatchKind.Ordinary) continue;
                 logger.LogAsyncDeliveryStage("ownership-cancel-request", request.FunctionName, request.Id,
                     request.TryNumber, request.Generation, request.TargetIp, null);
                 try

@@ -1,4 +1,7 @@
+using System.Collections.Immutable;
+using System.Text;
 using MemoryPack;
+using Table = System.Collections.Immutable.ImmutableDictionary<string, System.ReadOnlyMemory<byte>>;
 using SlimData.Commands;
 
 namespace SlimData;
@@ -49,26 +52,98 @@ internal sealed partial class HttpBudget
     public bool Batched { get; set; }
     public long LastGrantTicks { get; set; }
     public PodBudget[] Pods { get; set; } = [];
-    public List<HttpSlot> Slots { get; set; } = [];
-    [MemoryPackIgnore]
-    internal int ExpiryVisits { get; set; }
+    // Keep the original eight MemoryPack positions. Old snapshots stored
+    // async transports and callback proofs here too. Split them on first write.
+    public List<HttpSlot> Grants { get; set; } = [];
+    public Dictionary<string, string> LegacyContracts { get; set; } = new(StringComparer.Ordinal);
 
-    // Keep proof requirements separate from the current attempt contract.
-    // Reuse the persisted replay marker after ambiguous callback timeouts.
+    [MemoryPackIgnore] internal Table Contracts { get; private set; } = Table.Empty;
+    [MemoryPackIgnore] internal Table Transports { get; private set; } = Table.Empty;
+    [MemoryPackIgnore] internal int ExpiryVisits { get; set; }
+    [MemoryPackIgnore] internal int Decoded { get; set; } = -1;
+    [MemoryPackIgnore] internal int Written { get; private set; }
+
+    internal static string ContractKey(string function) => HttpAdmissionStore.Prefix + "proof:" + function;
+    internal static string TransportKey(string function) => HttpAdmissionStore.Prefix + "send:" + function;
+
+    internal void Attach(SlimDataPayload payload, string function)
+    {
+        Contracts = payload.Hashsets?.GetValueOrDefault(ContractKey(function)) ?? Table.Empty;
+        Transports = payload.Hashsets?.GetValueOrDefault(TransportKey(function)) ?? Table.Empty;
+        foreach (var (id, value) in LegacyContracts) SetContract(id, value);
+        LegacyContracts.Clear();
+        if (Grants.Exists(s => s.Owner.Length == 0))
+        {
+            foreach (var slot in Grants)
+                if (slot.Owner.Length == 0) SetTransport(slot);
+            Grants.RemoveAll(s => s.Owner.Length == 0);
+        }
+    }
+
+    // Only capacity and inventory reads need the complete set of charges.
+    // Settlements touch the original attempt and its exact transport by proof.
+    private HttpSlot[]? _charges;
+    [MemoryPackIgnore] internal IEnumerable<HttpSlot> Slots => Transports.IsEmpty ? Grants :
+        Grants.Concat(LazyInitializer.EnsureInitialized(ref _charges, () => Transports.Values.Select(
+            static bytes => MemoryPackPayload.Deserialize<HttpSlot>(bytes.Span)!).ToArray()));
+
+    internal void SetTransport(HttpSlot slot)
+    {
+        var encoded = MemoryPackPayload.Serialize(slot);
+        Written += encoded.Length;
+        Transports = Transports.SetItem(slot.Id, encoded);
+        _charges = null;
+    }
+
+    internal void RemoveTransport(string proof)
+    {
+        Transports = Transports.Remove(proof);
+        _charges = null;
+    }
+
+    internal HttpSlot? Transport(string? proof)
+    {
+        if (proof is null || !Transports.TryGetValue(proof, out var value)) return null;
+        if (Decoded >= 0) Decoded++;
+        return MemoryPackPayload.Deserialize<HttpSlot>(value.Span);
+    }
+
+    internal string? Contract(string id)
+    {
+        if (!Contracts.TryGetValue(id, out var value)) return null;
+        if (Decoded >= 0) Decoded++;
+        return Encoding.UTF8.GetString(value.Span);
+    }
+
+    internal void SetContract(string id, string? value)
+    {
+        if (value is null) Contracts = Contracts.Remove(id);
+        else
+        {
+            var encoded = Encoding.UTF8.GetBytes(value);
+            Contracts = Contracts.SetItem(id, encoded);
+            Written += encoded.Length;
+        }
+    }
+
     private const string ReplayKey = "\0replayed:";
-    internal void RequireProof(string id) => Awaiting[ReplayKey + id] = "";
-    internal bool RequiresProof(string id) => Awaiting.ContainsKey(ReplayKey + id);
-    internal bool ForgetReplay(string id) => Awaiting.Remove(ReplayKey + id);
+    internal void RequireProof(string id) => SetContract(ReplayKey + id, "");
+    internal bool RequiresProof(string id) => Contracts.ContainsKey(ReplayKey + id);
+    internal bool ForgetReplay(string id)
+    {
+        if (!RequiresProof(id)) return false;
+        SetContract(ReplayKey + id, null);
+        return true;
+    }
 
     internal bool RetireAttempt(string id, bool retry)
     {
-        bool changed = Awaiting.Remove(id, out var contract);
-        if (!retry) return ForgetReplay(id) || changed;
-        // A timed-out strict callback can still arrive after an ordinary pop.
-        if (changed && !HttpAdmissionStore.IsFiltered(contract!)) RequireProof(id);
-        return changed;
+        string? contract = Contract(id);
+        if (contract is not null) SetContract(id, null);
+        if (!retry) return ForgetReplay(id) || contract is not null;
+        if (contract is not null && !HttpAdmissionStore.IsFiltered(contract)) RequireProof(id);
+        return contract is not null;
     }
-    public Dictionary<string, string> Awaiting { get; set; } = new(StringComparer.Ordinal);
 }
 
 // Running attempts count through the queue. An unresolved HTTP exchange takes over
@@ -76,9 +151,13 @@ internal sealed partial class HttpBudget
 internal static class HttpAdmissionStore
 {
     internal const string Prefix = "\0http-admission:";
-    internal static HttpBudget? Read(SlimDataPayload payload, string function) =>
-        payload.KeyValues.TryGetValue(Prefix + function, out var value)
-            ? MemoryPackPayload.Deserialize<HttpBudget>(value.Span) : null;
+    internal static HttpBudget? Read(SlimDataPayload payload, string function)
+    {
+        if (!payload.KeyValues.TryGetValue(Prefix + function, out var value)) return null;
+        var budget = MemoryPackPayload.Deserialize<HttpBudget>(value.Span)!;
+        budget.Attach(payload, function);
+        return budget;
+    }
 
     internal static void Validate(HttpAdmissionMutation m)
     {
@@ -125,28 +204,26 @@ internal static class HttpAdmissionStore
     internal static int ApplyRun(SlimDataBatchOperation[] operations, int start,
         SlimDataBatchOperationResult[] results, SlimDataState state, out int expiryVisits)
     {
+        return ApplyRun(operations, start, results, state, out expiryVisits, out _, out _);
+    }
+
+    internal static int ApplyRun(SlimDataBatchOperation[] operations, int start,
+        SlimDataBatchOperationResult[] results, SlimDataState state, out int expiryVisits, out int decoded, out int written)
+    {
         var staged = state.Fork();
         var first = operations[start];
         var mutation = MemoryPackPayload.Deserialize<HttpAdmissionMutation>(first.Value)!;
         string function = mutation.Function;
         var budget = Read(staged.CapturePayload(), function) ?? new();
+        budget.Decoded = 0;
         int family = Family(mutation.Action, budget.Batched);
-        // Completion runs only settle existing transports. Keep their indexes
-        // stable and compact released slots once, preserving the original order.
-        Dictionary<string, int>? transports = null;
-        if (family == 1 && start + 1 < operations.Length && budget.Slots.Count > 0)
-        {
-            transports = new(StringComparer.Ordinal);
-            for (int j = 0; j < budget.Slots.Count; j++)
-                if (budget.Slots[j] is { Owner.Length: 0, Id.Length: > 0 } slot) transports.Add(slot.Id, j);
-        }
         int i = start;
         bool changed = false;
         while (true)
         {
             var op = operations[i];
             var result = new SlimDataBatchOperationResult { Kind = op.Kind, RequestId = op.RequestId };
-            ApplyCore(mutation, staged, budget, op.NowTicks, result, transports);
+            ApplyCore(mutation, staged, budget, op.NowTicks, result);
             results[i++] = result;
             changed |= result.Applied;
             if (family == 0 || i == operations.Length || operations[i].Kind != first.Kind ||
@@ -154,12 +231,13 @@ internal static class HttpAdmissionStore
             mutation = MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operations[i].Value)!;
             if (mutation.Function != function || Family(mutation.Action, budget.Batched) != family) break;
         }
+        written = 0;
         if (changed)
         {
-            if (transports is not null) budget.Slots.RemoveAll(s => s.Owner.Length == 0 && s.Id.Length == 0);
-            Save(staged, function, budget);
+            written = Save(staged, function, budget);
             state.Replace(staged.Capture());
         }
+        decoded = budget.Decoded;
         expiryVisits = budget.ExpiryVisits;
         return i;
     }
@@ -174,20 +252,32 @@ internal static class HttpAdmissionStore
     internal static void ReclaimIdle(SlimDataState state, string function)
     {
         var budget = Read(state.CapturePayload(), function);
-        if (budget is not null && budget.Slots.RemoveAll(s => s.Id.Length == 0) > 0)
+        if (budget is not null && budget.Grants.RemoveAll(s => s.Id.Length == 0) > 0)
             Save(state, function, budget);
     }
 
-    internal static void Save(SlimDataState state, string function, HttpBudget budget)
+    internal static int Save(SlimDataState state, string function, HttpBudget budget)
     {
         string key = Prefix + function;
-        state.KeyValues = budget.Maximum == 0 && budget.Slots.Count == 0 && budget.Awaiting.Count == 0
-            ? state.KeyValues.Remove(key)
-            : state.KeyValues.SetItem(key, MemoryPackPayload.Serialize(budget));
+        var tables = state.Hashsets;
+        tables = Update(tables, HttpBudget.ContractKey(function), budget.Contracts);
+        tables = Update(tables, HttpBudget.TransportKey(function), budget.Transports);
+        if (tables != state.Hashsets) state.Hashsets = tables;
+        if (budget.Maximum == 0 && budget.Grants.Count == 0 && budget.Contracts.IsEmpty && budget.Transports.IsEmpty)
+        {
+            state.KeyValues = state.KeyValues.Remove(key);
+            return budget.Written;
+        }
+        var encoded = MemoryPackPayload.Serialize(budget);
+        state.KeyValues = state.KeyValues.SetItem(key, encoded);
+        return budget.Written + encoded.Length;
+
+        static ImmutableDictionary<string, Table> Update(ImmutableDictionary<string, Table> map, string name, Table rows) =>
+            rows.IsEmpty ? map.Remove(name) : map.SetItem(name, rows);
     }
 
     private static void ApplyCore(HttpAdmissionMutation m, SlimDataState state, HttpBudget budget,
-        long now, SlimDataBatchOperationResult result, Dictionary<string, int>? transports = null)
+        long now, SlimDataBatchOperationResult result)
     {
         result.Applied = false;
         if (state.ApplyingTerm != 0 && m.Term != state.ApplyingTerm &&
@@ -205,8 +295,12 @@ internal static class HttpAdmissionStore
                 budget.Pods = m.Pods;
                 // Outstanding dispatches survive policy changes. Only confirmed retirement
                 // of their actual incarnation permits reclamation without a completion.
-                budget.Slots.RemoveAll(s => s.Id.Length == 0 ||
-                    m.Retired.Contains(s.Incarnation) && s.Predates(m.ValidUntilTicks, budget.LastGrantTicks));
+                bool Retired(HttpSlot s) => m.Retired.Contains(s.Incarnation) &&
+                    s.Predates(m.ValidUntilTicks, budget.LastGrantTicks);
+                if (m.Retired.Length > 0)
+                    foreach (var charge in budget.Slots)
+                        if (charge.Owner.Length == 0 && Retired(charge)) budget.RemoveTransport(charge.Id);
+                budget.Grants.RemoveAll(s => s.Id.Length == 0 || Retired(s));
                 break;
             case HttpAdmissionAction.DequeueFiltered:
                 if (budget.Maximum > 0 || now >= m.ValidUntilTicks || m.Pods is not [var selected] ||
@@ -230,7 +324,7 @@ internal static class HttpAdmissionStore
                 if (available == 0) return;
                 if (asyncPath)
                 {
-                    budget.Slots.RemoveAll(s => s.Id.Length == 0);
+                    budget.Grants.RemoveAll(s => s.Id.Length == 0);
                     Dequeue(m, state, budget, now, result, pod, Math.Min(available, m.Count), strict: true);
                 }
                 else
@@ -242,70 +336,61 @@ internal static class HttpAdmissionStore
                 break;
             case HttpAdmissionAction.Release:
             case HttpAdmissionAction.Uncertain:
-                int index = budget.Slots.FindIndex(s => s.Owner == m.Owner && s.Id == m.Id);
+                int index = budget.Grants.FindIndex(s => s.Owner == m.Owner && s.Id == m.Id);
                 if (index < 0) return;
-                var slot = budget.Slots[index];
+                var slot = budget.Grants[index];
                 if (m.Action == HttpAdmissionAction.Uncertain)
-                    budget.Slots[index] = slot with { Uncertain = true };
+                    budget.Grants[index] = slot with { Uncertain = true };
                 else if (budget.Batched && m.Revision == budget.Revision && m.Term == budget.Term)
                 {
-                    budget.Slots[index] = slot with { Id = "", Uncertain = false };
+                    budget.Grants[index] = slot with { Id = "", Uncertain = false };
                     budget.LastGrantTicks = now;
                 }
                 else
-                    budget.Slots.RemoveAt(index);
+                    budget.Grants.RemoveAt(index);
                 break;
             case HttpAdmissionAction.WorkerResponse:
-                if (!Complete(m, budget, state, now, result, transports)) return;
+                if (!Complete(m, budget, state, now, result)) return;
                 break;
             case HttpAdmissionAction.ExpireCallback:
                 string key = "Queue:" + m.Function;
                 var expired = state.Queue(key);
                 if (DeadLetterStateMachine.IsManaged(state, key) ||
                     expired.Find(m.Id) is not { } terminal || !terminal.IsTimeout(now) || !terminal.IsFinished(now) ||
-                    m.ProofHash is null || budget.Awaiting.GetValueOrDefault(m.Id) != m.ProofHash ||
-                    PendingReturn(budget, m.Id) || !MatchesProof(m.Function, terminal, m.ProofHash)) return;
+                    m.ProofHash is null || m.ProofHash != ExpiryProof(m.Function, terminal, budget)) return;
                 state.SetQueue(key, expired.Remove(m.Id));
-                budget.Awaiting.Remove(m.Id);
+                budget.SetContract(m.Id, null);
                 budget.ForgetReplay(m.Id);
                 result.ElementId = m.Id;
                 break;
             case HttpAdmissionAction.ReturnUnsent:
             case HttpAdmissionAction.Callback:
             case HttpAdmissionAction.Response:
-                int attempt = m.ProofHash is null ? -1 : TransportIndex(budget, transports, m.ProofHash);
-                if (m.Action == HttpAdmissionAction.ReturnUnsent && attempt >= 0 && budget.Slots[attempt].Uncertain) return;
-                bool completed = Complete(m, budget, state, now, result, transports);
+                var attempt = m.Action == HttpAdmissionAction.Callback ? null : budget.Transport(m.ProofHash);
+                if (m.Action == HttpAdmissionAction.ReturnUnsent && attempt is { Uncertain: true }) return;
+                bool completed = Complete(m, budget, state, now, result);
                 if (m.Action != HttpAdmissionAction.Callback && m.ProofHash is not null)
                 {
                     // A late response settles the transport, but an open strict attempt
                     // must never become eligible for an ID-only legacy callback.
                     bool late = !completed && m.Action == HttpAdmissionAction.Response &&
-                        budget.Awaiting.GetValueOrDefault(m.Id) == Pending + m.ProofHash;
+                        budget.Contract(m.Id) == Pending + m.ProofHash;
                     if (late)
                     {
                         var open = state.Queue("Queue:" + m.Function).Find(m.Id);
                         if (IsOpen(open, m.Function, m.ProofHash))
                         {
-                            budget.Awaiting[m.Id] = Settled + m.ProofHash;
+                            budget.SetContract(m.Id, Settled + m.ProofHash);
                             string queueKey = "Queue:" + m.Function;
                             state.SetQueue(queueKey, state.Queue(queueKey).Release(open!));
                         }
-                        else budget.Awaiting.Remove(m.Id);
+                        else budget.SetContract(m.Id, null);
                     }
-                    if (attempt >= 0)
+                    if (attempt is not null)
                     {
-                        // An old owner's late response may settle its own slot,
-                        // but cannot complete a later attempt of the same job.
                         if (m.Source is "Transport" or "DeliveryTimeout")
-                            budget.Slots[attempt] = budget.Slots[attempt] with { Uncertain = true, CountFromTicks = now };
-                        else if (transports is null)
-                            budget.Slots.RemoveAt(attempt);
-                        else
-                        {
-                            transports.Remove(m.ProofHash);
-                            budget.Slots[attempt] = budget.Slots[attempt] with { Id = "" };
-                        }
+                            budget.SetTransport(attempt with { Uncertain = true, CountFromTicks = now });
+                        else budget.RemoveTransport(attempt.Id);
                     }
                     else if (!completed && !late) return;
                 }
@@ -335,9 +420,9 @@ internal static class HttpAdmissionStore
             string proof = StreamPublication.HashText(StreamPublication.Token(m.Function, item.Id, item.TryNumber, m.Id));
             // The pop and its return protection must commit together, even
             // when the policy doesn't charge a strict transport slot.
-            budget.Awaiting[item.Id] = (strict ? Pending : Filtered) + proof;
+            budget.SetContract(item.Id, (strict ? Pending : Filtered) + proof);
             if (strict)
-                budget.Slots.Add(new("", pod.Incarnation, pod.Target, proof,
+                budget.SetTransport(new("", pod.Incarnation, pod.Target, proof,
                     CountFromTicks: item.LastRetryTimeTicks + item.HttpTimeoutTicks));
         }
         state.SetQueue(key, queue);
@@ -346,24 +431,24 @@ internal static class HttpAdmissionStore
     private static void Acquire(HttpBudget budget, PodBudget pod, HttpAdmissionMutation m, int available, long now)
     {
         var slot = new HttpSlot(m.Owner, pod.Incarnation, pod.Target, m.Id, CountFromTicks: now);
-        int index = budget.Slots.FindIndex(s => s.Id.Length == 0 && s.Owner == m.Owner && s.Incarnation == pod.Incarnation);
+        int index = budget.Grants.FindIndex(s => s.Id.Length == 0 && s.Owner == m.Owner && s.Incarnation == pod.Incarnation);
         if (index >= 0)
         {
-            budget.Slots[index] = slot;
+            budget.Grants[index] = slot;
             return;
         }
         // Revoke unused grants before redistributing them. Each use must pass a
         // new committed validation, so an old owner cannot spend a revoked grant.
-        int idle = budget.Slots.Count(s => s.Id.Length == 0);
+        int idle = budget.Grants.Count(s => s.Id.Length == 0);
         if (idle >= available)
         {
-            budget.Slots.RemoveAll(s => s.Id.Length == 0);
+            budget.Grants.RemoveAll(s => s.Id.Length == 0);
             idle = 0;
         }
-        budget.Slots.Add(slot);
+        budget.Grants.Add(slot);
         if (budget.Batched)
             for (int i = 1; i < Math.Min(4, available - idle); i++)
-                budget.Slots.Add(slot with { Id = "" });
+                budget.Grants.Add(slot with { Id = "" });
     }
 
     private static bool IsOpen(QueueElement? item, string function, string proof) =>
@@ -379,7 +464,7 @@ internal static class HttpAdmissionStore
     // capacity but cannot prove a POST was sent. A late outcome closes the return
     // window without making an expired attempt eligible for a legacy callback.
     internal static bool PendingReturn(HttpBudget? budget, string id) =>
-        budget?.Awaiting.TryGetValue(id, out var contract) == true &&
+        budget?.Contract(id) is { } contract &&
         (contract.StartsWith(Pending, StringComparison.Ordinal) || contract.StartsWith(Filtered, StringComparison.Ordinal));
 
     // The operator sees an opaque version, never a producer token. This view
@@ -395,10 +480,10 @@ internal static class HttpAdmissionStore
     {
         if (!PendingReturn(budget, id) || CaptureEnabled(payload, function) ||
             payload.Queue("Queue:" + function).Find(id) is not { } item || !item.IsTimeout(now)) return null;
-        string contract = budget!.Awaiting[id];
+        string contract = budget!.Contract(id)!;
         string proof = Proof(function, item);
         return version == ReplayVersion(contract) && (contract == Pending + proof || contract == Filtered + proof) &&
-            TransportIndex(budget, null, proof) < 0 ? item : null;
+            !budget.Transports.ContainsKey(proof) ? item : null;
     }
 
     private static bool Replay(HttpAdmissionMutation m, SlimDataState state, HttpBudget budget, long now)
@@ -416,18 +501,19 @@ internal static class HttpAdmissionStore
 
     private static void RestoreAttempt(SlimDataState state, string key, IndexedQueue queue, QueueElement item, HttpBudget budget)
     {
-        budget.Awaiting.Remove(item.Id);
+        budget.SetContract(item.Id, null);
         state.SetQueue(key, queue.Set(item.WithAttempts(item.RetryQueueElements.RemoveAt(item.NumberOfTries() - 1))));
     }
 
-    private static int TransportIndex(HttpBudget budget, Dictionary<string, int>? transports, string proof) =>
-        transports?.GetValueOrDefault(proof, -1) ??
-        budget.Slots.FindIndex(s => s.Owner.Length == 0 && s.Id == proof);
-
-    internal static bool MatchesProof(string function, QueueElement item, string contract)
+    // A replacement may have only the durable marker if its worker vanished
+    // before recording the 202. Bind cleanup to that exact queue transaction.
+    internal static string? ExpiryProof(string function, QueueElement item, HttpBudget budget)
     {
+        var contract = budget.Contract(item.Id);
+        if (contract is null) return budget.RequiresProof(item.Id) ? Proof(function, item) : null;
+        if (contract.StartsWith(Pending, StringComparison.Ordinal) || IsFiltered(contract)) return null;
         string proof = Proof(function, item);
-        return contract == proof || contract == Settled + proof;
+        return contract == proof || contract == Settled + proof ? contract : null;
     }
 
     internal static string Proof(string function, QueueElement item) =>
@@ -446,82 +532,92 @@ internal static class HttpAdmissionStore
     }
 
     private static bool Complete(HttpAdmissionMutation m, HttpBudget budget, SlimDataState state, long now,
-        SlimDataBatchOperationResult result, Dictionary<string, int>? transports)
+        SlimDataBatchOperationResult result)
     {
         string key = "Queue:" + m.Function;
         var queue = state.Queue(key);
         var item = queue.Find(m.Id);
         if (item is null)
             return m.Action == HttpAdmissionAction.Callback && m.Source == "LegacyCallback";
-        if (item.NumberOfTries() > 0 && item.RetryQueueElements[^1].EndTimeStamp == 0)
+        if (item.NumberOfTries() == 0 || item.RetryQueueElements[^1].EndTimeStamp != 0) return false;
+
+        string expected = Proof(m.Function, item);
+        var phase = Phase(budget, item.Id, expected);
+        if (!Accepts(m, item, phase, expected, budget.RequiresProof(item.Id), now)) return false;
+        if (m.Action == HttpAdmissionAction.ReturnUnsent)
         {
-            string expected = Proof(m.Function, item);
-            string? contract = budget.Awaiting.GetValueOrDefault(m.Id);
-            bool awaitingCallback = contract == expected;
-            if (contract == Settled + expected) return false;
-            bool pending = contract == Pending + expected || TransportIndex(budget, transports, expected) >= 0;
-            bool running = item.IsRunning(now);
-            // Older snapshots can contain the previous strict 202 proof on a
-            // running legacy retry. Preserve its protection on the next write.
-            bool superseded = contract is not null && !awaitingCallback && !pending && !IsFiltered(contract);
-            if (m.Action == HttpAdmissionAction.Callback)
-            {
-                // A late legacy success may still settle the original attempt until it is replaced.
-                // Strict proofs remain binding even after the annotation is removed.
-                if (pending || contract == Filtered + expected || (awaitingCallback && !running) ||
-                    m.ProofHash is null && (superseded || budget.RequiresProof(item.Id) || awaitingCallback && item.NumberOfTries() != 1) ||
-                    m.ProofHash is not null && m.ProofHash != expected) return false;
-                // Legacy attempts have neither a pending proof nor a strict 202.
-                if (awaitingCallback) result.ElementId = item.Id;
-            }
-            else if (m.Action == HttpAdmissionAction.WorkerResponse)
-            {
-                // Internal Local and Default acknowledgements must name the exact pop.
-                if (pending || awaitingCallback || m.ProofHash != expected) return false;
-            }
-            else if (awaitingCallback || m.ProofHash != expected ||
-                (!running && m.Action != HttpAdmissionAction.ReturnUnsent)) return false;
-
-            if (m.Action == HttpAdmissionAction.ReturnUnsent)
-            {
-                // Metric-filtered Local and Default pops carry a transaction proof but no strict slot.
-                if (!pending && DeadLetterStateMachine.IsAwaitingCallback(state, m.Function, m.Id)) return false;
-                if (superseded) budget.RequireProof(item.Id);
-                RestoreAttempt(state, key, queue, item, budget);
-                return true;
-            }
-
-            if (m.Action == HttpAdmissionAction.Response && !pending) return false;
-            if (superseded) budget.RequireProof(item.Id);
-            bool awaiting = m.Status == 202;
-            // The validated ordinary pop supersedes any older strict callback proof.
-            // Transport slots are settled separately, by their own proof.
-            if (awaiting) state.SetQueue(key, queue.Release(item));
-            if (awaiting && (m.Action != HttpAdmissionAction.WorkerResponse || budget.RequiresProof(item.Id)))
-                budget.Awaiting[m.Id] = expected;
-            else budget.Awaiting.Remove(m.Id);
-            if (DeadLetterStateMachine.IsManaged(state, key))
-            {
-                DeadLetterStateMachine.Apply(new DeadLetterMutation
-                {
-                    Action = awaiting ? DeadLetterAction.AwaitingCallback : DeadLetterAction.Complete,
-                    Function = m.Function, ElementId = m.Id, HttpStatus = m.Status, Source = m.Action == HttpAdmissionAction.Callback ? "Callback" : m.Source, NowTicks = now
-                }, state, budget);
-            }
-            else if (!awaiting)
-                SlimDataInterpreter.DoListCallbackAsync(new ListCallbackCommand
-                {
-                    Key = key, NowTicks = now, CallbackElements = [new(m.Id, m.Status)]
-                }, state).AsTask().GetAwaiter().GetResult();
-            // A late response can settle an old slot without settling the message.
-            if (state.Queue(key).Find(m.Id) is null)
-            {
-                budget.ForgetReplay(item.Id);
-                if (m.Action is HttpAdmissionAction.Response or HttpAdmissionAction.WorkerResponse)
-                    result.ElementId = item.Id;
-            }
+            if (phase != AttemptPhase.Strict && DeadLetterStateMachine.IsAwaitingCallback(state, m.Function, m.Id))
+                return false;
+            if (phase == AttemptPhase.Superseded) budget.RequireProof(item.Id);
+            RestoreAttempt(state, key, queue, item, budget);
             return true;
         }
-        return false;
+
+        bool awaiting = m.Status == 202;
+        bool callback = m.Action == HttpAdmissionAction.Callback;
+        if (callback && phase == AttemptPhase.Deferred) result.ElementId = item.Id;
+        if (phase == AttemptPhase.Superseded) budget.RequireProof(item.Id);
+        if (awaiting) state.SetQueue(key, queue.Release(item));
+        budget.SetContract(m.Id, awaiting && (m.Action != HttpAdmissionAction.WorkerResponse || budget.RequiresProof(item.Id))
+            ? expected : null);
+        if (DeadLetterStateMachine.IsManaged(state, key))
+            DeadLetterStateMachine.Apply(new DeadLetterMutation
+            {
+                Action = awaiting ? DeadLetterAction.AwaitingCallback : DeadLetterAction.Complete,
+                Function = m.Function, ElementId = m.Id, HttpStatus = m.Status,
+                Source = callback ? "Callback" : m.Source, NowTicks = now
+            }, state, budget);
+        else if (!awaiting)
+            SlimDataInterpreter.DoListCallbackAsync(new ListCallbackCommand
+            {
+                Key = key, NowTicks = now, CallbackElements = [new(m.Id, m.Status)]
+            }, state).AsTask().GetAwaiter().GetResult();
+
+        if (state.Queue(key).Find(m.Id) is null)
+        {
+            budget.ForgetReplay(item.Id);
+            // Only the commit can grant permission to delete the offloaded body.
+            if (!callback && !DeadLetterStateMachine.RetainsPayload(state, m.Function, m.Id))
+                result.ElementId = item.Id;
+        }
+        else if (!awaiting && (phase == AttemptPhase.Deferred ||
+            m.Source is "Transport" or "DeliveryTimeout" && phase == AttemptPhase.Strict))
+            budget.RequireProof(item.Id);
+        return true;
+    }
+
+    private enum AttemptPhase { Ordinary, Filtered, Strict, Deferred, Settled, Superseded }
+
+    private static AttemptPhase Phase(HttpBudget budget, string id, string proof)
+    {
+        string? value = budget.Contract(id);
+        if (value == proof) return AttemptPhase.Deferred;
+        if (value == Settled + proof) return AttemptPhase.Settled;
+        if (value == Pending + proof || budget.Transports.ContainsKey(proof)) return AttemptPhase.Strict;
+        if (value == Filtered + proof) return AttemptPhase.Filtered;
+        // A pre-upgrade snapshot can still hold an older 202 on an ordinary retry.
+        return value is null || IsFiltered(value) ? AttemptPhase.Ordinary : AttemptPhase.Superseded;
+    }
+
+    private static bool Accepts(HttpAdmissionMutation m, QueueElement item, AttemptPhase phase,
+        string expected, bool requiresProof, long now)
+    {
+        if (phase == AttemptPhase.Settled) return false;
+        if (m.Action == HttpAdmissionAction.Callback)
+        {
+            if (phase is AttemptPhase.Strict or AttemptPhase.Filtered ||
+                phase == AttemptPhase.Deferred && !item.IsRunning(now)) return false;
+            return m.ProofHash is { } proof ? proof == expected :
+                !requiresProof && phase != AttemptPhase.Superseded &&
+                (phase != AttemptPhase.Deferred || item.NumberOfTries() == 1);
+        }
+        if (m.ProofHash != expected || phase == AttemptPhase.Deferred) return false;
+        return m.Action switch
+        {
+            HttpAdmissionAction.WorkerResponse => phase != AttemptPhase.Strict,
+            HttpAdmissionAction.Response => phase == AttemptPhase.Strict && item.IsRunning(now),
+            HttpAdmissionAction.ReturnUnsent => true,
+            _ => false
+        };
     }
 }

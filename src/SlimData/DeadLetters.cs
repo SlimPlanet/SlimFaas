@@ -197,6 +197,9 @@ internal static class DeadLetterStateMachine
         return result;
     }
 
+    internal static bool RetainsPayload(SlimDataState state, string function, string id) =>
+        Get(state, DeadLetterKeys.Payloads(function)).ContainsKey("dlq-" + id);
+
     internal static bool IsManaged(SlimDataState state, string key) =>
         key.StartsWith("Queue:", StringComparison.Ordinal) &&
         state.KeyValues.ContainsKey(DeadLetterKeys.Policy(key["Queue:".Length..]));

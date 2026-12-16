@@ -36,7 +36,7 @@ public sealed class DurableStreamTests
         var claim = policy with { Action = HttpAdmissionAction.Acquire, Id = "id", Owner = "gateway", Incarnation = "uid" };
         HttpAdmissionStore.Apply(claim, state, Now, new());
         HttpAdmissionStore.Apply(claim with { Action = HttpAdmissionAction.Uncertain }, state, Now, new());
-        Assert.Equal(4, HttpAdmissionStore.Read(state.CapturePayload(), "billing")!.Slots.Count);
+        Assert.Equal(4, HttpAdmissionStore.Read(state.CapturePayload(), "billing")!.Slots.Count());
         Assert.NotNull(Apply(state, DurableStreamAction.Reserve).Delivery);
         Assert.True(Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "billing")!.Slots).Uncertain);
     }

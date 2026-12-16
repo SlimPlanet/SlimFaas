@@ -84,8 +84,8 @@ public static class DeadLetterEndpoints
             proofs++;
             page.Add(new(item.Id, item.GetTryNumber(),
                 DeadLetterService.Time(item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks),
-                HttpAdmissionStore.ReplayVersion(view.Budget.Awaiting[item.Id]),
-                !view.HasTransport(HttpAdmissionStore.Proof(function, item))));
+                HttpAdmissionStore.ReplayVersion(view.Budget.Contract(item.Id)!),
+                !view.Budget.Transports.ContainsKey(HttpAdmissionStore.Proof(function, item))));
         }
         return new([.. page], null);
     }

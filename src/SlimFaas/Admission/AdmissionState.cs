@@ -64,7 +64,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     private DeploymentsInformations? _retained;
     internal IEnumerable<KeyValuePair<string, FunctionLoad>> Loads => _loads;
     private readonly ConcurrentDictionary<(string Function, string Pod), PodSample> _samples = new();
-    private readonly ConcurrentDictionary<string, HttpDemand> _async = new(StringComparer.Ordinal);
+    internal Func<SlimDataPayload>? ReadQueues { get; set; }
     private long _sequence;
     internal TimeProvider Clock { get; } = timeProvider ?? TimeProvider.System;
     internal long Now => Clock.GetUtcNow().ToUnixTimeMilliseconds();
@@ -76,14 +76,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     internal static bool Ready(PodInformation pod) => pod.Ready == true && !pod.IsTerminating &&
         (!string.IsNullOrEmpty(pod.EndpointUrl) || !string.IsNullOrEmpty(pod.Ip) && pod.Ports is { Count: > 0 });
 
-    internal void UpdateQueue(string name, QueueDispatchState state) =>
-        _async[name] = new(state.Available, state.Running);
-
-    internal void Reserved(string name, int count) =>
-        _async.AddOrUpdate(name, static (_, n) => new(0, n),
-            static (_, current, n) => new(Math.Max(0, current.Waiting - n), current.Executing + n), count);
-
-    internal sealed record PeerView(bool Incomplete, ImmutableDictionary<string, HttpDemand>[] Values);
+    internal sealed record PeerView(bool Incomplete, ImmutableDictionary<string, HttpDemand>[] Values,
+        SlimDataPayload? Queues, long NowTicks);
     internal PeerView CapturePeers(DeploymentsInformations? inventory = null)
     {
         lock (_publication)
@@ -95,18 +89,23 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             bool incomplete = changed || _draining || _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
                 peer.Term != _term || !peer.Complete || now - peer.ScanStarted >= LifetimeMs);
             return new(incomplete, _peers.Values.Where(p => p.Term == _term && now - p.Seen < LifetimeMs)
-                .Select(p => p.Values).ToArray());
+                .Select(p => p.Values).ToArray(), ReadQueues?.Invoke(), Clock.GetUtcNow().Ticks);
         }
     }
 
     internal HttpDemand Demand(string name, PeerView? view = null)
     {
+        view ??= CapturePeers();
         var local = Load(name).Snapshot();
-        var queue = _async.GetValueOrDefault(name);
-        int waiting = local.Waiting + (queue?.Waiting ?? 0);
-        int running = local.Executing + (queue?.Executing ?? 0);
+        int waiting = local.Waiting, running = local.Executing;
+        // The committed queue survives elections and is counted once per view.
+        if (view.Queues is { } data && data.Queue("Queue:" + name) is { Count: > 0 } queue)
+        {
+            waiting += queue.Counts(view.NowTicks, includeProtected: false).Available;
+            running += queue.Running(view.NowTicks);
+        }
         long recent = 0;
-        foreach (var values in (view ?? CapturePeers()).Values)
+        foreach (var values in view.Values)
             if (values.TryGetValue(name, out var remote))
             {
                 waiting += remote.Waiting;
@@ -282,16 +281,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     }
 }
 
-// Scoped to one function. Only readers share this view. The interpreter always
-// deserializes a separate mutable budget for each staged transaction.
-internal sealed class BudgetView(ReadOnlyMemory<byte> value)
-{
-    internal ReadOnlyMemory<byte> Value { get; } = value;
-    internal HttpBudget Budget { get; } = MemoryPackPayload.Deserialize<HttpBudget>(value.Span)!;
-    private HashSet<string>? _transports;
-    internal bool HasTransport(string proof) => LazyInitializer.EnsureInitialized(ref _transports, () =>
-        Budget.Slots.Where(s => s.Owner.Length == 0).Select(s => s.Id).ToHashSet(StringComparer.Ordinal)).Contains(proof);
-}
+// Every committed ledger update publishes a fresh metadata value.
+internal sealed record BudgetView(ReadOnlyMemory<byte> Value, HttpBudget Budget);
 
 internal sealed class FunctionLoad
 {
@@ -312,7 +303,7 @@ internal sealed class FunctionLoad
         if (view is not null && view.Value.Equals(value)) return view;
         lock (_budgetGate)
         {
-            if (_view is null || !_view.Value.Equals(value)) Volatile.Write(ref _view, new(value));
+            if (_view is null || !_view.Value.Equals(value)) Volatile.Write(ref _view, new(value, HttpAdmissionStore.Read(payload, function)!));
             return _view;
         }
     }

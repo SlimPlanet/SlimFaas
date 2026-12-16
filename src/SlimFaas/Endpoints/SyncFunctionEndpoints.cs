@@ -150,18 +150,15 @@ public static class SyncFunctionEndpoints
                 // Both readiness and discovery can outlive an admission change.
                 var clock = context.RequestServices?.GetService<TimeProvider>() ?? TimeProvider.System;
                 var deadline = new QueueDispatchDeadline(clock, TimeSpan.FromSeconds(syncConfiguration.HttpTimeout).Ticks,
-                    clock.GetTimestamp())
-                {
-                    IsCurrent = () => replicasService.Deployments.FindFunction(functionName) is { } current &&
-                        current.Admission is null or { Sync.Mode: AdmissionMode.Default }
-                };
+                    clock.GetTimestamp());
                 if (!functionWasReady)
                 {
                     function = await WaitForAnyPodStartedAsync(logger, context, replicasService, functionName, deadline);
                     if (function is null || function.Admission is { Sync.Mode: not AdmissionMode.Default })
                         return Results.StatusCode(503);
                 }
-                lease = new(null, null, null) { Deadline = deadline };
+                admission = context.RequestServices?.GetService<HttpAdmission>();
+                lease = DispatchLease.Default(functionName, replicasService, admission, deadline, track: false);
             }
 
             if (!functionWasReady)

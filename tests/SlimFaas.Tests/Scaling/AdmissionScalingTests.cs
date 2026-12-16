@@ -7,6 +7,25 @@ public sealed class AdmissionScalingTests
 {
     private static readonly AdmissionPolicy Policy = new() { Sync = new(AdmissionMode.Local) };
 
+    [Theory]
+    [InlineData(0, true, 1)]
+    [InlineData(2, true, 2)]
+    [InlineData(2, false, 0)]
+    public async Task Preview_matches_live_http_demand(int replicas, bool work, int target)
+    {
+        var fixture = new ScalingTestFixture();
+        await fixture.SetFunctions(functions: [new(fixture.Name, "default", [], new(), replicas, Admission: Policy)]);
+        var load = fixture.Admission.Load(fixture.Name);
+        if (replicas == 0) Assert.True(load.TryWait(1));
+        else if (work) load.StartDefault();
+        var preview = await fixture.Simulation.SimulateAsync(new(fixture.Name), default);
+        Assert.Equal(target, preview.Current.Target);
+        Assert.Equal(target, preview.Simulated.Target);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == target)),
+            replicas == target ? Times.Never() : Times.Once());
+    }
+
     [Fact]
     public async Task Service_routing_only_excludes_the_incompatible_function_on_every_refresh()
     {
@@ -82,13 +101,15 @@ public sealed class AdmissionScalingTests
     }
 
     [Theory]
-    [InlineData(true, false, false, false)]
-    [InlineData(false, true, false, false)]
-    [InlineData(false, false, true, false)]
-    [InlineData(false, false, false, true)]
-    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false, 20)]
+    [InlineData(true, false, false, false, 0)]
+    [InlineData(true, false, false, false, null)]
+    [InlineData(false, true, false, false, null)]
+    [InlineData(false, false, true, false, null)]
+    [InlineData(false, false, false, true, null)]
+    [InlineData(false, false, false, false, null)]
     public async Task External_demand_survives_unrelated_churn_but_expired_zero_cannot_reduce(
-        bool waking, bool shorterInterval, bool elapsed, bool unavailable)
+        bool waking, bool shorterInterval, bool elapsed, bool unavailable, int? newer)
     {
         var provider = new PausedProvider();
         var fixture = new ScalingTestFixture(provider: provider);
@@ -107,7 +128,8 @@ public sealed class AdmissionScalingTests
         {
             fixture.Time.Now = fixture.Time.Now.AddSeconds(1);
             var source = ExternalMetricsSource.Resolve("default", waking ? "other" : fixture.Name, fixture.Config, "jobs")!;
-            fixture.Sources.Record(source, ScalerState.Unavailable, fixture.Time.Now.ToUnixTimeSeconds());
+            if (newer is { } sample) fixture.Scrape(sample);
+            else fixture.Sources.Record(source, ScalerState.Unavailable, fixture.Time.Now.ToUnixTimeSeconds());
         }
         if (shorterInterval) fixture.Config = fixture.Config with { ScrapeIntervalMilliseconds = 1000 };
         if (elapsed) fixture.Time.Now = fixture.Time.Now.AddSeconds(9);
@@ -115,7 +137,7 @@ public sealed class AdmissionScalingTests
         provider.Resume.SetResult();
         await pass.WaitAsync(TimeSpan.FromSeconds(3));
         fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == fixture.Name &&
-            (waking ? r.Replicas > 0 : r.Replicas < 2))), shorterInterval || elapsed || unavailable ? Times.Never() : Times.Once());
+            (waking ? r.Replicas > 0 : r.Replicas < 2))), shorterInterval || elapsed || unavailable || newer == 0 ? Times.Never() : Times.Once());
     }
 
     [Fact]
