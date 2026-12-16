@@ -158,7 +158,9 @@ The loopback transport probe uses one Kestrel process, two reporting followers, 
 | Duplex h2c | 2 | 21788 | 731 | 1643792 | 6.28 | 9.42 |
 | Pooled HTTP/1.1 | 48 | 21788 | 808 | 1514056 | 3.29 | 32.52 |
 
-Duplex reduced request count and cold p99. Polling had lower p95 and allocation. CPU was noisy. This short test does not establish a consistent transport winner or a production bandwidth saving. The runtime keeps the existing pooled peer client and coalesced adaptive polling. The duplex implementation is confined to the benchmark. DotNext Raft remains on HTTP/1.1.
+**Correction to the original comparison.** Duplex opened the stream and received response headers before the first page timer started. The HTTP/1.1 timer included connection setup. The original p99 values cannot establish a cold latency advantage. The request counts and JSON lengths remain valid.
+
+The [revised probe](../../benchmarking.md#per-pod-admission) compares HTTP/1.1 POSTs, h2c POSTs and duplex h2c. Each of the two reporters starts its cold timer before opening the connection and stops it after validating the first ACK. Only the remaining 46 pages enter the warm percentiles. The Linux reliability job records both orders, CPU, allocations and HTTP wire bytes in the transport JSONL files. These short loopback samples cannot establish a general transport winner. The production path uses adaptive POSTs with protocol negotiation and a dedicated pool. Duplex remains experimental. DotNext Raft stays on HTTP/1.1.
 
 ## Leader sample paging under concurrent publication
 

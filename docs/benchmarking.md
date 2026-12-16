@@ -111,9 +111,9 @@ for mode in Strict StrictBatched
 do
   dotnet "$driver" queue-drain --mode "$mode" --messages 10000 --concurrency 32 --grants true
 done
-for mode in poll duplex
+for mode in poll h2 duplex duplex h2 poll
 do
-  dotnet "$driver" peer-probe --mode "$mode" --rounds 24
+  dotnet "$driver" peer-probe --mode "$mode" --rounds 24 --speedup 10
 done
 for samples in 5000 10000
 do
@@ -139,7 +139,7 @@ The expiration probe checks a full pass over 1,000 or 2,000 expired last attempt
 
 The blocked-pod probe polls 100 or 200 pods from 128 Local waiters for ten rounds. Each pod has a fresh sample with a closed rule. It reports allocations after discovery and warm-up, along with time per waiter poll.
 
-The sibling probe applies an ordered run of 1,000 or 2,000 strict HTTP successes with an equal number of protected timeouts on a queue with a disabled DLQ policy. It counts visits to expired entries and requires one visit per unchanged protected timeout across the run. It times the interpreter including budget decode, mutation and publication. After each run it verifies the individual replies, queue, remaining slots and pending contracts. The fixture, command encoding, verification, replication and network are outside the measurement.
+The sibling probe applies an ordered run of 1,000 or 2,000 strict HTTP successes with an equal number of protected timeouts on a queue with a disabled DLQ policy. It compares one contiguous run with groups of at most 128. It sums visits, elapsed time and allocations over the complete drain and requires zero visits to unchanged protected deadlines in both layouts. It times the interpreter including budget decode, mutation and publication. After each run it verifies the individual replies, queue, remaining slots and pending contracts. The fixture, command encoding, verification, replication and network are outside the measurement.
 
 The leader probe runs the budget read and configuration comparison for 100 and 200 pods with ten slots per pod. It compares fresh decoding, repeated reads of a shared view and alternating committed values with different owners at the same policy revision. Every pass checks the owner and requires zero configuration proposals. The output includes allocations and elapsed microseconds per pass.
 
@@ -147,9 +147,14 @@ The saturated follower probe holds ten claims per pod on peers. All selections m
 
 The grant probe checks commits and final idle slots in one state machine.
 The transport probe runs two reporters and a Kestrel endpoint on loopback.
-It compares pooled HTTP/1.1 POSTs and one persistent HTTP/2 stream per
-reporter using identical deltas and adaptive delays. JSON bytes exclude
-framing. The sample probe runs in memory and checks cursor progress and
+It compares pooled HTTP/1.1 POSTs, pooled h2c POSTs and one duplex h2c
+stream per reporter with the same deltas and adaptive delays. The example
+divides only those delays by ten. Each reporter measures connection setup
+through its first valid ACK separately. Warm percentiles exclude these
+first pages. The probe checks the server protocol and connection reuse.
+Wire bytes count Kestrel transport reads and writes including discovery,
+headers and framing. They exclude TCP/IP overhead. CPU and allocations
+cover both ends in the same process. The sample probe runs in memory and checks cursor progress and
 sample order while a second thread updates a separate pod once per page.
 It measures reader allocations inside the leader exchange, publication
 latency and sample age through receipt of each page. The first refresh

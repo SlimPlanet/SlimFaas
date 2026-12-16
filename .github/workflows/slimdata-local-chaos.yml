@@ -98,6 +98,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p artifacts/local-chaos/saturation
+          for mode in poll h2 duplex duplex h2 poll; do
+            dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+              --mode "$mode" --rounds 24 --speedup 10 | \
+              tee -a "artifacts/local-chaos/saturation/transport-$mode.jsonl"
+          done
           for expired in 1000 2000; do
             dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
               --siblings "$expired" --rounds 8 | \

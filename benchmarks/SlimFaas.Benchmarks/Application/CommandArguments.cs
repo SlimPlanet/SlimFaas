@@ -97,7 +97,7 @@ internal static class BenchmarkCli
     public static void PrintUsage() => Console.WriteLine(
         """
         SlimFaas.Benchmarks:
-          peer-probe --mode poll|duplex [--rounds 40] [--speedup 1]
+          peer-probe --mode poll|h2|duplex [--rounds 40] [--speedup 1]
           peer-probe --samples 5000|10000 [--rounds 8]
           queue-drain --mode Default|Strict|StrictBatched [--messages 1000] [--concurrency 32]
                       [--dlq false] [--deferred false] [--timeout 60] [--grants false]

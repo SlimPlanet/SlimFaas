@@ -1,4 +1,8 @@
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Pipelines;
+using Microsoft.AspNetCore.Connections;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -31,9 +35,13 @@ internal static class AdmissionPeerProbe
                 args.GetInt("workers", 8, 1, 32), args.GetInt("rounds", 64, 4, 1000));
         if (args.GetOptional("samples") is not null)
             return await MeasureSamplesAsync(args.GetInt("samples", 5000, 1, 10000), args.GetInt("rounds", 8, 1, 100));
-        bool duplex = args.Get("mode", "poll") switch
+        string transport = args.Get("mode", "poll");
+        bool duplex = transport == "duplex";
+        var protocol = transport switch
         {
-            "poll" => false, "duplex" => true, _ => throw new ArgumentException("Expected poll or duplex.")
+            "poll" => HttpProtocols.Http1,
+            "h2" or "duplex" => HttpProtocols.Http2,
+            _ => throw new ArgumentException("Expected poll, h2 or duplex.")
         };
         int rounds = args.GetInt("rounds", 40, 4, 1000);
         int divisor = args.GetInt("speedup", 1, 1, 100);
@@ -42,14 +50,30 @@ internal static class AdmissionPeerProbe
         var token = limit.Token;
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, 0,
-            listen => listen.Protocols = duplex ? HttpProtocols.Http2 : HttpProtocols.Http1));
+        var wire = new Wire();
+        builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, 0, listen =>
+        {
+            listen.Protocols = protocol;
+            listen.Use(next => connection =>
+            {
+                connection.Transport = new MeteredPipe(connection.Transport, wire);
+                return next(connection);
+            });
+        }));
         await using var app = builder.Build();
         int requests = 0;
-        app.MapPost("/", async (HttpContext context) =>
+        var connections = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        app.MapPost("/internal/admission", async (HttpContext context) =>
         {
+            connections.TryAdd(context.Connection.Id, context.Request.Protocol);
             Interlocked.Increment(ref requests);
-            if (duplex) await context.Response.Body.FlushAsync(token);
+            if (!duplex)
+            {
+                var page = await context.Request.ReadFromJsonAsync(AdmissionJson.Default.AdmissionReport, token);
+                await context.Response.WriteAsJsonAsync(leader.Exchange(page!, 1), AdmissionJson.Default.AdmissionSnapshot, cancellationToken: token);
+                return;
+            }
+            await context.Response.Body.FlushAsync(token);
             using var input = new StreamReader(context.Request.Body, leaveOpen: true);
             while (await input.ReadLineAsync(token) is { } line)
             {
@@ -66,66 +90,127 @@ internal static class AdmissionPeerProbe
         long allocated = GC.GetTotalAllocatedBytes(true);
         var start = Stopwatch.GetTimestamp();
         var observations = await Task.WhenAll(FollowerAsync("a"), FollowerAsync("b"));
-        var times = observations.SelectMany(x => x.Latency).Order().ToArray();
+        double elapsed = Stopwatch.GetElapsedTime(start).TotalSeconds;
+        double cpuMs = (process.TotalProcessorTime - cpu).TotalMilliseconds;
+        allocated = GC.GetTotalAllocatedBytes(true) - allocated;
+        var times = observations.SelectMany(x => x.Latency.Skip(1)).Order().ToArray();
+        string negotiated = protocol == HttpProtocols.Http1 ? "HTTP/1.1" : "HTTP/2";
+        if (connections.Count != 2 || connections.Values.Any(v => v != negotiated) ||
+            requests != (duplex ? 2 : 2 * rounds)) throw new InvalidDataException("Unexpected protocol or pool reuse.");
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            duplex, rounds, divisor, requests, messages = times.Length, payload = observations.Sum(x => x.Bytes),
-            elapsed = Stopwatch.GetElapsedTime(start).TotalSeconds, cpuMs = (process.TotalProcessorTime - cpu).TotalMilliseconds,
-            allocated = GC.GetTotalAllocatedBytes(true) - allocated, rss = process.WorkingSet64,
-            p95 = Statistics.Percentile(times, .95), p99 = Statistics.Percentile(times, .99)
+            transport, negotiated, pooledConnections = connections.Count, rounds, divisor, requests,
+            messages = rounds * 2, payload = observations.Sum(x => x.Bytes), wireBytes = wire.Read + wire.Written,
+            elapsed, cpuMs, allocated, rss = process.WorkingSet64,
+            coldMs = observations.Select(x => x.Latency[0]).ToArray(),
+            warmPages = times.Length, warmP50 = Statistics.Percentile(times, .5),
+            warmP95 = Statistics.Percentile(times, .95), warmP99 = Statistics.Percentile(times, .99)
         }));
         await app.StopAsync(token);
         return 0;
 
         async Task<(long Bytes, List<double> Latency)> FollowerAsync(string node)
         {
-            using var handler = new SocketsHttpHandler { UseProxy = false };
+            using var handler = AdmissionWorker.CreateHandler();
             using var client = new HttpClient(handler, disposeHandler: false);
             var follower = new AdmissionState();
             var history = new HistoryHttpMemoryService();
             var reporter = new AdmissionReporter();
             for (int i = 0; i < 100; i++) follower.Load($"function-{i}").StartDefault();
             var input = Channel.CreateBounded<byte[]>(1);
-            using var request = new HttpRequestMessage(HttpMethod.Post, uri)
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(uri, "/internal/admission"))
             {
                 Content = new Pages(input.Reader), Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact
             };
-            using var response = duplex ? await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token) : null;
-            using var replies = response is null ? null : new StreamReader(await response.Content.ReadAsStreamAsync(token));
             long bytes = 0;
             List<double> latency = [];
+            long cold = Stopwatch.GetTimestamp();
+            using var response = duplex ? await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token) : null;
+            response?.EnsureSuccessStatusCode();
+            using var replies = response is null ? null : new StreamReader(await response.Content.ReadAsStreamAsync(token));
             for (int i = 0; i < rounds; i++)
             {
+                long before = i == 0 ? cold : Stopwatch.GetTimestamp();
                 if (i % 8 == 2) follower.Load("busy").StartDefault();
                 if (i % 8 == 6) follower.Load("busy").Finish("");
                 var page = reporter.Next(follower, history, node, 1);
                 var body = JsonSerializer.SerializeToUtf8Bytes(page, AdmissionJson.Default.AdmissionReport);
-                long before = Stopwatch.GetTimestamp();
-                string raw;
-                if (replies is null)
-                {
-                    using var content = new ByteArrayContent(body);
-                    using var result = await client.PostAsync(uri, content, token);
-                    result.EnsureSuccessStatusCode();
-                    raw = (await result.Content.ReadAsStringAsync(token)).TrimEnd();
-                }
+                byte[] raw;
+                if (replies is null) raw = await AdmissionWorker.PostAsync(client, uri, body, token);
                 else
                 {
                     await input.Writer.WriteAsync(body, token);
-                    raw = await replies.ReadLineAsync(token) ?? throw new EndOfStreamException();
+                    raw = Encoding.UTF8.GetBytes(await replies.ReadLineAsync(token) ?? throw new EndOfStreamException());
                 }
                 var answer = JsonSerializer.Deserialize(raw, AdmissionJson.Default.AdmissionSnapshot)!;
-                if (answer.Ack != page.Sequence) throw new InvalidDataException("Peer sequence gap.");
-                latency.Add(Stopwatch.GetElapsedTime(before).TotalMilliseconds);
-                bytes += body.Length + Encoding.UTF8.GetByteCount(raw);
+                if (answer.Term != page.Term || answer.Ack != page.Sequence || answer.Cursor < page.Cursor)
+                    throw new InvalidDataException("Peer sequence gap.");
                 int delay = reporter.Accept(page, answer);
-                await Task.Delay(delay / divisor, token);
+                latency.Add(Stopwatch.GetElapsedTime(before).TotalMilliseconds);
+                bytes += body.Length + raw.Length;
+                if (i + 1 < rounds) await Task.Delay(delay / divisor, token);
             }
             input.Writer.Complete();
             if (replies is not null && await replies.ReadLineAsync(token) is not null)
                 throw new InvalidDataException("Unexpected trailing frame.");
             return (bytes, latency);
         }
+    }
+
+    // Meter the Kestrel transport below HTTP parsing, including h2c discovery,
+    // framing and headers. Count consumed bytes exactly once across partial reads.
+    private sealed class Wire
+    {
+        internal long Read;
+        internal long Written;
+    }
+
+    private sealed class MeteredPipe(IDuplexPipe pipe, Wire wire) : IDuplexPipe
+    {
+        public PipeReader Input { get; } = new Reader(pipe.Input, wire);
+        public PipeWriter Output { get; } = new Writer(pipe.Output, wire);
+    }
+
+    private sealed class Reader(PipeReader inner, Wire wire) : PipeReader
+    {
+        private ReadOnlySequence<byte> _buffer;
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            Interlocked.Add(ref wire.Read, _buffer.Slice(0, consumed).Length);
+            inner.AdvanceTo(consumed, examined);
+        }
+        public override void CancelPendingRead() => inner.CancelPendingRead();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            var result = await inner.ReadAsync(cancellationToken);
+            _buffer = result.Buffer;
+            return result;
+        }
+        public override bool TryRead(out ReadResult result)
+        {
+            if (!inner.TryRead(out result)) return false;
+            _buffer = result.Buffer;
+            return true;
+        }
+    }
+
+    private sealed class Writer(PipeWriter inner, Wire wire) : PipeWriter
+    {
+        public override void Advance(int bytes)
+        {
+            inner.Advance(bytes);
+            Interlocked.Add(ref wire.Written, bytes);
+        }
+        public override bool CanGetUnflushedBytes => inner.CanGetUnflushedBytes;
+        public override long UnflushedBytes => inner.UnflushedBytes;
+        public override void CancelPendingFlush() => inner.CancelPendingFlush();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default) =>
+            inner.FlushAsync(cancellationToken);
+        public override Memory<byte> GetMemory(int sizeHint = 0) => inner.GetMemory(sizeHint);
+        public override Span<byte> GetSpan(int sizeHint = 0) => inner.GetSpan(sizeHint);
     }
 
     private sealed class Pages(ChannelReader<byte[]> reader) : HttpContent
@@ -239,7 +324,7 @@ internal static class AdmissionPeerProbe
             string id = $"job-{i}";
             long start = i < protectedAttempts ? now - 2 * TimeSpan.TicksPerSecond : now;
             var item = new QueueElement(default, id, start, 1, [], [new(start, "pop", reservedIp: "pod")], []);
-            queue = queue.Set(item);
+            queue = queue.Set(item).Protect(item.Id);
             string proof = HttpAdmissionStore.Proof("worker", item);
             budget.Awaiting.Add(id, "pending:" + proof);
             budget.Slots.Add(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
@@ -260,34 +345,45 @@ internal static class AdmissionPeerProbe
             Action = DeadLetterAction.Policy, Function = "worker", NowTicks = now,
             Policy = new() { Enabled = false, MaxLength = 100, MaxAgeSeconds = 600 }
         }, fixture);
-        long bytes = 0;
-        double us = 0;
-        for (int i = -2; i < rounds; i++)
+        foreach (int width in new[] { count, 128 }.Distinct())
         {
-            var state = fixture.Fork();
-            var results = new SlimDataBatchOperationResult[count];
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            long begin = Stopwatch.GetTimestamp();
-            int applied = HttpAdmissionStore.ApplyRun(operations, 0, results, state, out visits);
-            if (i >= 0)
+            var groups = operations.Chunk(width).ToArray();
+            long bytes = 0;
+            double us = 0;
+            for (int i = -2; i < rounds; i++)
             {
-                us += Stopwatch.GetElapsedTime(begin).TotalMicroseconds;
-                bytes += GC.GetAllocatedBytesForCurrentThread() - before;
+                var state = fixture.Fork();
+                var results = groups.Select(group => new SlimDataBatchOperationResult[group.Length]).ToArray();
+                visits = 0;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                long begin = Stopwatch.GetTimestamp();
+                for (int j = 0; j < groups.Length; j++)
+                {
+                    if (HttpAdmissionStore.ApplyRun(groups[j], 0, results[j], state, out int inspected) != groups[j].Length)
+                        throw new InvalidOperationException("Incomplete drain");
+                    visits += inspected;
+                }
+                if (i >= 0)
+                {
+                    us += Stopwatch.GetElapsedTime(begin).TotalMicroseconds;
+                    bytes += GC.GetAllocatedBytesForCurrentThread() - before;
+                }
+                var saved = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
+                if (results.SelectMany(r => r).Any(r => !r.Applied || r.ElementId != r.RequestId) ||
+                    visits != 0 || state.Queue("Queue:worker").Count != protectedAttempts ||
+                    saved.Slots.Count != protectedAttempts || saved.Awaiting.Count != protectedAttempts ||
+                    !saved.Slots.SequenceEqual(budget.Slots.Take(protectedAttempts)) ||
+                    state.Queue("Queue:worker").Items.Any(item => !item.IsTimeout(now) ||
+                        !HttpAdmissionStore.PendingReturn(saved, item.Id)))
+                    throw new InvalidOperationException("Unexpected sibling completion or lost pending return");
             }
-            var saved = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
-            if (applied != count || results.Any(r => !r.Applied || r.ElementId != r.RequestId) ||
-                visits != protectedAttempts || state.Queue("Queue:worker").Count != protectedAttempts ||
-                saved.Slots.Count != protectedAttempts || saved.Awaiting.Count != protectedAttempts ||
-                !saved.Slots.SequenceEqual(budget.Slots.Take(protectedAttempts)) ||
-                state.Queue("Queue:worker").Items.Any(item => !item.IsTimeout(now) ||
-                    !HttpAdmissionStore.PendingReturn(saved, item.Id)))
-                throw new InvalidOperationException("Unexpected sibling completion or lost pending return");
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                siblings = count, rounds, width, groups = groups.Length, protectedAttempts, expiryVisits = visits,
+                microsecondsPerDrain = us / rounds, allocatedBytesPerDrain = bytes / rounds,
+                allocatedBytesPerSuccess = bytes / (rounds * count)
+            }));
         }
-        Console.WriteLine(JsonSerializer.Serialize(new
-        {
-            siblings = count, rounds, protectedAttempts, expiryVisits = visits, microsecondsPerRun = us / rounds,
-            allocatedBytesPerRun = bytes / rounds, allocatedBytesPerSuccess = bytes / (rounds * count)
-        }));
         return 0;
     }
 
