@@ -18,6 +18,7 @@ public record SlimFaasSyncConfiguration
 
 public record SlimFaasDefaultConfiguration
 {
+    internal SlimData.QueueDispatchDeadline? DispatchDeadline { get; init; }
     internal bool RequireDeliveryOutcome { get; init; }
     internal FunctionHttpTransport Transport { get; init; } = FunctionHttpTransport.Default;
     public int HttpTimeout { get; init; } = 120;

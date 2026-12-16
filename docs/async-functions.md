@@ -20,6 +20,8 @@ for executable examples, including failure repair and replay.
 
 [HTTP/2](functions.md#http-versions-and-streaming) applies to queue deliveries independently of the client's submission protocol. Deferred completion callbacks use the configured application listener. A disconnect after acceptance does not cancel the queued job. Delivery retains its element ID and retry policy. The existing 202 API records execution status and does not retain response bodies for SSE replay.
 
+The dispatch deadline starts at dequeue. File recovery and cleartext HTTP protocol discovery share that deadline. If it expires before the application request starts, SlimFaas returns the unsent attempt by its original proof. An expired or replaced attempt cannot overwrite an intervening DLQ decision. If SlimData rejects a strict preparation failure before publication, the gateway retries that settlement with capped backoff and returns the unsent siblings without consuming their attempts.
+
 ## Architecture and lifecycle
 
 ```mermaid
@@ -137,6 +139,8 @@ POST /async-function-callback/billing/{elementId}/error
 ```
 
 In `Strict` and `StrictBatched`, copy the exact `SlimFaas-Producer-Token` received on this HTTP delivery into the callback request header of the same name. Keep the token private. Send the callback after SlimFaas records the backend's 202. An invalid, stale, premature or duplicate completion returns 409. For compatibility a missing token is accepted only for an unambiguous first attempt already awaiting its callback, with a rate-limited warning. Every retry requires its own token. These checks apply with and without a Dead Letter Queue. The dispatched attempt determines which checks apply. Switching a gateway to Local cannot downgrade a strict retry to an ID-only callback. An outstanding legacy attempt still accepts its original ID-only callback after a switch to Strict.
+
+A late HTTP response can release its own network reservation. It cannot authorize an ID-only callback after the strict attempt expires. A managed queue retires expired proofs during its normal sweep, retaining the DLQ payload and any unresolved transport reservations.
 
 When a strict delivery has no retries or DLQ and the deferred callback never arrives, the queue worker removes the expired item and its matching callback proof in batches of up to 32 per cycle. It schedules offloaded body cleanup after the removal commits, even if the queue receives no more traffic.
 

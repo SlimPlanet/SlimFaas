@@ -74,17 +74,17 @@ public sealed class HttpAdmissionGatewayTests
             return result;
         }
 
-        internal SlimQueuesWorker Worker(SlimDataQueueSignal? signal = null)
+        internal SlimQueuesWorker Worker(SlimDataQueueSignal? signal = null, ISendClient? sender = null)
         {
             var ready = new Mock<ISlimDataStatus>();
             ready.Setup(s => s.WaitForReadyAsync()).Returns(Task.CompletedTask);
-            return new(Queue.Object, Replicas.Object, new(), NullLogger<SlimQueuesWorker>.Instance, Sender.Object,
+            return new(Queue.Object, Replicas.Object, new(), NullLogger<SlimQueuesWorker>.Instance, sender ?? Sender.Object,
                 ready.Object, Mock.Of<IMasterService>(m => m.IsMaster), Files.Object, Database.Object,
                 Microsoft.Extensions.Options.Options.Create(new WorkersOptions { QueuesDelayMilliseconds = 20 }),
                 new(), signal, admission: Service);
         }
 
-        internal async Task<IList<QueueData>> ReserveAsync(int count = 1, bool managed = false, bool offloaded = true, bool retry = false)
+        internal async Task<IList<QueueData>> ReserveAsync(int count = 1, bool managed = false, bool offloaded = true, bool retry = false, bool inlineLast = false)
         {
             long now = State.Clock.GetUtcNow().Ticks;
             if (managed)
@@ -93,7 +93,7 @@ public sealed class HttpAdmissionGatewayTests
                     Action = DeadLetterAction.Policy, Function = "worker", NowTicks = now,
                     Policy = new() { Enabled = true, MaxAgeSeconds = 600, MaxLength = 100 }
                 }, Data);
-            if (count > 1)
+            if (count > 1 && Function.Admission!.Strict)
             {
                 Apply(new()
                 {
@@ -107,7 +107,7 @@ public sealed class HttpAdmissionGatewayTests
             {
                 string id = $"job-{i}";
                 string file = $"file-{i}";
-                var request = new CustomRequest([], null, "worker", "/work", "POST", "", offloaded ? file : null);
+                var request = new CustomRequest([], null, "worker", "/work", "POST", "", offloaded && !(inlineLast && i == count - 1) ? file : null);
                 batch.Items.Add(new()
                 {
                     Key = "Queue:worker", Identifier = id, NowTicks = now,
@@ -118,6 +118,18 @@ public sealed class HttpAdmissionGatewayTests
                     MemoryPackSerializer.Serialize(new DataSetMetadata("sha", 10, "text/plain", file)));
             }
             await SlimDataInterpreter.DoListLeftPushBatchAsync(batch, Data);
+            if (!Function.Admission!.Strict)
+            {
+                var popped = new SlimDataBatchOperationResult();
+                SlimDataInterpreter.Pop(new()
+                {
+                    Key = "Queue:worker", NowTicks = now, Count = count, TransactionId = "default-pop",
+                    ReservedIps = Enumerable.Repeat(Pod.Ip, count).ToArray()
+                }, Data, popped);
+                foreach (var item in popped.QueueItems!)
+                    item.ProducerToken = StreamPublication.Token("worker", item.Id, item.TryNumber, "default-pop");
+                return popped.QueueItems;
+            }
             var result = await Service.DequeueAsync(Function, Queue.Object, [], count);
             Assert.Equal(count, result.Count);
             return result;
@@ -410,6 +422,117 @@ public sealed class HttpAdmissionGatewayTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Cold_discovery_cannot_extend_the_original_attempt_after_a_slow_pull(bool sweep)
+    {
+        var clock = new ManualClock();
+        var gateway = new Gateway(AdmissionMode.Strict, clock: clock);
+        var messages = await gateway.ReserveAsync(managed: sweep);
+        using var body = new MemoryStream([1]);
+        gateway.Files.Setup(f => f.PullFileIfMissingAsync("file-0", "sha", null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                clock.Utc = clock.Utc.AddMilliseconds(1600);
+                return new FilePullResult(body);
+            });
+        int probes = 0, sends = 0;
+        var cache = new H2cProtocolCache(clock, (_, _, _) =>
+        {
+            probes++;
+            clock.Utc = clock.Utc.AddMilliseconds(600);
+            if (sweep)
+                DeadLetterStateMachine.Apply(new() { Action = DeadLetterAction.Sweep, Function = "worker",
+                    NowTicks = clock.Utc.Ticks }, gateway.Data);
+            return Task.FromResult<bool?>(false);
+        });
+        using var client = new HttpClient(new H2cNegotiationHandler(cache, true)
+        {
+            InnerHandler = new HttpMessageHandlerStub((_, _) =>
+            {
+                sends++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            })
+        });
+        var sender = new SendClient(client, NullLogger<SendClient>.Instance,
+            Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions()), Mock.Of<INamespaceProvider>(), new());
+        using var worker = gateway.Worker(sender: sender);
+        var active = new Dictionary<string, TrackedHttpRequest>();
+        await worker.DispatchReservedMessagesAsync(active, messages, [], gateway.Function, CancellationToken.None);
+        gateway.Queue.Setup(q => q.GetDispatchStateAsync("worker")).ReturnsAsync(QueueDispatchState.Empty);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (active.Count > 0)
+        {
+            await Task.Delay(10, timeout.Token);
+            await worker.DoOneCycleAsync([], new() { ["worker"] = active }, [], timeout.Token);
+        }
+        Assert.Equal(1, probes);
+        Assert.Equal(0, sends);
+        Assert.False(body.CanRead);
+        Assert.Empty(gateway.Budget.Slots);
+        Assert.Empty(gateway.Budget.Awaiting);
+        if (sweep) Assert.Single(gateway.Data.Hashsets[DeadLetterKeys.Messages("worker")]);
+        else Assert.Equal(0, gateway.Data.Queue("Queue:worker").Find("job-0")!.NumberOfTries());
+    }
+
+    [Fact]
+    public async Task Failed_slow_pull_keeps_the_inline_default_sibling_from_dispatching_after_a_sweep()
+    {
+        var clock = new ManualClock();
+        var gateway = new Gateway(AdmissionMode.Default, clock: clock);
+        var messages = await gateway.ReserveAsync(2, managed: true, inlineLast: true);
+        gateway.Function = gateway.Function with { Admission = null };
+        gateway.Queue.Setup(q => q.ListCallbackAsync("worker", It.IsAny<ListQueueItemStatus>())).Returns(Task.CompletedTask);
+        gateway.Files.Setup(f => f.PullFileIfMissingAsync("file-0", "sha", null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                clock.Utc = clock.Utc.AddSeconds(3);
+                DeadLetterStateMachine.Apply(new() { Action = DeadLetterAction.Sweep, Function = "worker",
+                    NowTicks = clock.Utc.Ticks }, gateway.Data);
+                return new FilePullResult(null);
+            });
+        using var worker = gateway.Worker();
+        await worker.DispatchReservedMessagesAsync([], messages, [], gateway.Function, CancellationToken.None);
+        gateway.Sender.VerifyNoOtherCalls();
+        Assert.Equal(2, gateway.Data.Hashsets[DeadLetterKeys.Messages("worker")].Count);
+    }
+
+    [Fact]
+    public async Task Saturated_preparation_settles_failure_and_returns_the_unsent_sibling_at_try_zero()
+    {
+        var gateway = new Gateway(AdmissionMode.Strict);
+        var messages = await gateway.ReserveAsync(2, inlineLast: true);
+        gateway.Files.Setup(f => f.PullFileIfMissingAsync("file-0", "sha", null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new FilePullResult(null));
+        var allow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.Is<HttpAdmissionMutation>(
+            m => m.Action == HttpAdmissionAction.Response && m.Source == "Preparation")))
+            .Returns((HttpAdmissionMutation command) =>
+            {
+                if (!allow.Task.IsCompleted) throw new BatchQueueFullException("full");
+                var applied = gateway.Apply(command);
+                recovered.TrySetResult();
+                return Task.FromResult(applied);
+            });
+        using var worker = gateway.Worker();
+        try
+        {
+            await worker.DispatchReservedMessagesAsync([], messages, [], gateway.Function, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(2));
+            gateway.Sender.VerifyNoOtherCalls();
+            Assert.Single(gateway.Budget.Slots);
+            Assert.Equal(0, gateway.Data.Queue("Queue:worker").Find("job-1")!.NumberOfTries());
+        }
+        finally { allow.TrySetResult(); }
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Empty(gateway.Budget.Slots);
+        var sibling = Assert.Single(await gateway.Service.DequeueAsync(gateway.Function, gateway.Queue.Object, [], 2));
+        Assert.Equal("job-1", sibling.Id);
+        Assert.Equal(0, sibling.TryNumber);
+    }
+
     [Fact]
     public async Task A_rejected_unsent_return_does_not_strand_the_batch_or_open_bodies()
     {
@@ -496,6 +619,25 @@ public sealed class HttpAdmissionGatewayTests
         var pending = new Dictionary<string, Dictionary<string, TrackedHttpRequest>>();
         await worker.DoOneCycleAsync([], pending, [], CancellationToken.None);
         Assert.Contains("B", pending["worker"].Keys);
+    }
+
+    [Fact]
+    public async Task Managed_sweep_retires_the_idle_202_contract_and_preserves_the_dead_letter_and_uncertain_slot()
+    {
+        var clock = new ManualClock();
+        var gateway = new Gateway(AdmissionMode.Strict, clock: clock);
+        var message = Assert.Single(await gateway.ReserveAsync(managed: true));
+        Assert.True((await gateway.Service.CompleteAsync("worker", message.Id, 202, message.ProducerToken, "Http")).Applied);
+        Assert.Single(gateway.Budget.Awaiting);
+        clock.Utc = clock.Utc.AddSeconds(3);
+        await gateway.Service.FinishAsync("worker", await gateway.Enter(), true);
+        DeadLetterStateMachine.Apply(new() { Action = DeadLetterAction.Sweep, Function = "worker",
+            NowTicks = clock.Utc.Ticks }, gateway.Data);
+        Assert.Empty(gateway.Budget.Awaiting);
+        Assert.True(Assert.Single(gateway.Budget.Slots).Uncertain);
+        Assert.Empty(gateway.Data.Queues["Queue:worker"]);
+        var value = Assert.Single(gateway.Data.Hashsets[DeadLetterKeys.Payloads("worker")]).Value;
+        Assert.Equal("file-0", MemoryPackSerializer.Deserialize<CustomRequest>(value.Span).OffloadedFileId);
     }
 
     [Fact]

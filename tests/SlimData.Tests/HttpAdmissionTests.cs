@@ -237,9 +237,11 @@ public sealed class HttpAdmissionTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Async_exchange_counts_once_and_a_lost_gateway_cannot_free_the_slot(bool batched)
+    [InlineData(true, 200)]
+    [InlineData(false, 200)]
+    [InlineData(true, 202)]
+    [InlineData(false, 202)]
+    public async Task Async_exchange_counts_once_and_a_lost_gateway_cannot_free_the_slot(bool batched, int status)
     {
         var state = Create();
         var policy = Policy with { Maximum = 2, Batched = batched };
@@ -254,7 +256,7 @@ public sealed class HttpAdmissionTests
         Assert.False(Apply(state, Claim(3) with { Term = 2 }, late).Applied);
         var response = new HttpAdmissionMutation
         {
-            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = 200,
+            Action = HttpAdmissionAction.Response, Id = "job", Function = "worker", Status = status,
             ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
         };
         var settled = Apply(state, response, late);
@@ -262,7 +264,12 @@ public sealed class HttpAdmissionTests
         Assert.Null(settled.ElementId);
         Assert.Equal(42, state.Queue("Queue:worker").Find("job")!.Value.Span[0]);
         Assert.False(Apply(state, response, late).Applied);
+        Assert.False(Apply(state, response with { Action = HttpAdmissionAction.Callback, Source = "LegacyCallback",
+            Status = 200, ProofHash = null }, late).Applied);
         Assert.True(Apply(state, Claim(4) with { Term = 2 }, late).Applied);
+        Assert.True(Apply(state, Claim(4) with { Action = HttpAdmissionAction.Release }, late).Applied);
+        var retry = Apply(state, pop with { Term = 2, Id = "retry" }, late);
+        Assert.Equal(1, Assert.Single(retry.QueueItems!).TryNumber);
     }
 
     [Fact]

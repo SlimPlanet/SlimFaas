@@ -240,7 +240,7 @@ internal static class HttpAdmissionStore
                 if (DeadLetterStateMachine.IsManaged(state, key) ||
                     expired.Find(m.Id) is not { } terminal || !terminal.IsTimeout(now) || !terminal.IsFinished(now) ||
                     m.ProofHash is null || budget.Awaiting.GetValueOrDefault(m.Id) != m.ProofHash ||
-                    Proof(m.Function, terminal) != m.ProofHash) return;
+                    !MatchesProof(m.Function, terminal, m.ProofHash)) return;
                 state.SetQueue(key, expired.Remove(m.Id));
                 budget.Awaiting.Remove(m.Id);
                 result.ElementId = m.Id;
@@ -253,7 +253,10 @@ internal static class HttpAdmissionStore
                 bool completed = Complete(m, budget, state, now, result);
                 if (m.Action != HttpAdmissionAction.Callback && m.ProofHash is not null)
                 {
-                    if (!completed && budget.Awaiting.GetValueOrDefault(m.Id) == Pending + m.ProofHash)
+                    // A late response settles the transport, but an open strict attempt
+                    // must never become eligible for an ID-only legacy callback.
+                    if (!completed && budget.Awaiting.GetValueOrDefault(m.Id) == Pending + m.ProofHash &&
+                        !IsOpen(state.Queue("Queue:" + m.Function).Find(m.Id), m.Function, m.ProofHash))
                         budget.Awaiting.Remove(m.Id);
                     int attempt = budget.Slots.FindIndex(s => s.Owner.Length == 0 && s.Id == m.ProofHash);
                     if (attempt >= 0)
@@ -299,7 +302,31 @@ internal static class HttpAdmissionStore
                 budget.Slots.Add(slot with { Id = "" });
     }
 
+    private static bool IsOpen(QueueElement? item, string function, string proof) =>
+        item is not null && item.NumberOfTries() > 0 && item.RetryQueueElements[^1].EndTimeStamp == 0 &&
+        Proof(function, item) == proof;
+
+    internal static void RetireContracts(SlimDataState state, string function, HttpBudget? current = null)
+    {
+        var budget = current ?? Read(state.CapturePayload(), function);
+        if (budget is not { Awaiting.Count: > 0 }) return;
+        var queue = state.Queue("Queue:" + function);
+        int before = budget.Awaiting.Count;
+        foreach (var (id, contract) in budget.Awaiting)
+        {
+            string proof = contract.StartsWith(Pending, StringComparison.Ordinal) ? contract[Pending.Length..] : contract;
+            if (!IsOpen(queue.Find(id), function, proof)) budget.Awaiting.Remove(id);
+        }
+        if (current is null && before != budget.Awaiting.Count) Save(state, function, budget);
+    }
+
     private const string Pending = "pending:";
+
+    internal static bool MatchesProof(string function, QueueElement item, string contract)
+    {
+        string proof = Proof(function, item);
+        return contract == proof || contract == Pending + proof;
+    }
 
     internal static string Proof(string function, QueueElement item) =>
         StreamPublication.HashText(StreamPublication.Token(function, item.Id, item.GetTryNumber(),
@@ -358,11 +385,15 @@ internal static class HttpAdmissionStore
             if (awaiting) budget.Awaiting[m.Id] = expected;
             else budget.Awaiting.Remove(m.Id);
             if (DeadLetterStateMachine.IsManaged(state, key))
+            {
                 DeadLetterStateMachine.Apply(new DeadLetterMutation
                 {
                     Action = awaiting ? DeadLetterAction.AwaitingCallback : DeadLetterAction.Complete,
                     Function = m.Function, ElementId = m.Id, HttpStatus = m.Status, Source = m.Action == HttpAdmissionAction.Callback ? "Callback" : m.Source, NowTicks = now
                 }, state);
+                // Managed completion can sweep siblings during a batched mutation.
+                if (!awaiting && queue.HasExpired(now)) RetireContracts(state, m.Function, budget);
+            }
             else if (!awaiting)
                 SlimDataInterpreter.DoListCallbackAsync(new ListCallbackCommand
                 {

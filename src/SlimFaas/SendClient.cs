@@ -26,6 +26,7 @@ public interface ISendClient
 
 internal sealed class HttpPreparationException : Exception
 {
+    internal bool Expired { get; init; }
     public HttpPreparationException() { }
     public HttpPreparationException(string message) : base(message) { }
     public HttpPreparationException(string message, Exception innerException) : base(message, innerException) { }
@@ -90,6 +91,11 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
                 using HttpRequestMessage targetRequestMessage =
                     CreateTargetMessage(customRequest, new Uri(targetUrl), bodyOverrideStream);
                 slimFaasDefaultConfiguration.Transport.Apply(targetRequestMessage, customRequestFunctionName);
+                if (slimFaasDefaultConfiguration.DispatchDeadline is { } deadline)
+                {
+                    deadline.Check();
+                    targetRequestMessage.Options.Set(QueueDispatchDeadline.Option, deadline);
+                }
                 transportEntries++;
                 logger.LogAsyncTransportStage("enter-transport", customRequestFunctionName, elementId,
                     transportEntries, reservedPodIp, targetUrl, null);
@@ -121,6 +127,9 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
             logger.LogAsyncTransportStage(transportEntries == 0 ? "failed-before-transport" : "send-operation-failed",
                 customRequest.FunctionName, elementId, transportEntries, reservedPodIp, null, null);
             logger.LogErrorInSendHttpRequestAsyncToTo(e, customRequest.FunctionName, customRequest.Path);
+            if (transportEntries == 0 && slimFaasDefaultConfiguration.DispatchDeadline is { } deadline &&
+                (e is TimeoutException || deadline.Remaining <= TimeSpan.Zero))
+                throw new HttpPreparationException("Queue attempt expired before dispatch.", e) { Expired = true };
             if (transportEntries == 0 && slimFaasDefaultConfiguration.RequireDeliveryOutcome)
                 throw new HttpPreparationException("HTTP dispatch failed before transport.", e);
             throw;

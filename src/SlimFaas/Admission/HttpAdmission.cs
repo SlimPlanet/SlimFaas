@@ -276,24 +276,48 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         return [];
     }
 
-    internal async Task ReturnUnsentAsync(string function, QueueData item)
+    internal QueueDispatchDeadline Deadline(QueueData item) =>
+        new(state.Clock, item.LastRetryTimeTicks + item.HttpTimeoutTicks);
+
+    internal Task ReturnUnsentAsync(string function, QueueData item) =>
+        item.ProducerToken is null ? Task.CompletedTask : ReturnUnsentAsync(function, item.Id, item.TryNumber, item.ProducerToken);
+
+    internal async Task ReturnUnsentAsync(string function, string id, int attempt, string token)
     {
-        if (item.ProducerToken is null) return;
         var mutation = new HttpAdmissionMutation
         {
-            Function = function, Id = item.Id, Action = HttpAdmissionAction.ReturnUnsent,
-            ProofHash = StreamPublication.HashText(item.ProducerToken)
+            Function = function, Id = id, Action = HttpAdmissionAction.ReturnUnsent,
+            ProofHash = StreamPublication.HashText(token)
         };
         try
         {
             var result = await db.ExecuteHttpAdmissionAsync(mutation).ConfigureAwait(false);
             if (result.Applied) state.Changed.Pulse();
-            else logger.LogUnsentAttemptRejected(function, item.Id, item.TryNumber);
+            else logger.LogUnsentAttemptRejected(function, id, attempt);
         }
         catch (BatchQueueFullException)
         {
             // Do not hold the remaining prepared bodies while the batch queue is saturated.
             _ = BeginSettlement(mutation, mutation.ProofHash);
+        }
+    }
+
+    internal async Task<bool> FailPreparationAsync(string function, string id, int status, string token)
+    {
+        var mutation = new HttpAdmissionMutation
+        {
+            Function = function, Id = id, Action = HttpAdmissionAction.Response, Status = status,
+            Source = "Preparation", ProofHash = StreamPublication.HashText(token)
+        };
+        try
+        {
+            if ((await db.ExecuteHttpAdmissionAsync(mutation).ConfigureAwait(false)).Applied) state.Changed.Pulse();
+            return true;
+        }
+        catch (BatchQueueFullException)
+        {
+            _ = BeginSettlement(mutation, mutation.ProofHash);
+            return false;
         }
     }
 
@@ -313,7 +337,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         foreach (var item in queue.Expired(now))
         {
             if (!item.IsFinished(now) || !budget.Awaiting.TryGetValue(item.Id, out var proof) ||
-                proof != HttpAdmissionStore.Proof(function, item)) continue;
+                !HttpAdmissionStore.MatchesProof(function, item, proof)) continue;
             var result = await db.ExecuteHttpAdmissionAsync(new()
             {
                 Action = HttpAdmissionAction.ExpireCallback, Function = function, Id = item.Id, ProofHash = proof

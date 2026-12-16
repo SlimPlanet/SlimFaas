@@ -24,7 +24,8 @@ internal sealed record TrackedHttpRequest(
     Stream? OffloadedStream,
     CancellationTokenSource Cancellation,
     IReadOnlySet<int> HttpStatusRetries,
-    string? StrictToken = null);
+    string? StrictToken = null,
+    string? DispatchToken = null);
 
 internal readonly record struct CompletedHttpRequest(
     TrackedHttpRequest Request,
@@ -277,7 +278,7 @@ public class SlimQueuesWorker(
     {
         string functionName = function.Deployment;
         var proxy = new Proxy(replicasService, functionName);
-        PreparedHttpMessage?[] preparedMessages = await PrepareMessagesAsync(
+        var (preparedMessages, offloaded, abort) = await PrepareMessagesAsync(
             functionName,
             function.Admission?.Strict == true,
             messages,
@@ -285,8 +286,7 @@ public class SlimQueuesWorker(
             stoppingToken).ConfigureAwait(false);
         // An offloaded body delays every member of its batch, including inline requests.
         bool selectPod = UsesAdmission(function);
-        bool delayedBatch = !selectPod && admission is not null &&
-            preparedMessages.Any(m => m?.Request.OffloadedFileId is { Length: > 0 });
+        bool delayedBatch = !selectPod && admission is not null && offloaded;
         for (var index = 0; index < preparedMessages.Length; index++)
         {
             PreparedHttpMessage? prepared = preparedMessages[index];
@@ -300,6 +300,8 @@ public class SlimQueuesWorker(
             historyHttpService.SetTickLastCall(functionName, DateTime.UtcNow.Ticks);
             var configuration = new SlimFaasDefaultConfiguration
             {
+                DispatchDeadline = message.ProducerToken is not null && message.HttpTimeoutTicks > 0
+                    ? admission?.Deadline(message) : null,
                 RequireDeliveryOutcome = function.Admission?.Strict == true,
                 Transport = function.Configuration.HttpTransport,
                 HttpTimeout = function.Configuration.DefaultAsync.HttpTimeout,
@@ -320,14 +322,14 @@ public class SlimQueuesWorker(
                 ? message.ReservedIp
                 : index < reservedIps.Count ? reservedIps[index] : string.Empty;
             string? pinned = null;
-            if (selectPod || delayedBatch && message.ProducerToken is not null)
+            if (abort || selectPod || delayedBatch && message.ProducerToken is not null)
             {
-                bool current = admission!.OwnsAttempt(functionName, message);
-                if (current && selectPod) pinned = admission.AsyncAddress(function, reservedIp);
+                bool current = !abort && admission!.OwnsAttempt(functionName, message);
+                if (current && selectPod) pinned = admission!.AsyncAddress(function, reservedIp);
                 if (!current || selectPod && pinned is null)
                 {
                     if (offloadedStream is not null) await offloadedStream.DisposeAsync();
-                    await admission.ReturnUnsentAsync(functionName, message);
+                    await admission!.ReturnUnsentAsync(functionName, message);
                     continue;
                 }
             }
@@ -375,13 +377,13 @@ public class SlimQueuesWorker(
                 offloadedStream,
                 requestCancellation,
                 function.Configuration.DefaultAsync.HttpStatusRetries.ToHashSet(),
-                function.Admission?.Strict == true ? message.ProducerToken : null);
+                function.Admission?.Strict == true ? message.ProducerToken : null, message.ProducerToken);
             active[message.Id] = tracked;
             _ = ObserveCompletionAsync(responseTask, tracked);
         }
     }
 
-    private async Task<PreparedHttpMessage?[]> PrepareMessagesAsync(
+    private async Task<(PreparedHttpMessage?[] Items, bool Offloaded, bool Abort)> PrepareMessagesAsync(
         string functionName,
         bool strict,
         IList<QueueData> messages,
@@ -390,6 +392,7 @@ public class SlimQueuesWorker(
     {
         var prepared = new PreparedHttpMessage?[messages.Count];
         var offloadedIndexes = new List<int>();
+        bool abort = false;
         for (var index = 0; index < messages.Count; index++)
         {
             QueueData message = messages[index];
@@ -416,8 +419,8 @@ public class SlimQueuesWorker(
             catch (Exception exception)
             {
                 logger.LogUnableToDeserializeAsyncRequestFunctionName(exception, functionName, message.Id);
-                await FailPreparationAsync(functionName, message.Id, strict ? message.ProducerToken : null,
-                    StatusCodes.Status500InternalServerError);
+                if (!await FailPreparationAsync(functionName, message.Id, strict ? message.ProducerToken : null,
+                        StatusCodes.Status500InternalServerError)) abort = true;
                 continue;
             }
 
@@ -426,8 +429,8 @@ public class SlimQueuesWorker(
                 offloadedIndexes.Add(index);
         }
 
-        if (offloadedIndexes.Count == 0)
-            return prepared;
+        if (offloadedIndexes.Count == 0 || abort)
+            return (prepared, offloadedIndexes.Count > 0, abort);
 
         try
         {
@@ -442,14 +445,18 @@ public class SlimQueuesWorker(
                 {
                     PreparedHttpMessage message = prepared[index]!;
                     Stream? stream = await OpenOffloadedBodyAsync(
-                        functionName,
                         message.Message.Id,
-                        strict ? message.Message.ProducerToken : null,
                         message.Request,
                         token).ConfigureAwait(false);
-                    prepared[index] = stream is null
-                        ? null
-                        : message with { OffloadedStream = stream };
+                    if (stream is not null)
+                    {
+                        prepared[index] = message with { OffloadedStream = stream };
+                        return;
+                    }
+                    prepared[index] = null;
+                    if (!await FailPreparationAsync(functionName, message.Message.Id,
+                            strict ? message.Message.ProducerToken : null, OffloadedBodyUnavailableStatusCode))
+                        Volatile.Write(ref abort, true);
                 }).ConfigureAwait(false);
         }
         catch
@@ -464,13 +471,11 @@ public class SlimQueuesWorker(
 
         // Preparation may complete out of order, but dispatch below consumes this indexed
         // array in the original dequeue order and therefore preserves FIFO delivery order.
-        return prepared;
+        return (prepared, true, abort);
     }
 
     private async Task<Stream?> OpenOffloadedBodyAsync(
-        string functionName,
         string queueElementId,
-        string? proof,
         CustomRequest request,
         CancellationToken cancellationToken)
     {
@@ -483,16 +488,14 @@ public class SlimQueuesWorker(
             byte[]? metadataBytes = await db.GetAsync(metadataKey).ConfigureAwait(false);
             if (metadataBytes is null || metadataBytes.Length == 0)
             {
-                await MarkOffloadedBodyUnavailableAsync(
-                    functionName, queueElementId, proof, request.OffloadedFileId, "metadata not found").ConfigureAwait(false);
+                logger.LogUnableToLoadOffloadedBodyFor2(request.OffloadedFileId, "metadata not found", queueElementId);
                 return null;
             }
 
             DataSetMetadata? metadata = MemoryPackSerializer.Deserialize<DataSetMetadata>(metadataBytes);
             if (metadata is null || string.IsNullOrWhiteSpace(metadata.Sha256Hex))
             {
-                await MarkOffloadedBodyUnavailableAsync(
-                    functionName, queueElementId, proof, request.OffloadedFileId, "metadata invalid").ConfigureAwait(false);
+                logger.LogUnableToLoadOffloadedBodyFor2(request.OffloadedFileId, "metadata invalid", queueElementId);
                 return null;
             }
             if (logger.IsEnabled(LogLevel.Debug))
@@ -507,15 +510,13 @@ public class SlimQueuesWorker(
                 cancellationToken).ConfigureAwait(false);
             if (pulled.Stream is null)
             {
-                await MarkOffloadedBodyUnavailableAsync(
-                    functionName, queueElementId, proof, request.OffloadedFileId, "file not found in cluster").ConfigureAwait(false);
+                logger.LogUnableToLoadOffloadedBodyFor2(request.OffloadedFileId, "file not found in cluster", queueElementId);
             }
             return pulled.Stream;
         }
         catch (Exception exception)
         {
             logger.LogUnableToLoadOffloadedBodyFor(exception, request.OffloadedFileId, queueElementId);
-            await FailPreparationAsync(functionName, queueElementId, proof, OffloadedBodyUnavailableStatusCode);
             return null;
         }
     }
@@ -569,6 +570,17 @@ public class SlimQueuesWorker(
             while (_completedRequests.TryPeek(out CompletedHttpRequest completed))
             {
                 TrackedHttpRequest request = completed.Request;
+                if (completed.Error is HttpPreparationException { Expired: true } && request.DispatchToken is { } token)
+                {
+                    if (callbacks.Count != 0) break;
+                    await admission!.ReturnUnsentAsync(request.FunctionName, request.Id, request.TryNumber, token);
+                    _completedRequests.TryDequeue(out _);
+                    if (processingRequests.TryGetValue(request.FunctionName, out var activeRequests) &&
+                        activeRequests.TryGetValue(request.Id, out var tracked) && ReferenceEquals(request, tracked))
+                        activeRequests.Remove(request.Id);
+                    RecordCompletion(request.FunctionName, request.TargetIp, request.ActivityId);
+                    continue;
+                }
                 if (request.StrictToken is not null)
                 {
                     if (callbacks.Count != 0) break;
@@ -577,7 +589,8 @@ public class SlimQueuesWorker(
                     foreach (var next in _completedRequests)
                     {
                         var owner = next.Request;
-                        if (pending.Count == 128 || owner.StrictToken is null || owner.FunctionName != request.FunctionName)
+                        if (pending.Count == 128 || owner.StrictToken is null || owner.FunctionName != request.FunctionName ||
+                            next.Error is HttpPreparationException { Expired: true })
                             break;
                         pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
                             owner.StrictToken, next.Source));
@@ -872,30 +885,17 @@ public class SlimQueuesWorker(
             historyHttpService.SetTickLastCall(functionName, DateTime.UtcNow.Ticks);
     }
 
-    private async Task MarkOffloadedBodyUnavailableAsync(
-        string functionName,
-        string queueElementId,
-        string? proof,
-        string fileId,
-        string reason)
-    {
-        logger.LogUnableToLoadOffloadedBodyFor2(fileId, reason, queueElementId);
-        await FailPreparationAsync(functionName, queueElementId, proof, OffloadedBodyUnavailableStatusCode);
-    }
-
-    private async Task FailPreparationAsync(string functionName, string queueElementId, string? proof, int status)
+    private async Task<bool> FailPreparationAsync(string functionName, string queueElementId, string? proof, int status)
     {
         if (proof is not null)
-        {
-            await admission!.CompleteAsync(functionName, queueElementId, status, proof, "Preparation");
-            return;
-        }
+            return await admission!.FailPreparationAsync(functionName, queueElementId, status, proof);
         await slimFaasQueue.ListCallbackAsync(
             functionName,
             new ListQueueItemStatus
             {
                 Items = [new QueueItemStatus(queueElementId, status)]
             }).ConfigureAwait(false);
+        return true;
     }
 
     private static string? FormatTags(IDictionary<string, string>? tags) =>

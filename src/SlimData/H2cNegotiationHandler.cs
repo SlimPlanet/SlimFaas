@@ -2,6 +2,18 @@ using System.Net;
 
 namespace SlimData;
 
+internal readonly record struct QueueDispatchDeadline(TimeProvider Clock, long Ticks)
+{
+    internal static readonly HttpRequestOptionsKey<QueueDispatchDeadline> Option = new("SlimFaas.QueueDeadline");
+
+    internal TimeSpan Remaining => TimeSpan.FromTicks(Ticks - Clock.GetUtcNow().Ticks);
+
+    internal void Check()
+    {
+        if (Remaining <= TimeSpan.Zero) throw new TimeoutException("Queue attempt expired before dispatch.");
+    }
+}
+
 /// <summary>Negotiate before sending the request. HTTPS uses the socket handler's ALPN policy.</summary>
 internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunctionName = false) : DelegatingHandler
 {
@@ -33,7 +45,14 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
         try
         {
             probe = cache.Resolve(key, uri);
-            observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (request.Options.TryGetValue(QueueDispatchDeadline.Option, out var deadline))
+            {
+                var remaining = deadline.Remaining;
+                if (remaining <= TimeSpan.Zero) throw new TimeoutException("Queue attempt expired before discovery.");
+                observation = await probe.WaitAsync(remaining, deadline.Clock, cancellationToken).ConfigureAwait(false);
+                deadline.Check();
+            }
+            else observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
         }
         catch

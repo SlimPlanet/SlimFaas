@@ -334,6 +334,7 @@ internal static class DeadLetterStateMachine
             return;
         var queue = state.Queue(key);
         if (queue.Count == 0) return;
+        bool expired = queue.HasExpired(now);
         foreach (var original in queue.Expired(now).Concat(queue.Finished))
         {
             var element = original;
@@ -388,6 +389,7 @@ internal static class DeadLetterStateMachine
             Remove(state, DeadLetterKeys.Active(function), element.Id);
         }
         state.SetQueue(key, queue);
+        if (expired) HttpAdmissionStore.RetireContracts(state, function);
         Prune(state, function, now);
     }
 
