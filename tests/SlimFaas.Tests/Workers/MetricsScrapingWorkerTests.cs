@@ -466,6 +466,88 @@ namespace SlimFaas.Tests.Workers
         }
 
         [Fact]
+        public async Task Late_result_from_a_replaced_path_cannot_reopen_admission_for_the_same_pod()
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0] with { Uid = "A", Annotations = PromAnns(path: "/old") };
+            a = a with { Pods = [pod], Replicas = 1, Admission = new()
+            {
+                Sync = new(AdmissionMode.Local), Shared = new() { MaxConcurrencyQuery = "max(slots)" }
+            } };
+            var config = new ScaleConfig
+            {
+                Sources = [new("jobs", Assert.Single(pod.GetMetricsTargets()))],
+                Triggers = [new(Query: "max(backlog)", Threshold: 10, Source: "jobs")]
+            };
+            var b = new DeploymentInformation("sleeping", "ns", [], new(), 0, Scale: config);
+            var source = ExternalMetricsSource.Resolve("ns", b.Deployment, config, "jobs")!;
+            var health = new ExternalMetricsSourceStore();
+            var state = new AdmissionState();
+            var store = CreateStore(out var registry, "slots", "backlog");
+            var snapshot = new DeploymentsInformations([a, b], new(1, []), []);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delayed = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var http = new HttpClient(new DelegateHttpHandler((request, _) =>
+            {
+                if (request.RequestUri!.AbsolutePath == "/new")
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("slots 0\n") });
+                started.TrySetResult();
+                return delayed.Task;
+            }));
+            using var worker = NewWorker(snapshot, http, true, store, registry, externalSources: health,
+                scrapingEnabled: false, admission: state, delayMs: 10000);
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                snapshot.Functions[0] = a with { Pods = [pod with { Annotations = PromAnns(path: "/new") }] };
+                await WaitUntilAsync(() => state.Sample(a.Deployment, "A")?.Capacity == 0, TimeSpan.FromSeconds(3));
+                delayed.SetResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("slots 7\nbacklog 20\n") });
+                // The still-live external consumer confirms that /old finished parsing.
+                await WaitUntilAsync(() => health.Get(source.Identity).State == ScalerState.Valid, TimeSpan.FromSeconds(3));
+                Assert.Equal(0, state.Sample(a.Deployment, "A")!.Capacity);
+            }
+            finally
+            {
+                delayed.TrySetCanceled();
+                await worker.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [Fact]
+        public async Task Fixed_shared_scrape_selects_only_the_two_consumers_and_separates_history()
+        {
+            var a = BuildDeploymentsForScrape().Functions[0];
+            var pod = a.Pods[0];
+            a = a with { Pods = [pod], Replicas = 1, Scale = new() { Triggers = [new(Query: "max(slots)", Threshold: 1)] } };
+            string url = Assert.Single(pod.GetMetricsTargets());
+            var config = new ScaleConfig
+            {
+                Sources = [new("jobs", url)], Triggers = [new(Query: "max(backlog)", Threshold: 10, Source: "jobs")]
+            };
+            var b = new DeploymentInformation("sleeping", "ns", [], new(), 0, Scale: config);
+            var other = new DeploymentInformation("other", "ns", [Pod("other", "10.1.0.4", "other", PromAnns())],
+                new(), 1, Scale: new() { Triggers = [new(Query: "max(latency)", Threshold: 1)] });
+            var source = ExternalMetricsSource.Resolve("ns", b.Deployment, config, "jobs")!;
+            var health = new ExternalMetricsSourceStore();
+            var store = CreateStore(out var registry, "slots", "backlog", "latency");
+            int reads = 0;
+            using var http = new HttpClient(new DelegateHttpHandler((request, _) =>
+            {
+                if (request.RequestUri!.AbsoluteUri == url) Interlocked.Increment(ref reads);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent("slots 7\nbacklog 20\nlatency 1\n") });
+            }));
+            using var worker = NewWorker(new([a, b, other], new(1, []), []), http, true, store, registry, delayMs: 10000,
+                scrapingEnabled: false, externalSources: health, metricsScrapingOptions: new() { MaxSelectedSeriesPerTarget = 2 });
+            await RunUntilAndStopAsync(worker, () => health.Get(source.Identity).State == ScalerState.Valid, TimeSpan.FromSeconds(3));
+            Assert.Equal(1, reads);
+            var histories = Assert.Single(store.Snapshot()).Value;
+            Assert.Equal(["slots"], histories[a.Deployment][pod.Ip].Keys);
+            Assert.Equal(["backlog"], histories[source.Identity][pod.Ip].Keys);
+        }
+
+        [Fact]
         public async Task A_debug_query_adds_workers_only_to_the_requested_named_source_without_admission()
         {
             const string url = "http://exporter:9090/metrics";
@@ -933,7 +1015,7 @@ namespace SlimFaas.Tests.Workers
 
                 master.IsMaster = true;
                 await WaitUntilAsync(
-                    () => Volatile.Read(ref requestCount) > 0,
+                    () => Volatile.Read(ref requestCount) > 0 && store.LatestTimestamp > persistedTimestamp,
                     TimeSpan.FromSeconds(5));
 
                 var snapshot = store.Snapshot();

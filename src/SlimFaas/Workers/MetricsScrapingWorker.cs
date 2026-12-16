@@ -155,6 +155,8 @@ public class MetricsScrapingWorker(
                 // Si aucune cible annotée prometheus n'existe, on ne fait rien
                 if (targetsByDeployment.Count == 0)
                 {
+                    foreach (var target in _adaptive.Values) target.Retire();
+                    _adaptive.Clear();
                     await DelayUntilNextScrapeCycleAsync(
                         cycleStartedTimestamp,
                         loopIntervalMilliseconds,
@@ -322,6 +324,12 @@ public class MetricsScrapingWorker(
         internal long Due;
         internal int Failures;
         internal bool Success;
+        internal readonly Lock Publication = new();
+        internal volatile bool Retired;
+        internal void Retire()
+        {
+            lock (Publication) Retired = true;
+        }
     }
 
     private sealed record Consumer(string Name, AdaptiveTarget? Target, ExternalMetricsSource? Source, bool History);
@@ -362,7 +370,10 @@ public class MetricsScrapingWorker(
                     if (!_adaptive.TryGetValue(identity, out var item) || item.Uid != uid || item.Term != term ||
                         item.Policy.MaxConcurrencyQuery != config.Shared.MaxConcurrencyQuery ||
                         item.Policy.ScrapeMs != config.Shared.ScrapeMs || !item.Policy.Rules.SequenceEqual(config.Shared.Rules))
+                    {
+                        item?.Retire();
                         _adaptive[identity] = item = new(uid, term, config.Shared);
+                    }
                     if (_running.ContainsKey(url)) continue;
                     int interval = Interval(config.Shared.ScrapeMs, demand, admission.Sample(function.Deployment, uid),
                         admission.Load(function.Deployment).RunningOn(uid));
@@ -373,7 +384,8 @@ public class MetricsScrapingWorker(
                 }
             }
         }
-        foreach (var key in _adaptive.Keys.Where(key => !live.Contains(key)).ToArray()) _adaptive.Remove(key);
+        foreach (var key in _adaptive.Keys.Where(key => !live.Contains(key)).ToArray())
+            if (_adaptive.Remove(key, out var retired)) retired.Retire();
         foreach (var (pair, deadline) in _historyDue.ToArray())
         {
             if (live.Contains(pair)) continue;
@@ -447,11 +459,16 @@ public class MetricsScrapingWorker(
 
     private HashSet<string> HistoryNames(Consumer consumer, IReadOnlyCollection<string> registered)
     {
-        if (consumer is { Target: null, Source: null }) return new(registered, StringComparer.Ordinal);
         var names = new HashSet<string>(StringComparer.Ordinal);
         if (scrapingGuard.IsEnabled && requestedMetricsRegistry is RequestedMetricsRegistry registry)
             names.UnionWith(registry.DebugMetrics(consumer.Source?.Identity));
         var function = replicasService.Deployments.FindFunction(consumer.Source?.Function ?? consumer.Name);
+        if (consumer.Source is null && consumer.Name == "slimfaas")
+            names.UnionWith(MetricsWorker.RequestedQueueMetrics(registered));
+        // Custom registries without per-source debug information expose only the global selection.
+        if (consumer is { Target: null, Source: null } && scrapingGuard.IsEnabled &&
+            requestedMetricsRegistry is not RequestedMetricsRegistry && function?.Scale is not { Triggers.Count: > 0 })
+            names.UnionWith(registered);
         if (function?.Scale is not { } config) return names;
         foreach (var trigger in config.Triggers)
         {
@@ -562,8 +579,13 @@ public class MetricsScrapingWorker(
                 }
                 var sample = target.Evaluator.Evaluate(c.Name, target.Uid, target.Term, 0,
                     admission!.Now, target.IntervalMs, parsed.Metrics);
-                target.Success = parsed.Status == PrometheusStreamParseStatus.Success;
-                if (admission.PublishLocal(sample)) queues?.Pulse();
+                // Retiring one consumer must not cancel a shared external read.
+                lock (target.Publication)
+                {
+                    if (target.Retired || !IsCurrent()) continue;
+                    target.Success = parsed.Status == PrometheusStreamParseStatus.Success;
+                    if (admission.PublishLocal(sample)) queues?.Pulse();
+                }
             }
             if (parsed.Status != PrometheusStreamParseStatus.Success)
             {
@@ -575,6 +597,7 @@ public class MetricsScrapingWorker(
             foreach (var c in consumers)
             {
                 if (!IsCurrent()) return;
+                if (c.Target?.Retired == true) continue;
                 if (c.History && elapsed < historyTimeout)
                 {
                     var values = consumers.Length == 1 && c.Target is null

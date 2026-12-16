@@ -22,6 +22,9 @@ public class MetricsWorker(
         "slimfaas_function_queue_retry_pending_items"
     ];
 
+    internal static IEnumerable<string> RequestedQueueMetrics(IReadOnlyCollection<string> names) =>
+        QueueMetricNames.Where(names.Contains);
+
     internal static bool NeedsQueueMetrics(IReadOnlyCollection<string> names) =>
         QueueMetricNames.Any(names.Contains);
 
