@@ -167,7 +167,18 @@ spec:
         SlimFaas/StreamMaxAge: "24h"
         SlimFaas/StreamMaxLength: "100000"
         SlimFaas/TimeoutSecondBeforeSetReplicasMin: "8"
-        SlimFaas/NumberParallelRequest: "2"
+        SlimFaas/NumberParallelRequest: "10"
+        SlimFaas/NumberParallelRequestPerPod: "10"
+        SlimFaas/Admission: |
+          {
+            "Shared": {
+              "MaxConcurrencyQuery": "max(application_max_concurrency)",
+              "Rules": [{"Query":"max(worker_queue_depth)","StopAt":7,"ResumeAt":1}],
+              "ScrapeMs": {"Idle":5000,"Active":1000,"Pressure":250}
+            },
+            "Sync": {"Mode":"Strict","MaxPendingPerGateway":128,"MaxWaitSeconds":120},
+            "Async": {"UseMetrics":false}
+          }
         SlimFaas/MinActiveReplicas: "1"
         SlimFaas/DependsOn: "fibonacci1,mysql"
         prometheus.io/path: /metrics
@@ -195,6 +206,11 @@ spec:
             timeoutSeconds: 1
             successThreshold: 1
             failureThreshold: 3
+          env:
+            - name: AdmissionTour
+              value: "true"
+            - name: SlimFaas__FunctionName
+              value: fibonacci2
           envFrom:
             - configMapRef:
                 name: fibonacci-listeners

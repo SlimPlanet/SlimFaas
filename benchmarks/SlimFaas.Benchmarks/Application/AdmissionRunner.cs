@@ -15,8 +15,8 @@ internal static class AdmissionRunner
     {
         string scenario = args.Get("scenario", "mixed");
         if (scenario is not ("mixed" or "warm")) throw new ArgumentException("Expected warm or mixed.");
-        var nodes = args.GetUriList("node-urls", "http://127.0.0.1:30121,http://127.0.0.1:30122,http://127.0.0.1:30123");
-        string function = Uri.EscapeDataString(args.Get("function", "fibonacci1"));
+        var nodes = args.GetUriList("node-urls", "http://127.0.0.1:30021,http://127.0.0.1:30022,http://127.0.0.1:30023");
+        string function = Uri.EscapeDataString(args.Get("function", "fibonacci2"));
         int count = args.GetInt("messages", 200, 1, 100000);
         int concurrency = args.GetInt("concurrency", 16, 1, 1024);
         string output = Path.GetFullPath(args.Get("output", "artifacts/admission"));

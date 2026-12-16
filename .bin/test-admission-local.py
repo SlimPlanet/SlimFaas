@@ -2,6 +2,7 @@
 """Exercise the admission tour with a dedicated Native AOT cluster and real HTTP clients."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHAOS = runpy.run_path(str(ROOT / ".bin/test-slimdata-local-chaos.py"))
 Campaign = CHAOS["Campaign"]
 wait_until = CHAOS["wait_until"]
-PATH = "/function/fibonacci1"
+PATH = "/function/fibonacci2"
 EVENTS = b"event: ready\ndata: hello\n\ndata: done\n\n"
 
 
@@ -40,16 +41,29 @@ class AdmissionCluster(Campaign):
         self.log = self.output / "supervisor-0.log"
         self.runtime = args.runtime.resolve(strict=True)
         worker = args.worker.resolve(strict=True)
-        manifest = (ROOT / "slimfaas.local.admission.yaml").read_text()
-        self.manifest = self.output / "local.yaml"
-        self.manifest.write_text(manifest.replace("samples/Fibonacci", str(worker.parent))
-            .replace("dotnet, run, --project, Fibonacci.csproj, --no-launch-profile", "dotnet, Fibonacci.dll")
-            .replace('"Mode":"Strict"', f'"Mode":"{mode}"')
-            .replace('"MaxPendingPerGateway":128,"MaxWaitSeconds":120', '"MaxPendingPerGateway":1,"MaxWaitSeconds":6'))
+        # Keep the demo policy and isolate the fault test's ports, storage and worker.
+        base = (ROOT / "slimfaas.local.yaml").read_text()
+        function = base.split("  fibonacci2:", 1)[1].split("  fibonacci3:", 1)[0]
+        policy, _ = json.JSONDecoder().raw_decode(function.split("SlimFaas/Admission: |", 1)[1].lstrip())
+        policy["Sync"].update(Mode=mode, MaxPendingPerGateway=1, MaxWaitSeconds=6)
+        self.overlay = self.output / "faults.yaml"
+        self.overlay.write_text(CHAOS["manifest_yaml"]({
+            "cluster": {"entrypointPort": 30120, "nodeHttpPortBase": 30121,
+                        "nodeH2cPortBase": 30131, "raftPortBase": self.raft},
+            "state": {"directory": str(self.output / "state")},
+            "processPorts": {"from": 6100, "to": 6199},
+            "functions": {"fibonacci2": {
+                "command": ["dotnet", str(worker)], "workingDirectory": str(worker.parent),
+                "environment": {"SlimFaas__BaseUrl": "http://127.0.0.1:30120"},
+                "annotations": {"SlimFaas/DependsOn": "", "SlimFaas/Admission": json.dumps(policy)}
+            }},
+            "jobs": {job: {"annotations": {"SlimFaas/Schedules": "[]"}} for job in ("fibonacci", "fibonacci5")}
+        }))
 
     def start(self):
         with self.log.open("wb") as stream:
-            self.process = subprocess.Popen([self.runtime, "local", "up", "-f", self.manifest],
+            self.process = subprocess.Popen([self.runtime, "local", "up", "-f", ROOT / "slimfaas.local.yaml",
+                                             "-f", self.overlay],
                                             start_new_session=True, stdout=stream, stderr=subprocess.STDOUT)
         def ready():
             if self.process.poll() is not None:
@@ -103,10 +117,10 @@ class AdmissionCluster(Campaign):
                 assert sorted(statuses) == [(0, b"429"), (0, b"429"), (28, b"000")], statuses
                 time.sleep(.15)
             assert b"Hello Called with name: overflow" not in self.log.read_bytes()
-            queued = read(30121, "/async-function/fibonacci1/compute", "-H", "Content-Type: application/json",
+            queued = read(30121, "/async-function/fibonacci2/compute", "-H", "Content-Type: application/json",
                           "-d", '{"input":10}', "-w", "%{http_code}")
             assert queued.endswith(b"202"), queued
-            wait_until("queued without a dispatch", lambda: b'slimfaas_function_queue_ready_items{function="fibonacci1"} 1'
+            wait_until("queued without a dispatch", lambda: b'slimfaas_function_queue_ready_items{function="fibonacci2"} 1'
                        in read(30121, "/metrics"), 4)
             self.verify_failover()
             assert b"[fib] body:" not in self.log.read_bytes()

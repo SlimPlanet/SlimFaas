@@ -1,0 +1,37 @@
+meta {
+  name: Stream a chat response
+  type: http
+  seq: 12
+}
+
+post {
+  url: {{baseUrl}}/function/fibonacci2/v1/chat/completions?delay=100
+  body: json
+  auth: none
+}
+
+params:query {
+  delay: 100
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {"stream":true,"messages":[{"role":"user","content":"Hello"}]}
+}
+
+tests {
+  test("The simulated chat stream ends with the original DONE event", function () {
+    expect(res.getStatus()).to.equal(200);
+    const events = res.getBody().trim().split("\n\n");
+    expect(events.length).to.equal(2);
+    expect(JSON.parse(events[0].slice(6)).choices[0].delta.content).to.equal("Hello");
+    expect(events[1]).to.equal("data: [DONE]");
+  });
+}
+
+docs {
+  This is a local OpenAI-compatible response. No model or API key is needed.
+}

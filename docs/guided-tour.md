@@ -109,37 +109,41 @@ Expect a greeting, a Fibonacci result (`55` for input `10`), a PNG download and 
 
 ### Share seven worker slots
 
-For this optional exercise use the repository checkout, the .NET SDK and a separate terminal. From the repository root, start a dedicated three-gateway cluster. Its sample worker starts on demand. Stop it with Ctrl+C when finished.
+Keep using the same `BASE_URL` and dashboard. The standard Local, Compose and Kubernetes demos run this exercise on `fibonacci2`. Its worker advertises **seven** slots against a static ceiling of ten. All gateways share that limit in `Strict` mode.
+
+**In Bruno**, run **Tour → 02 Functions → 11–14** in order. These requests also run automatically as part of the full **Tour**. The last request opens seven short streams, enqueues one task and checks the queue while the streams finish. Watch `fibonacci2` in the dashboard for about ten seconds. Let the test finish before trying the same steps with cURL.
+
+**With cURL**, first inspect the two finite streams and a worker error. The chat endpoint simulates an OpenAI-compatible response without an API key or model.
 
 ```bash
-dotnet run --project src/SlimFaas --no-launch-profile -- local up -f "$PWD/slimfaas.local.admission.yaml"
-```
-
-Use a second terminal. The worker simulates a generic SSE feed and an OpenAI-compatible streaming response. No model or API key is required.
-
-```bash
-gateway=http://127.0.0.1:30120
-worker="$gateway/function/fibonacci1"
-curl -iN "$worker/tour/events"
-curl -iN -H 'Content-Type: application/json' -d '{"stream":true}' "$worker/v1/chat/completions"
+worker="$BASE_URL/function/fibonacci2"
+curl -iN "$worker/tour/events?delay=100"
+curl -iN -H 'Content-Type: application/json' --data '{"stream":true}' "$worker/v1/chat/completions?delay=100"
 curl -i "$worker/tour/events?status=429"
 ```
 
-Look for the original events, the final `[DONE]` in the chat response and the worker's `Retry-After` on 429. Now occupy all seven slots across three gateways. The first stream ends early. The other six hold the queue-depth rule closed.
+Look for `data: done`, then `data: [DONE]` in the chat response. The last call deliberately returns 429 with the worker's `Retry-After: 3` header.
+
+Now occupy the seven slots. The first stream closes after five seconds and the other six close after nine. Run the block together.
 
 ```bash
+streams=()
 for i in {0..6}; do
-  delay=15000
-  if [ "$i" = 0 ]; then delay=8000; fi
-  curl -fsSN "http://127.0.0.1:$((30121 + i % 3))/function/fibonacci1/tour/events?delay=$delay" &
+  delay=9000
+  if [ "$i" = 0 ]; then delay=5000; fi
+  curl -fsSN "$worker/tour/events?delay=$delay" &
+  streams+=("$!")
 done
-sleep 3
-curl -i -H 'Content-Type: application/json' -d '{"input":10}' "$gateway/async-function/fibonacci1/compute"
-curl -fsS http://127.0.0.1:30121/metrics | grep '^slimfaas_function_queue_.*fibonacci1'
-wait
+sleep 1
+curl -i -H 'Content-Type: application/json' --data '{"input":10}' "$BASE_URL/async-function/fibonacci2/compute"
+sleep 2
+curl -fsS "$BASE_URL/metrics" | grep '^slimfaas_function_queue_.*fibonacci2'
+sleep 4
+curl -fsS "$BASE_URL/metrics" | grep '^slimfaas_function_queue_.*fibonacci2'
+wait "${streams[@]}"
 ```
 
-The worker advertises seven slots against a static ceiling of ten. The queued request gets 202 and waits. With `Async.UseMetrics` set to `false`, the first free slot allows delivery while the rule still blocks sync calls. Set it to `true` in the manifest and restart to make delivery wait until the worker reports a depth of one or less. See [per-pod admission](functions.md#per-pod-admission) for all modes.
+The async POST returns 202. The first metrics snapshot should show one ready item and zero running or retrying items. When the first stream closes, the queued task can use its slot. The second snapshot should show an empty queue while the other six streams continue. The queue-depth rule still blocks new synchronous calls until depth falls to one. Here `Async.UseMetrics` is `false`, so async delivery shares the capacity limit and skips that rule. See [per-pod admission](functions.md#per-pod-admission) for the other modes.
 
 ### Understand private access
 

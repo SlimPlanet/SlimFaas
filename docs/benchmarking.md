@@ -6,7 +6,7 @@ PromQL scale-out.
 
 ## Per-pod admission
 
-Start the [admission tour](guided-tour.md#share-seven-worker-slots) and warm each gateway with a call to `/function/fibonacci1/hello/admission`. Run each scenario separately from the repository root. Build the Release driver before measuring.
+Start the [standard local demo](get-started-local.md) with its built-in [admission scenario](guided-tour.md#share-seven-worker-slots) on `fibonacci2`. Warm each gateway with a call to `/function/fibonacci2/hello/admission`. Run each scenario separately from the repository root. Build the Release driver before measuring.
 
 ```bash
 dotnet build benchmarks/SlimFaas.Benchmarks -c Release
@@ -16,9 +16,9 @@ dotnet "$driver" admission --scenario mixed --concurrency 16 --messages 240 --ou
 dotnet "$driver" report --campaign artifacts/admission --output artifacts/admission/export.md
 ```
 
-The driver rotates requests across ports 30121–30123. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts.
+The driver rotates requests across ports 30021–30023. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts.
 
-For a fixed control, set all three `ScrapeMs` values to 250. Compare the same binary and workload against the adaptive intervals. To check the disabled path, remove the entire admission annotation on both revisions.
+For a fixed control, set all three `ScrapeMs` values to 250. Compare the same binary and workload against the adaptive intervals. To check the disabled path, remove the entire `SlimFaas/Admission` annotation from `fibonacci2` on both revisions.
 
 For real failover on a POSIX host with HTTP/2-capable curl, stop the tour and use fresh output directories. Pass a published Native AOT executable and the published sample to the fault test. It starts its own cluster and suspends the elected gateway while seven streams occupy the worker.
 

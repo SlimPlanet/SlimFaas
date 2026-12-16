@@ -173,6 +173,12 @@ request 200 POST /function/fibonacci1/fibonacci -H 'Content-Type: application/js
 jq -e '.result == 55' "$TOUR_TMP/body" >/dev/null
 request 200 GET /function/fibonacci2/download
 [[ $(od -An -tx1 -N8 "$TOUR_TMP/body" | tr -d ' \n') == '89504e470d0a1a0a' ]]
+request 200 GET '/function/fibonacci2/tour/events?delay=10'
+printf 'event: ready\ndata: hello\n\ndata: done\n\n' | cmp - "$TOUR_TMP/body"
+request 200 POST '/function/fibonacci2/v1/chat/completions?delay=10' -H 'Content-Type: application/json' --data '{"stream":true}'
+grep -Fxq 'data: [DONE]' "$TOUR_TMP/body"
+request 429 GET '/function/fibonacci2/tour/events?status=429'
+grep -Eiq '^retry-after: 3[[:space:]]*$' "$TOUR_TMP/headers"
 request 200 GET /function/fibonacci3/hello/tour
 request 200 POST /function/fibonacci3/fibonacci-recursive -H 'Content-Type: application/json' --data '{"input":5}'
 request 404 GET /function/unknown-tour-function/hello/tour

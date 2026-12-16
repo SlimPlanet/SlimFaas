@@ -17,6 +17,7 @@ if (builder.Configuration.GetValue<int?>("Fibonacci:H2cPort") is int h2cPort)
 }
 
 IServiceCollection serviceCollection = builder.Services;
+string functionName = builder.Configuration["SlimFaas:FunctionName"] ?? "fibonacci1";
 string slimFaasBaseUrl = (
     builder.Configuration["SlimFaas:BaseUrl"] ??
     "http://slimfaas.slimfaas-demo.svc.cluster.local:5000").TrimEnd('/');
@@ -297,7 +298,7 @@ app.MapPost("/computeWithCallback", async (
 
             using var req = new HttpRequestMessage(
                 HttpMethod.Post,
-                $"{slimFaasBaseUrl}/async-function-callback/fibonacci1/{elementId}/{status}")
+                $"{slimFaasBaseUrl}/async-function-callback/{functionName}/{elementId}/{status}")
             {
                 Content = JsonContent.Create(new { })
             };

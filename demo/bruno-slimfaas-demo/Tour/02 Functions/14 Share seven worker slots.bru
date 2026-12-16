@@ -1,0 +1,55 @@
+meta {
+  name: Share seven worker slots
+  type: http
+  seq: 14
+}
+
+get {
+  url: {{baseUrl}}/function/fibonacci2/hello/slots
+  body: none
+  auth: none
+}
+
+tests {
+  test("Queued work waits for a slot while seven streams run", async function () {
+    expect(res.getStatus()).to.equal(200);
+    const base = bru.getEnvVar("baseUrl").replace(/\/$/, "");
+    const feed = base + "/function/fibonacci2/tour/events?delay=";
+    const streams = Array.from({ length: 7 }, (_, index) =>
+      bru.sendRequest({ method: "GET", url: feed + (index === 0 ? 5000 : 9000), timeout: 30000 }));
+    async function queueState(ready, timeout) {
+      const deadline = Date.now() + timeout;
+      do {
+        const metrics = await bru.sendRequest({ method: "GET", url: base + "/metrics" });
+        const values = {};
+        for (const line of metrics.data.split("\n")) {
+          const match = line.match(/^slimfaas_function_queue_(ready|in_flight|retry_pending)_items\{[^}]*function="fibonacci2"[^}]*\}\s+(\S+)/);
+          if (match) values[match[1]] = Number(match[2]);
+        }
+        if (values.ready === ready && values.in_flight === 0 && values.retry_pending === 0) return true;
+        await bru.sleep(200);
+      } while (Date.now() < deadline);
+      return false;
+    }
+    await bru.sleep(1000);
+    const accepted = await bru.sendRequest({
+      method: "POST", url: base + "/async-function/fibonacci2/compute",
+      headers: { "Content-Type": "application/json" }, data: { input: 10 }
+    });
+    expect(accepted.status).to.equal(202);
+    expect(await queueState(1, 3500), "One item waiting without a running attempt").to.equal(true);
+    console.log("Seven streams are using the worker. One durable item is waiting.");
+    await streams[0];
+    expect(await queueState(0, 3500), "Queue drained after the first free slot").to.equal(true);
+    for (const stream of await Promise.all(streams)) {
+      expect(stream.status).to.equal(200);
+      expect(stream.data).to.equal("event: ready\ndata: hello\n\ndata: done\n\n");
+    }
+  });
+}
+
+docs {
+  Watch fibonacci2 in the dashboard. The test opens seven finite streams and queues one POST.
+  The first stream ends after five seconds. The queued delivery can use that slot while six
+  streams continue because Async.UseMetrics is false. Run this step without other fibonacci2 traffic.
+}
