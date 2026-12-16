@@ -92,6 +92,19 @@ jobs:
           dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll help
           dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll micro --list flat
           dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll micro --extended --filter '*RoutingQuery*' --list flat
+      - name: Verify saturated follower rejection with single and contended callers
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          mkdir -p artifacts/local-chaos/saturation
+          for pods in 100 200; do
+            for workers in 1 8; do
+              dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+                --saturated "$pods" --workers "$workers" --rounds 64 | \
+                tee "artifacts/local-chaos/saturation/p$pods-w$workers.jsonl"
+            done
+          done
       - name: Reject accumulated kernel socket memory after cancelled Raft uploads
         if: runner.os == 'Linux'
         run: |
