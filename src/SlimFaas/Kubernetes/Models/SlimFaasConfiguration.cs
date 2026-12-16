@@ -18,6 +18,7 @@ public record SlimFaasSyncConfiguration
 
 public record SlimFaasDefaultConfiguration
 {
+    internal bool RequireDeliveryOutcome { get; init; }
     internal FunctionHttpTransport Transport { get; init; } = FunctionHttpTransport.Default;
     public int HttpTimeout { get; init; } = 120;
     public List<int> TimeoutRetries { get; init; } = [2, 4, 8];

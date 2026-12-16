@@ -50,19 +50,22 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
                     _term = term;
                 }
                 bool enabled = snapshot.Functions.Any(f => f.Admission?.SelectPod == true);
-                if (enabled)
+                if (enabled) state.Retain(snapshot, term, activity.NodeId);
+                if (master.IsMaster)
                 {
-                    state.Retain(snapshot, term, activity.NodeId);
-                    if (master.IsMaster)
+                    if (enabled) delay = 50;
+                    // Committed reservations outlive the annotation, even on the last strict function.
+                    var payload = data.Invoke();
+                    foreach (var f in snapshot.Functions)
                     {
-                        delay = 50;
-                        foreach (var f in snapshot.Functions)
-                            if (f.Admission?.Strict == true) await ConfigureAsync(snapshot, f, term, stoppingToken);
+                        var current = HttpAdmissionStore.Read(payload, f.Deployment);
+                        if (current is not null || f.Admission?.Strict == true)
+                            await ConfigureAsync(snapshot, f, current, term, stoppingToken);
                     }
-                    else
-                    {
-                        delay = await SynchronizeAsync(snapshot, term, stoppingToken);
-                    }
+                }
+                else if (enabled)
+                {
+                    delay = await SynchronizeAsync(snapshot, term, stoppingToken);
                 }
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
@@ -105,10 +108,22 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         return _reporter.Accept(report, result);
     }
 
-    private async Task ConfigureAsync(DeploymentsInformations snapshot, DeploymentInformation f, long term, CancellationToken token)
+    private async Task ConfigureAsync(DeploymentsInformations snapshot, DeploymentInformation f,
+        HttpBudget? current, long term, CancellationToken token)
     {
-        var current = HttpAdmissionStore.Read(data.Invoke(), f.Deployment);
-        var pods = f.Pods.Where(AdmissionState.Ready).Select(p =>
+        var command = Configuration(state, snapshot, f, current, term);
+        if (command is null || !master.IsMaster || term != cluster.AuditTrail.Term) return;
+        await db.ExecuteHttpAdmissionAsync(command).WaitAsync(token);
+        state.Changed.Pulse();
+    }
+
+    internal static HttpAdmissionMutation? Configuration(AdmissionState state, DeploymentsInformations snapshot,
+        DeploymentInformation f, HttpBudget? current, long term)
+    {
+        bool strict = f.Admission?.Strict == true;
+        if (!strict && current is null) return null;
+        int maximum = strict ? f.NumberParallelRequest : 0;
+        PodBudget[] pods = !strict ? [] : f.Pods.Where(AdmissionState.Ready).Select(p =>
         {
             int sync = state.Limit(f, p, false, out var syncSample);
             int queued = state.Limit(f, p, true, out var queueSample);
@@ -117,21 +132,19 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
             return new PodBudget(Proxy.RoutingTarget(p), AdmissionState.Identity(p), Math.Max(sync, queued),
                 sync > 0, queued > 0);
         }).OrderBy(p => p.Incarnation, StringComparer.Ordinal).ToArray();
-        bool batched = f.Admission!.Sync.Mode == AdmissionMode.StrictBatched;
+        bool batched = f.Admission?.Sync.Mode == AdmissionMode.StrictBatched;
         var retired = current?.Slots.Select(s => s.Incarnation).Distinct().Where(id =>
             snapshot.PresentReplicaIds is { } ids ? !ids.Contains(id) :
             f.Pods.All(p => AdmissionState.Identity(p) != id || p.AppFailureReason == "ProcessExited")).ToArray() ?? [];
-        if (current?.Term == term && current.Pods.SequenceEqual(pods) && current.Maximum == f.NumberParallelRequest &&
+        if (current?.Term == term && current.Pods.SequenceEqual(pods) && current.Maximum == maximum &&
             current.Batched == batched && retired.Length == 0 &&
             !(batched && state.Clock.GetUtcNow().Ticks - current.LastGrantTicks >= TimeSpan.TicksPerSecond &&
-              current.Slots.Any(s => s.Id.Length == 0))) return;
-        if (!master.IsMaster || term != cluster.AuditTrail.Term) return;
-        await db.ExecuteHttpAdmissionAsync(new()
+              current.Slots.Any(s => s.Id.Length == 0))) return null;
+        return new()
         {
             Function = f.Deployment, Action = HttpAdmissionAction.Configure, Term = term,
-            Revision = (current?.Revision ?? 0) + 1, Pods = pods, Maximum = f.NumberParallelRequest,
+            Revision = (current?.Revision ?? 0) + 1, Pods = pods, Maximum = maximum,
             Batched = batched, Retired = retired
-        }).WaitAsync(token);
-        state.Changed.Pulse();
+        };
     }
 }

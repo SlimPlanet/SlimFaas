@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
+using SlimData;
 using SlimFaas.Endpoints;
 using SlimFaas.Kubernetes;
 using SlimFaas.Options;
@@ -21,6 +22,13 @@ public interface ISendClient
 
     Task<HttpResponseMessage> SendHttpRequestSync(HttpContext httpContext, string functionName, string functionPath,
         string functionQuery, SlimFaasSyncConfiguration slimFaasSyncConfiguration, string? baseUrl = null, IProxy? proxy = null, string? activitySource = null, string? activitySourcePod = null, string? activityCorrelationId = null);
+}
+
+internal sealed class HttpPreparationException : Exception
+{
+    public HttpPreparationException() { }
+    public HttpPreparationException(string message) : base(message) { }
+    public HttpPreparationException(string message, Exception innerException) : base(message, innerException) { }
 }
 
 public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOptions<SlimFaasOptions> slimFaasOptions, INamespaceProvider namespaceProvider, NetworkActivityTracker activityTracker) : ISendClient
@@ -66,44 +74,55 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
             using var linkedTokenSource = cancellationToken is not null ? CancellationTokenSource.CreateLinkedTokenSource(localCancellationToken.Token, cancellationToken.Token) : null;
             var finalToken = linkedTokenSource?.Token ?? localCancellationToken.Token;
 
-            return await Retry.DoRequestAsync(async () =>
-                    {
-                        string targetUrl = await ComputeTargetUrlAsync(functionUrl, customRequestFunctionName, customRequestPath, customRequestQuery, _namespaceSlimFaas, proxy, reservedPodIp);
-                        logger.LogSendingAsyncRequestTo(targetUrl);
-                        if (bodyOverrideStream?.CanSeek == true)
-                            bodyOverrideStream.Position = 0;
+            // The queue owns retries. A synthetic HTTP 500 would hide a lost transport response.
+            if (slimFaasDefaultConfiguration.RequireDeliveryOutcome)
+                return await SendOnceAsync().ConfigureAwait(false);
+            return await Retry.DoRequestAsync(SendOnceAsync, logger, slimFaasDefaultConfiguration.TimeoutRetries,
+                slimFaasDefaultConfiguration.HttpStatusRetries).ConfigureAwait(false);
 
-                        using HttpRequestMessage targetRequestMessage =
-                            CreateTargetMessage(customRequest, new Uri(targetUrl), bodyOverrideStream);
-                        slimFaasDefaultConfiguration.Transport.Apply(targetRequestMessage, customRequestFunctionName);
-                        transportEntries++;
-                        logger.LogAsyncTransportStage("enter-transport", customRequestFunctionName, elementId,
-                            transportEntries, reservedPodIp, targetUrl, null);
-                        HttpResponseMessage response;
-                        try
-                        {
-                            response = await httpClient.SendAsync(targetRequestMessage,
-                                HttpCompletionOption.ResponseHeadersRead,
-                                finalToken);
-                        }
-                        catch
-                        {
-                            logger.LogAsyncTransportStage("transport-outcome-unknown", customRequestFunctionName, elementId,
-                                transportEntries, reservedPodIp, targetUrl, null);
-                            throw;
-                        }
-                        logger.LogAsyncTransportStage("response-headers", customRequestFunctionName, elementId,
-                            transportEntries, reservedPodIp, targetUrl, (int)response.StatusCode);
-                        return response;
-                    },
-                    logger, slimFaasDefaultConfiguration.TimeoutRetries, slimFaasDefaultConfiguration.HttpStatusRetries)
-                .ConfigureAwait(false);
+            async Task<HttpResponseMessage> SendOnceAsync()
+            {
+                string targetUrl = await ComputeTargetUrlAsync(functionUrl, customRequestFunctionName, customRequestPath, customRequestQuery, _namespaceSlimFaas, proxy, reservedPodIp);
+                logger.LogSendingAsyncRequestTo(targetUrl);
+                if (bodyOverrideStream?.CanSeek == true)
+                    bodyOverrideStream.Position = 0;
+
+                using HttpRequestMessage targetRequestMessage =
+                    CreateTargetMessage(customRequest, new Uri(targetUrl), bodyOverrideStream);
+                slimFaasDefaultConfiguration.Transport.Apply(targetRequestMessage, customRequestFunctionName);
+                transportEntries++;
+                logger.LogAsyncTransportStage("enter-transport", customRequestFunctionName, elementId,
+                    transportEntries, reservedPodIp, targetUrl, null);
+                HttpResponseMessage response;
+                try
+                {
+                    response = await httpClient.SendAsync(targetRequestMessage,
+                        HttpCompletionOption.ResponseHeadersRead,
+                        finalToken);
+                }
+                catch
+                {
+                    if (targetRequestMessage.Options.TryGetValue(H2cNegotiationHandler.FailedBeforeSend, out bool unsent) && unsent)
+                    {
+                        transportEntries--;
+                        throw;
+                    }
+                    logger.LogAsyncTransportStage("transport-outcome-unknown", customRequestFunctionName, elementId,
+                        transportEntries, reservedPodIp, targetUrl, null);
+                    throw;
+                }
+                logger.LogAsyncTransportStage("response-headers", customRequestFunctionName, elementId,
+                    transportEntries, reservedPodIp, targetUrl, (int)response.StatusCode);
+                return response;
+            }
         }
         catch (Exception e)
         {
             logger.LogAsyncTransportStage(transportEntries == 0 ? "failed-before-transport" : "send-operation-failed",
                 customRequest.FunctionName, elementId, transportEntries, reservedPodIp, null, null);
             logger.LogErrorInSendHttpRequestAsyncToTo(e, customRequest.FunctionName, customRequest.Path);
+            if (transportEntries == 0 && slimFaasDefaultConfiguration.RequireDeliveryOutcome)
+                throw new HttpPreparationException("HTTP dispatch failed before transport.", e);
             throw;
         }
         finally
@@ -233,11 +252,20 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
 
             slimFaasSyncConfiguration.Transport.Apply(targetRequestMessage, functionName);
             finalToken.ThrowIfCancellationRequested();
-            if (httpContext.Features.Get<DispatchLease>() is { } lease) lease.TransportStarted = true;
-            HttpResponseMessage responseMessage = await httpClient.SendAsync(
-                targetRequestMessage,
-                HttpCompletionOption.ResponseHeadersRead,
-                finalToken);
+            var lease = httpContext.Features.Get<DispatchLease>();
+            if (lease is not null) lease.TransportStarted = true;
+            HttpResponseMessage responseMessage;
+            try
+            {
+                responseMessage = await httpClient.SendAsync(targetRequestMessage,
+                    HttpCompletionOption.ResponseHeadersRead, finalToken);
+            }
+            catch when (lease is not null &&
+                targetRequestMessage.Options.TryGetValue(H2cNegotiationHandler.FailedBeforeSend, out bool unsent) && unsent)
+            {
+                lease.TransportStarted = false;
+                throw;
+            }
 
             if (!string.IsNullOrWhiteSpace(reservedSyncIp) && proxy != null)
             {

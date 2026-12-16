@@ -3,7 +3,7 @@ using SlimData.Commands;
 
 namespace SlimData;
 
-public enum HttpAdmissionAction : byte { Configure, Acquire, Release, Dequeue, Response, Callback, Uncertain, ReturnUnsent }
+public enum HttpAdmissionAction : byte { Configure, Acquire, Release, Dequeue, Response, Callback, Uncertain, ReturnUnsent, ExpireCallback }
 
 [MemoryPackable]
 public sealed partial record PodBudget(string Target, string Incarnation, int Capacity, bool Sync, bool Async);
@@ -234,12 +234,27 @@ internal static class HttpAdmissionStore
                 else
                     budget.Slots.RemoveAt(index);
                 break;
+            case HttpAdmissionAction.ExpireCallback:
+                string key = "Queue:" + m.Function;
+                var expired = state.Queue(key);
+                if (DeadLetterStateMachine.IsManaged(state, key) ||
+                    expired.Find(m.Id) is not { } terminal || !terminal.IsTimeout(now) || !terminal.IsFinished(now) ||
+                    m.ProofHash is null || budget.Awaiting.GetValueOrDefault(m.Id) != m.ProofHash ||
+                    Proof(m.Function, terminal) != m.ProofHash) return;
+                state.SetQueue(key, expired.Remove(m.Id));
+                budget.Awaiting.Remove(m.Id);
+                result.ElementId = m.Id;
+                break;
             case HttpAdmissionAction.ReturnUnsent:
             case HttpAdmissionAction.Callback:
             case HttpAdmissionAction.Response:
+                if (m.Action == HttpAdmissionAction.ReturnUnsent &&
+                    budget.Slots.Any(s => s.Uncertain && s.Id == m.ProofHash)) return;
                 bool completed = Complete(m, budget, state, now, result);
                 if (m.Action != HttpAdmissionAction.Callback && m.ProofHash is not null)
                 {
+                    if (!completed && budget.Awaiting.GetValueOrDefault(m.Id) == Pending + m.ProofHash)
+                        budget.Awaiting.Remove(m.Id);
                     int attempt = budget.Slots.FindIndex(s => s.Owner.Length == 0 && s.Id == m.ProofHash);
                     if (attempt >= 0)
                     {
@@ -286,6 +301,21 @@ internal static class HttpAdmissionStore
 
     private const string Pending = "pending:";
 
+    internal static string Proof(string function, QueueElement item) =>
+        StreamPublication.HashText(StreamPublication.Token(function, item.Id, item.GetTryNumber(),
+            item.RetryQueueElements[^1].IdTransaction));
+
+    internal static bool OwnsAttempt(SlimDataPayload payload, string function, QueueData message, long now)
+    {
+        if (message.ProducerToken is null || message.LastRetryTimeTicks + message.HttpTimeoutTicks <= now)
+            return false;
+        var item = payload.Queue("Queue:" + function).Find(message.Id);
+        return item is not null && item.IsRunning(now) && item.GetTryNumber() == message.TryNumber &&
+            item.GetLastRetryTimeTicks() == message.LastRetryTimeTicks &&
+            message.ProducerToken == StreamPublication.Token(function, item.Id, item.GetTryNumber(),
+                item.RetryQueueElements[^1].IdTransaction);
+    }
+
     private static bool Complete(HttpAdmissionMutation m, HttpBudget budget, SlimDataState state, long now,
         SlimDataBatchOperationResult result)
     {
@@ -296,8 +326,7 @@ internal static class HttpAdmissionStore
             return m.Action == HttpAdmissionAction.Callback && m.Source == "LegacyCallback";
         if (item.NumberOfTries() > 0 && item.RetryQueueElements[^1].EndTimeStamp == 0)
         {
-            string expected = StreamPublication.HashText(StreamPublication.Token(m.Function, m.Id,
-                item.GetTryNumber(), item.RetryQueueElements[^1].IdTransaction));
+            string expected = Proof(m.Function, item);
             string? contract = budget.Awaiting.GetValueOrDefault(m.Id);
             bool awaitingCallback = contract == expected;
             bool pending = contract == Pending + expected ||
@@ -312,7 +341,8 @@ internal static class HttpAdmissionStore
                 // Legacy attempts have neither a pending proof nor a strict 202.
                 if (awaitingCallback) result.ElementId = item.Id;
             }
-            else if (!running || awaitingCallback || m.ProofHash != expected) return false;
+            else if (awaitingCallback || m.ProofHash != expected ||
+                (!running && m.Action != HttpAdmissionAction.ReturnUnsent)) return false;
 
             if (m.Action == HttpAdmissionAction.ReturnUnsent)
             {

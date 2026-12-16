@@ -7,6 +7,8 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
 {
     internal static readonly HttpRequestOptionsKey<string> FunctionName = new("SlimFaas.FunctionName");
 
+    internal static readonly HttpRequestOptionsKey<bool> FailedBeforeSend = new("SlimFaas.FailedBeforeSend");
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         Uri uri = request.RequestUri!;
@@ -26,8 +28,20 @@ internal sealed class H2cNegotiationHandler(H2cProtocolCache cache, bool useFunc
             key = uri.Authority;
         }
 
-        Task<H2cProtocolCache.Observation> probe = cache.Resolve(key, uri);
-        H2cProtocolCache.Observation observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Task<H2cProtocolCache.Observation> probe;
+        H2cProtocolCache.Observation observation;
+        try
+        {
+            probe = cache.Resolve(key, uri);
+            observation = await probe.WaitAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            // No application bytes can have reached the inner handler yet.
+            request.Options.Set(FailedBeforeSend, true);
+            throw;
+        }
         request.Version = observation.Http2 == true ? HttpVersion.Version20 : HttpVersion.Version11;
         request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
         try

@@ -168,35 +168,40 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
 
     private async Task ReleaseAsync(HttpAdmissionMutation claim, bool uncertain)
     {
+        var release = claim with { Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release };
+        try { await BeginSettlement(release, claim.Id).WaitAsync(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false); }
+        catch (TimeoutException) { /* The same charged claim continues settling in the background. */ }
+    }
+
+    private Task BeginSettlement(HttpAdmissionMutation mutation, string key)
+    {
         // Each recovery owns one already-charged slot. Admission bounds this set by
         // committed capacity. Repeated cleanup of the same claim shares its task.
         Task release;
         TaskCompletionSource? start = null;
         lock (_releaseGate)
         {
-            if (!_releases.TryGetValue(claim.Id, out var existing))
+            if (!_releases.TryGetValue(key, out var existing))
             {
                 start = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                _releases.Add(claim.Id, release = start.Task);
+                _releases.Add(key, release = start.Task);
             }
             else release = existing;
         }
-        if (start is not null) _ = SettleAsync(claim, uncertain, start);
-        try { await release.WaitAsync(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false); }
-        catch (TimeoutException) { /* The same charged claim continues settling in the background. */ }
+        if (start is not null) _ = SettleAsync(mutation, key, start);
+        return release;
     }
 
-    private async Task SettleAsync(HttpAdmissionMutation claim, bool uncertain, TaskCompletionSource completion)
+    private async Task SettleAsync(HttpAdmissionMutation release, string key, TaskCompletionSource completion)
     {
         var stopping = lifetime?.ApplicationStopping ?? CancellationToken.None;
         try
         {
-            if (uncertain)
+            if (release.Action == HttpAdmissionAction.Uncertain)
             {
                 AdmissionTelemetry.Unexpected.Add(1);
-                logger.LogUncertainReservation(claim.Function, claim.Incarnation);
+                logger.LogUncertainReservation(release.Function, release.Incarnation);
             }
-            var release = claim with { Action = uncertain ? HttpAdmissionAction.Uncertain : HttpAdmissionAction.Release };
             int delayMs = 10;
             while (!stopping.IsCancellationRequested)
             {
@@ -217,7 +222,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         catch (Exception ex) { logger.LogAdmissionSyncFailed(ex); }
         finally
         {
-            lock (_releaseGate) _releases.Remove(claim.Id);
+            lock (_releaseGate) _releases.Remove(key);
             state.Changed.Pulse();
             completion.TrySetResult();
         }
@@ -274,13 +279,52 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     internal async Task ReturnUnsentAsync(string function, QueueData item)
     {
         if (item.ProducerToken is null) return;
-        var result = await db.ExecuteHttpAdmissionAsync(new()
+        var mutation = new HttpAdmissionMutation
         {
             Function = function, Id = item.Id, Action = HttpAdmissionAction.ReturnUnsent,
             ProofHash = StreamPublication.HashText(item.ProducerToken)
-        });
-        if (result.Applied) state.Changed.Pulse();
-        else logger.LogUnsentAttemptRejected(function, item.Id, item.TryNumber);
+        };
+        try
+        {
+            var result = await db.ExecuteHttpAdmissionAsync(mutation).ConfigureAwait(false);
+            if (result.Applied) state.Changed.Pulse();
+            else logger.LogUnsentAttemptRejected(function, item.Id, item.TryNumber);
+        }
+        catch (BatchQueueFullException)
+        {
+            // Do not hold the remaining prepared bodies while the batch queue is saturated.
+            _ = BeginSettlement(mutation, mutation.ProofHash);
+        }
+    }
+
+    internal bool OwnsAttempt(string function, QueueData message) =>
+        HttpAdmissionStore.OwnsAttempt(data.Invoke(), function, message, state.Clock.GetUtcNow().Ticks);
+
+    internal async Task ExpireCallbacksAsync(string function, Action<string> cleanup)
+    {
+        var payload = data.Invoke();
+        string key = "Queue:" + function;
+        var queue = payload.Queue(key);
+        long now = state.Clock.GetUtcNow().Ticks;
+        if (!queue.HasExpired(now) || payload.KeyValues.ContainsKey(DeadLetterKeys.Policy(function)) ||
+            HttpAdmissionStore.Read(payload, function) is not { Awaiting.Count: > 0 } budget) return;
+
+        int remaining = 32;
+        foreach (var item in queue.Expired(now))
+        {
+            if (!item.IsFinished(now) || !budget.Awaiting.TryGetValue(item.Id, out var proof) ||
+                proof != HttpAdmissionStore.Proof(function, item)) continue;
+            var result = await db.ExecuteHttpAdmissionAsync(new()
+            {
+                Action = HttpAdmissionAction.ExpireCallback, Function = function, Id = item.Id, ProofHash = proof
+            }).ConfigureAwait(false);
+            if (result.Applied)
+            {
+                var request = MemoryPack.MemoryPackSerializer.Deserialize<CustomRequest>(item.Value.Span);
+                if (request.OffloadedFileId is { Length: > 0 } fileId) cleanup(fileId);
+            }
+            if (--remaining == 0) break;
+        }
     }
 
     internal string? AsyncAddress(DeploymentInformation original, string target)

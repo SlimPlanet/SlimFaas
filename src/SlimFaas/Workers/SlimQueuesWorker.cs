@@ -29,7 +29,16 @@ internal sealed record TrackedHttpRequest(
 internal readonly record struct CompletedHttpRequest(
     TrackedHttpRequest Request,
     int StatusCode,
-    Exception? Error);
+    Exception? Error)
+{
+    internal string Source => Error switch
+    {
+        HttpPreparationException => "Preparation",
+        OperationCanceledException => "DeliveryTimeout",
+        null => "Http",
+        _ => "Transport"
+    };
+}
 
 internal readonly record struct Awaiting202Request(string Id, string TargetIp, string ActivityId);
 
@@ -114,7 +123,7 @@ public class SlimQueuesWorker(
         }
     }
 
-    private async Task DoOneCycleAsync(
+    internal async Task DoOneCycleAsync(
         Dictionary<string, int> lastCallCounters,
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
         Dictionary<string, List<Awaiting202Request>> awaiting202Requests,
@@ -140,6 +149,8 @@ public class SlimQueuesWorker(
                 List<Awaiting202Request> awaiting202 = GetOrAdd(awaiting202Requests, functionName);
                 lastCallCounters.TryAdd(functionName, 0);
 
+                if (admission is not null)
+                    await admission.ExpireCallbacksAsync(functionName, QueueOffloadCleanup).ConfigureAwait(false);
                 QueueDispatchState queueState;
                 using (AsyncQueueTelemetry.MeasureSnapshot("http"))
                 {
@@ -257,7 +268,7 @@ public class SlimQueuesWorker(
         await DispatchReservedMessagesAsync(active, messages, reservedIps, function, stoppingToken).ConfigureAwait(false);
     }
 
-    private async Task DispatchReservedMessagesAsync(
+    internal async Task DispatchReservedMessagesAsync(
         Dictionary<string, TrackedHttpRequest> active,
         IList<QueueData> messages,
         IList<string> reservedIps,
@@ -272,6 +283,10 @@ public class SlimQueuesWorker(
             messages,
             active,
             stoppingToken).ConfigureAwait(false);
+        // An offloaded body delays every member of its batch, including inline requests.
+        bool selectPod = UsesAdmission(function);
+        bool delayedBatch = !selectPod && admission is not null &&
+            preparedMessages.Any(m => m?.Request.OffloadedFileId is { Length: > 0 });
         for (var index = 0; index < preparedMessages.Length; index++)
         {
             PreparedHttpMessage? prepared = preparedMessages[index];
@@ -285,6 +300,7 @@ public class SlimQueuesWorker(
             historyHttpService.SetTickLastCall(functionName, DateTime.UtcNow.Ticks);
             var configuration = new SlimFaasDefaultConfiguration
             {
+                RequireDeliveryOutcome = function.Admission?.Strict == true,
                 Transport = function.Configuration.HttpTransport,
                 HttpTimeout = function.Configuration.DefaultAsync.HttpTimeout,
                 TimeoutRetries = [],
@@ -304,10 +320,11 @@ public class SlimQueuesWorker(
                 ? message.ReservedIp
                 : index < reservedIps.Count ? reservedIps[index] : string.Empty;
             string? pinned = null;
-            if (UsesAdmission(function))
+            if (selectPod || delayedBatch && message.ProducerToken is not null)
             {
-                pinned = admission!.AsyncAddress(function, reservedIp);
-                if (pinned is null)
+                bool current = admission!.OwnsAttempt(functionName, message);
+                if (current && selectPod) pinned = admission.AsyncAddress(function, reservedIp);
+                if (!current || selectPod && pinned is null)
                 {
                     if (offloadedStream is not null) await offloadedStream.DisposeAsync();
                     await admission.ReturnUnsentAsync(functionName, message);
@@ -383,7 +400,7 @@ public class SlimQueuesWorker(
                 // instead of overwriting the owner or starting a parallel send.
                 if (message.TryNumber > owned.TryNumber)
                 {
-                    if (strict) await admission!.ReturnUnsentAsync(functionName, message);
+                    if (strict || owned.StrictToken is not null) await admission!.ReturnUnsentAsync(functionName, message);
                     else GetOrAdd(_supersedingReservations, functionName)[message.Id] = message;
                 }
                 logger.LogAsyncDeliveryStage("reservation-already-locally-owned", functionName, message.Id,
@@ -563,8 +580,7 @@ public class SlimQueuesWorker(
                         if (pending.Count == 128 || owner.StrictToken is null || owner.FunctionName != request.FunctionName)
                             break;
                         pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
-                            owner.StrictToken, next.Error is OperationCanceledException ? "DeliveryTimeout" :
-                                next.Error is not null ? "Transport" : "Http"));
+                            owner.StrictToken, next.Source));
                     }
                     foreach (var result in await Task.WhenAll(pending))
                     {
@@ -776,6 +792,8 @@ public class SlimQueuesWorker(
                 _terminalOffloadCleanup.Writer.TryWrite(fileId);
         }
     }
+
+    private void QueueOffloadCleanup(string fileId) => _terminalOffloadCleanup.Writer.TryWrite(fileId);
 
     private async Task RunTerminalOffloadCleanupAsync(CancellationToken stoppingToken)
     {

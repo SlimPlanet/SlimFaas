@@ -23,6 +23,7 @@ internal sealed class IndexedQueue
     internal IEnumerable<QueueElement> Items => _items.Values;
     internal IEnumerable<QueueElement> Active => _active.Select(i => _items[i]);
     internal IEnumerable<QueueElement> Finished => _finished.Select(i => _items[i]);
+    internal bool HasExpired(long now) => !_timeouts.IsEmpty && _timeouts.Min.At <= now;
     internal IEnumerable<QueueElement> Expired(long now)
     {
         foreach (var (at, i) in _timeouts)
