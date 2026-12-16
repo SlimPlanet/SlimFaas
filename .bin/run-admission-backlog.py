@@ -26,10 +26,24 @@ def main():
     parser.add_argument("--dlq", action="store_true")
     parser.add_argument("--deferred", action="store_true")
     parser.add_argument("--offload", action="store_true")
-    parser.add_argument("--messages", type=int, default=1000)
-    parser.add_argument("--concurrency", type=int, default=32)
-    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--messages", default="1000")
+    parser.add_argument("--concurrency", default="32")
+    parser.add_argument("--timeout", default="300")
     args = parser.parse_args()
+
+    # Match the HTTP feature driver's limits before creating files or starting processes.
+    def bounded(name, value, maximum):
+        try:
+            number = int(value)
+        except ValueError:
+            parser.error(f"{name} must be an integer")
+        if not 1 <= number <= maximum:
+            parser.error(f"{name} must be between 1 and {maximum}")
+        return number
+
+    messages = bounded("--messages", args.messages, 50000)
+    concurrency = bounded("--concurrency", args.concurrency, 1024)
+    timeout = bounded("--timeout", args.timeout, 7200)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     (output / ".keep").touch()
@@ -40,8 +54,8 @@ def main():
     fixture = ROOT / "tests/SlimFaas.Tests/Local/chaos_function.py"
     manifest = output / "workload.yaml"
     annotations = {"SlimFaas/Function": "true", "SlimFaas/MinIdleReplicas": "1",
-                   "SlimFaas/NumberParallelRequest": str(args.concurrency),
-                   "SlimFaas/NumberParallelRequestPerPod": str(args.concurrency),
+                   "SlimFaas/NumberParallelRequest": str(concurrency),
+                   "SlimFaas/NumberParallelRequestPerPod": str(concurrency),
                    "SlimFaas/Configuration": json.dumps({"DefaultAsync": {
                        "HttpTimeout": 600, "TimeoutRetries": [1], "HttpStatusRetries": [500, 504],
                        "DeadLetterQueue": {"Enabled": args.dlq, "MaxAgeSeconds": 604800, "MaxLength": 100000}}})}
@@ -68,9 +82,9 @@ def main():
     command = (["dotnet"] if runtime.suffix == ".dll" else []) + [str(runtime), "local", "up", "-f", str(manifest)]
     load = ["dotnet", str(driver), "features", "--scenario", "http-async", "--functions", "chaos",
             "--node-urls", ",".join(f"http://127.0.0.1:{port}" for port in PORTS), "--output", str(output),
-            "--receipts", str(receipts), "--concurrency", str(args.concurrency), "--messages", str(args.messages),
-            "--payload-bytes", "2048" if args.offload else "128", "--drain-timeout", str(args.timeout)]
-    deadline = time.time() + args.timeout + 360
+            "--receipts", str(receipts), "--concurrency", str(concurrency), "--messages", str(messages),
+            "--payload-bytes", "2048" if args.offload else "128", "--drain-timeout", str(timeout)]
+    deadline = time.time() + timeout + 360
     def check(phase):
         (output / "heartbeat.json").write_text(json.dumps({"pid": os.getpid(), "phase": phase, "deadline": deadline}))
         if shutil.disk_usage(output).free < 20 * 1024**3 or time.time() > deadline:

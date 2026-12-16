@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -12,7 +13,14 @@ parser.add_argument("directory", type=Path)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 output = args.directory.resolve()
-sha = subprocess.check_output(["git", "rev-parse", "--verify", args.revision + "^{commit}"], cwd=root, text=True).strip()
+revision = re.fullmatch(r"[^-\s\x00][^\s\x00]*", args.revision)
+if not revision:
+    parser.error("Expected a Git revision, such as HEAD, a branch name or a commit ID")
+sha = subprocess.check_output(
+    ["git", "rev-parse", "--verify", "--end-of-options", revision.group() + "^{commit}"],
+    cwd=root, text=True).strip()
+if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+    parser.error("Could not resolve a single commit ID")
 output.mkdir(parents=True, exist_ok=False)
 archive = subprocess.check_output(["git", "archive", sha, "src/SlimData", "eng", "global.json", "Directory.Build.props",
                                    "Directory.Build.targets", "Directory.Packages.props", ".editorconfig", "version.txt"], cwd=root)
