@@ -229,3 +229,59 @@ These checks cover integrity. The earlier throughput and resource figures retain
 * In a separate Linux ARM64 VM, the managed build ran in an isolated network namespace. An OUTPUT rule dropped loopback TCP traffic to all three Raft listeners while the worker and HTTP endpoints stayed up. Each strict mode returned 503 without a compute receipt, then served a complete SSE response and exactly one successful control POST after restoration. The first Strict run passed the request checks but timed out during process teardown because the background wrapper inherited an ignored interrupt. Both modes were repeated with SIGTERM and clean shutdown. This tests complete loss of quorum. Asymmetric packet loss and every crash timing remain outside that result.
 * A disposable kind cluster used three gateways, the demo policy and the two demo workloads. The four integrated Bruno steps passed. BroadcastAll, BroadcastAny and HTTP/2 worker traffic were verified across pod replacement. This was a correctness exercise with unrelated dependencies removed.
 * Separate regression tests cover mixed queue keys, cached producer replies, snapshots, retries, stale proofs, delayed responses with offloaded bodies, idle-slot reclamation, pressure and activity read barriers. A lease expiry alone cannot settle uncertain execution.
+
+## Attempt ownership and retained contracts
+
+The [Linux comparison](https://github.com/SlimPlanet/SlimFaas/actions/runs/49916018982/job/153841790159#step:6:1) ran managed Release builds of `d94c107f` (before) and `9ded4119` (after, runtime from `b3e11312`). The [controller and exact manifest inputs](https://github.com/SlimPlanet/SlimFaas/blob/9ded41191f1e8cee0b8e5faa7062e827ebdae324/.bin/comparison614.py) and [build commands](https://github.com/SlimPlanet/SlimFaas/blob/9ded41191f1e8cee0b8e5faa7062e827ebdae324/.github/workflows/slimdata-local-chaos.yml) are pinned to the measurement commit. The controller used the same worker and driver on one runner, with three new gateways per run. Default omitted the annotation. Each 240-request block used concurrency 16, split equally between short HTTP, raw SSE, streaming chat and queued HTTP. Each mode ran in reference, candidate, candidate, reference order and repeated once when the enclosing references disagreed on a threshold.
+
+**Delivery passed.** The driver verified HTTP status, complete streams and queue drain. A separate reconciliation matched 1,680 queue IDs and client IDs to exactly 1,680 starts and 1,680 completions with the expected function, byte count and SHA-256. All 6,720 client requests succeeded. Initial and final counters covered the same three processes in each run. The [raw archive](https://github.com/SlimPlanet/SlimFaas/actions/runs/49916018982/artifacts/17054921023) has a 14-day retention period and SHA-256 `117e6971262a5d789386203a83f36bff398d010177d2e6cbd7dee8337f5d35ed`.
+
+**The mixed performance screen did not pass overall.** The table shows arithmetic means of per-run values. Latencies are milliseconds. First byte covers streaming responses. Client throughput and latency stop before queue drain. CPU, allocation and RSS cover the gateways including background work, drain and diagnostics refresh. CPU and allocated bytes use successful client responses as the denominator. The CPU window is much longer than the short Default request burst.
+
+| Mode | Build | Runs | Responses/s | p95 | p99 | First byte p99 | CPU ms/response | Peak RSS MiB | Allocated B/response |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | old | 4 | 449.0 | 62.3 | 99.4 | 49.6 | 29.27 | 494.9 | 230951 |
+| Default | new | 4 | 449.7 | 67.7 | 124.9 | 44.5 | 29.84 | 491.6 | 233297 |
+| Local | old | 4 | 215.5 | 319.5 | 389.0 | 350.1 | 29.19 | 500.1 | 260899 |
+| Local | new | 4 | 206.4 | 316.5 | 409.5 | 369.8 | 27.81 | 497.5 | 263894 |
+| Strict | old | 4 | 87.8 | 620.3 | 1186.0 | 1041.3 | 30.62 | 523.3 | 548608 |
+| Strict | new | 4 | 86.6 | 637.9 | 1133.0 | 1086.3 | 32.27 | 525.1 | 509846 |
+| StrictBatched | old | 2 | 87.2 | 603.8 | 986.2 | 1035.3 | 30.73 | 523.9 | 517350 |
+| StrictBatched | new | 2 | 85.3 | 626.1 | 913.2 | 972.5 | 31.08 | 514.6 | 495375 |
+
+The second table gives means per run. Entries count command batches and operations count logical mutations. WAL bytes are the change in bytes since snapshot summed across nodes and divided by three. This approximates stored log traffic per node and excludes network framing. Peer bytes count application payloads. A dash indicates no exported counter for that mode.
+
+| Mode | Build | Entries | Operations | WAL B/node | Peer reports | Peer B |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Default | old | 70.5 | 139.5 | 67021 | – | – |
+| Default | new | 69.3 | 140.0 | 67014 | – | – |
+| Local | old | 92.3 | 155.3 | 73742 | 73.0 | 25353 |
+| Local | new | 92.3 | 155.3 | 73477 | 72.0 | 25080 |
+| Strict | old | 275.0 | 946.0 | 394147 | 94.3 | 36540 |
+| Strict | new | 259.5 | 891.5 | 372028 | 94.8 | 37156 |
+| StrictBatched | old | 263.5 | 903.5 | 376212 | 95.0 | 37020 |
+| StrictBatched | new | 254.0 | 900.5 | 374805 | 95.5 | 37429 |
+
+Comparing each candidate to both enclosing references with a 10% throughput and latency threshold exposed these failures.
+
+* Default run 6 reached 389.5 responses/s and p99 of 209 ms. Its four slowest requests were queue submissions. Their response times ranged from 205 to 216 ms. The other three candidate runs had p99 between 89 and 104 ms.
+* Local run 15 missed throughput and p95. Strict run 18 missed p95. Strict run 22 missed p99 and streaming first byte.
+* StrictBatched passed this short screen. No candidate exceeded the 20% CPU, 10% RSS or double-entry limits against both references. Variation between runs makes attribution of the latency spikes inconclusive. The results do not establish a general throughput gain.
+
+### Completion and saturation probes
+
+[Before](https://github.com/SlimPlanet/SlimFaas/actions/runs/49906911047/job/153809111577#step:15:1) and [after](https://github.com/SlimPlanet/SlimFaas/actions/runs/49916018982/job/153841790464#step:15:1) used separate Linux runners and the [same probe sizes](../../benchmarking.md#per-pod-admission). Elapsed times are descriptive. The allocation counts cover the interpreter on the calling thread. Each row represents eight drains with one protected sibling per success. All runs preserved every sibling, validated individual replies and visited zero protected expiry records.
+
+| Successes | Group width | Before B/drain | After B/drain | Before ms | After ms | After record reads | After encoded B |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 128 | 27,883,251 | 13,349,232 | 29.18 | 24.83 | 2,000 | 336 |
+| 2,000 | 128 | 90,042,332 | 27,645,537 | 116.31 | 46.29 | 4,000 | 672 |
+| 1,000 | 1,000 | 13,258,176 | 13,333,776 | 22.56 | 21.14 | 2,000 | 42 |
+| 2,000 | 2,000 | 27,079,074 | 27,756,302 | 50.60 | 53.88 | 4,000 | 42 |
+
+A 128-wide drain used to decode and rewrite all surviving proofs on every group. Doubling both populations increased allocations 3.23 times. With individual rows the increase was 2.07 times. Each success reads a transport and a contract. The 42-byte header in this fixture has no pod list or live synchronous grants. Encoded bytes exclude keys, queue updates, snapshots and Raft framing. The one-group control allocated slightly more after the change. These measurements do not show a benefit for all workloads.
+
+* In 32 filtered proposals, one succeeded and 31 were refused for both populations. Allocated bytes per round went from 8,048,560 to 43,304 at 1,000 protected items and from 16,165,968 to 43,408 at 2,000.
+* For 100 blocked queues at 100 and 200 pods, replaying the old scan order decoded 200,000 unrelated active deliveries and allocated 60,744,024 bytes. Checking eligibility first decoded zero and allocated 3,200 bytes. The separate Local waiter probe allocated zero in both builds.
+* Saturated selection rejected all 64 single-worker and 512 eight-worker checks per pass at both pod counts. The first candidate increased shared selection allocations from 112 to 152 bytes. This led to a follow-up that checks the synchronous grant list directly before enumerating mixed charges. The mixed table above predates this adjustment.
+* Two HTTP/2 polling runs per revision exchanged 48 reports and 24,092 application bytes per run. Wire totals were 30,607 and 30,598 bytes before, then 30,643 in both candidate runs. The loopback transport control uses a fixed connection pool and accelerated cadence.

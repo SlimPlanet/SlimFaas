@@ -342,18 +342,16 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         HttpBudget budget, long now, bool asyncPath)
     {
         var empty = FrozenSet<(string, string)>.Empty;
-        if (budget.Grants.Count + budget.Transports.Count >= budget.Maximum)
-        {
-            int remaining = budget.Maximum;
-            foreach (var slot in budget.Slots)
-                if (slot.CountsAt(now) && --remaining <= 0) return empty;
-        }
+        // The common saturated sync path needs neither a boxed enumerator nor
+        // a per-pod dictionary. Every non-idle synchronous grant counts now.
+        if (budget.Grants.Count >= budget.Maximum &&
+            budget.Grants.TrueForAll(static grant => grant.Id.Length != 0)) return empty;
         var byUid = new Dictionary<string, int>(StringComparer.Ordinal);
         int occupied = 0;
         foreach (var slot in budget.Slots)
         {
             if (!slot.CountsAt(now)) continue;
-            occupied++;
+            if (++occupied >= budget.Maximum) return empty;
             byUid[slot.Incarnation] = byUid.GetValueOrDefault(slot.Incarnation) + 1;
         }
         var targets = DurableStreamStore.CountRunning(payload, function, out int streams);

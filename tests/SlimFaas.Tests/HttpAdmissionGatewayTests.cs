@@ -1498,6 +1498,21 @@ public sealed class HttpAdmissionGatewayTests
     }
 
     [Theory]
+    [InlineData(AdmissionMode.Strict)]
+    [InlineData(AdmissionMode.StrictBatched)]
+    public async Task Global_saturation_ends_when_the_last_slot_is_released(AdmissionMode mode)
+    {
+        var gateway = new Gateway(mode);
+        var lease = await gateway.Enter();
+        int Count() => HttpAdmission.Candidates(gateway.Data.CapturePayload(), "worker", gateway.Budget,
+            gateway.State.Clock.GetUtcNow().Ticks, false).Count;
+        Assert.Equal(0, Count());
+        await gateway.Service.FinishAsync("worker", lease, false);
+        Assert.Equal(mode == AdmissionMode.StrictBatched ? 1 : 0, gateway.Budget.Grants.Count);
+        Assert.Equal(1, Count());
+    }
+
+    [Theory]
     [InlineData(100)]
     [InlineData(200)]
     public async Task Global_refusal_ends_the_pass_even_when_every_pod_was_free(int count)
