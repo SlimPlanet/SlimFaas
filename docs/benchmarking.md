@@ -126,6 +126,7 @@ do
 done
 for pods in 100 200
 do
+  dotnet "$driver" peer-probe --blocked-pods "$pods" --rounds 10
   dotnet "$driver" peer-probe --leader-pods "$pods" --rounds 64
   for workers in 1 8
   do
@@ -136,7 +137,9 @@ done
 
 The expiration probe checks a full pass over 1,000 or 2,000 expired last attempts with outstanding strict returns. It compares a linear slot search per item with looking up committed return contracts directly and resuming in pages of 32. Both paths must protect every attempt. Each block reports slot inspections, indexed lookups, pages, elapsed microseconds and allocated bytes per full scan. The fixture and serialized state setup are outside the timed block.
 
-The sibling probe applies an ordered run of 1,000 or 2,000 strict HTTP successes while one protected attempt remains expired on a queue with a disabled DLQ policy. It times the interpreter including budget decode, mutation and publication. After each run it verifies the individual replies, queue, remaining slot and pending contract. The fixture, command encoding, verification, replication and network are outside the measurement.
+The blocked-pod probe polls 100 or 200 pods from 128 Local waiters for ten rounds. Each pod has a fresh sample with a closed rule. It reports allocations after discovery and warm-up, along with time per waiter poll.
+
+The sibling probe applies an ordered run of 1,000 or 2,000 strict HTTP successes with an equal number of protected timeouts on a queue with a disabled DLQ policy. It counts visits to expired entries and requires one visit per unchanged protected timeout across the run. It times the interpreter including budget decode, mutation and publication. After each run it verifies the individual replies, queue, remaining slots and pending contracts. The fixture, command encoding, verification, replication and network are outside the measurement.
 
 The leader probe runs the budget read and configuration comparison for 100 and 200 pods with ten slots per pod. It compares fresh decoding, repeated reads of a shared view and alternating committed values with different owners at the same policy revision. Every pass checks the owner and requires zero configuration proposals. The output includes allocations and elapsed microseconds per pass.
 

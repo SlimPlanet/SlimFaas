@@ -46,6 +46,8 @@ class AdmissionCluster(Campaign):
         function = base.split("  fibonacci2:", 1)[1].split("  fibonacci3:", 1)[0]
         policy, _ = json.JSONDecoder().raw_decode(function.split("SlimFaas/Admission: |", 1)[1].lstrip())
         policy["Sync"].update(Mode=mode, MaxPendingPerGateway=1, MaxWaitSeconds=6)
+        if mode == "Local":
+            policy["Async"]["UseMetrics"] = True
         self.overlay = self.output / "faults.yaml"
         self.overlay.write_text(CHAOS["manifest_yaml"]({
             "cluster": {"entrypointPort": 30120, "nodeHttpPortBase": 30121,
@@ -127,6 +129,12 @@ class AdmissionCluster(Campaign):
         # Bring every follower up to date before applying a one-waiter limit.
         for port in range(30121, 30124):
             assert read(port, PATH + "/tour/events?delay=1") == EVENTS
+        if mode == "Local":
+            accepted = read(30121, "/async-function/fibonacci2/compute", "-H", "Content-Type: application/json",
+                            "-d", '{"input":10}', "-w", "%{http_code}")
+            assert accepted.endswith(b"202"), accepted
+            wait_until("metric-filtered delivery", lambda: self.log.read_bytes().count(b"[fib] body:") == 1, 10)
+            assert json.loads(read(30123, "/data/dead-letters/fibonacci2/quarantine"))["Items"] == []
         streams = []
         try:
             for index in range(9):
@@ -163,6 +171,7 @@ class AdmissionCluster(Campaign):
             assert results.count(EVENTS + b"200") == 7, results
             assert results.count(b"503") == 2, results
             wait_until("exactly one async delivery", lambda: self.log.read_bytes().count(b"[fib] body:") == 1, 10)
+            assert json.loads(read(30123, "/data/dead-letters/fibonacci2/quarantine"))["Items"] == []
             assert read(30123, PATH + "/tour/events?delay=10") == EVENTS
             aborted = subprocess.run(curl(30132, PATH + "/tour/events?truncate=true",
                                           "--http2-prior-knowledge", "-N", "-w", "%{http_code}"), capture_output=True)

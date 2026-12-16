@@ -19,7 +19,9 @@ internal static class AdmissionPeerProbe
     internal static async Task<int> RunAsync(CommandArguments args)
     {
         if (args.GetOptional("siblings") is not null)
-            return MeasureCompletions(args.GetInt("siblings", 1000, 1, 2000), args.GetInt("rounds", 8, 1, 100));
+            return MeasureCompletions(args.GetInt("siblings", 1000, 2, 2000), args.GetInt("rounds", 8, 1, 100));
+        if (args.GetOptional("blocked-pods") is not null)
+            return MeasureBlocked(args.GetInt("blocked-pods", 100, 1, 200), args.GetInt("rounds", 10, 1, 1000));
         if (args.GetOptional("leader-pods") is not null)
             return MeasureLeader(args.GetInt("leader-pods", 100, 1, 200), args.GetInt("rounds", 64, 4, 1000));
         if (args.GetOptional("expired") is not null)
@@ -220,27 +222,29 @@ internal static class AdmissionPeerProbe
         return 0;
     }
 
-    // Exercise one real, ordered state-machine run. Only the protected timeout
-    // survives. Fixture construction, command encoding and verification are untimed.
+    // Exercise one real, ordered state-machine run. Only the protected timeouts
+    // survive. Fixture construction, command encoding and verification are untimed.
     private static int MeasureCompletions(int count, int rounds)
     {
         const long now = 639000000000000000;
-        var budget = new HttpBudget { Maximum = count + 1 };
+        int protectedAttempts = count;
+        int visits = 0;
+        var budget = new HttpBudget { Maximum = count + protectedAttempts };
         var fixture = new SlimDataState(ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
             ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty, ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
         var queue = IndexedQueue.Empty;
         var operations = new SlimDataBatchOperation[count];
-        for (int i = 0; i <= count; i++)
+        for (int i = 0; i < count + protectedAttempts; i++)
         {
             string id = $"job-{i}";
-            long start = i == 0 ? now - 2 * TimeSpan.TicksPerSecond : now;
+            long start = i < protectedAttempts ? now - 2 * TimeSpan.TicksPerSecond : now;
             var item = new QueueElement(default, id, start, 1, [], [new(start, "pop", reservedIp: "pod")], []);
             queue = queue.Set(item);
             string proof = HttpAdmissionStore.Proof("worker", item);
             budget.Awaiting.Add(id, "pending:" + proof);
             budget.Slots.Add(new("", "uid", "pod", proof, CountFromTicks: start + TimeSpan.TicksPerSecond));
-            if (i == 0) continue;
-            operations[i - 1] = new()
+            if (i < protectedAttempts) continue;
+            operations[i - protectedAttempts] = new()
             {
                 Kind = SlimDataBatchOperationKind.HttpAdmission, Key = "Queue:worker", RequestId = id,
                 NowTicks = now + i, Value = MemoryPackPayload.Serialize(new HttpAdmissionMutation
@@ -264,7 +268,7 @@ internal static class AdmissionPeerProbe
             var results = new SlimDataBatchOperationResult[count];
             long before = GC.GetAllocatedBytesForCurrentThread();
             long begin = Stopwatch.GetTimestamp();
-            int applied = HttpAdmissionStore.ApplyRun(operations, 0, results, state);
+            int applied = HttpAdmissionStore.ApplyRun(operations, 0, results, state, out visits);
             if (i >= 0)
             {
                 us += Stopwatch.GetElapsedTime(begin).TotalMicroseconds;
@@ -272,15 +276,63 @@ internal static class AdmissionPeerProbe
             }
             var saved = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
             if (applied != count || results.Any(r => !r.Applied || r.ElementId != r.RequestId) ||
-                state.Queue("Queue:worker").Count != 1 || state.Queue("Queue:worker").Find("job-0")?.IsTimeout(now) != true ||
-                saved.Slots.Count != 1 || saved.Slots[0].Id != budget.Slots[0].Id ||
-                saved.Awaiting.Count != 1 || !HttpAdmissionStore.PendingReturn(saved, "job-0"))
+                visits != protectedAttempts || state.Queue("Queue:worker").Count != protectedAttempts ||
+                saved.Slots.Count != protectedAttempts || saved.Awaiting.Count != protectedAttempts ||
+                !saved.Slots.SequenceEqual(budget.Slots.Take(protectedAttempts)) ||
+                state.Queue("Queue:worker").Items.Any(item => !item.IsTimeout(now) ||
+                    !HttpAdmissionStore.PendingReturn(saved, item.Id)))
                 throw new InvalidOperationException("Unexpected sibling completion or lost pending return");
         }
         Console.WriteLine(JsonSerializer.Serialize(new
         {
-            siblings = count, rounds, protectedAttempts = 1, microsecondsPerRun = us / rounds,
+            siblings = count, rounds, protectedAttempts, expiryVisits = visits, microsecondsPerRun = us / rounds,
             allocatedBytesPerRun = bytes / rounds, allocatedBytesPerSuccess = bytes / (rounds * count)
+        }));
+        return 0;
+    }
+
+    private static int MeasureBlocked(int pods, int rounds)
+    {
+        const int waiters = 128;
+        var state = new AdmissionState();
+        var policy = new AdmissionPolicy { Sync = new(AdmissionMode.Local),
+            Shared = new() { Rules = [new("max(depth)", 5, 1)] } };
+        var replicas = Enumerable.Range(1, pods).Select(i =>
+            new PodInformation($"pod-{i}", true, true, $"10.0.0.{i}", "worker", [80])
+            {
+                Uid = $"uid-{i}", Annotations = new Dictionary<string, string>
+                {
+                    ["prometheus.io/scrape"] = "true", ["prometheus.io/port"] = "9090"
+                }
+            }).ToArray();
+        var function = new DeploymentInformation("worker", "default", replicas, new(), pods, EndpointReady: true,
+            NumberParallelRequest: pods * 10, Admission: policy);
+        var load = state.Load("worker");
+        foreach (var pod in replicas)
+        {
+            string target = pod.MetricsTarget() ?? throw new InvalidOperationException("Missing metrics endpoint");
+            state.Publish(new("worker", pod.Uid!, 1, 1, state.Now, 300000, 10, false, true, policy.Shared.Version, target));
+        }
+        for (int i = 0; i < waiters; i++)
+            if (!load.TryWait(waiters)) throw new InvalidOperationException("Missing waiter");
+        void Poll()
+        {
+            for (int i = 0; i < waiters; i++)
+                if (load.TryStart(function, state, waiting: true) is not null)
+                    throw new InvalidOperationException("Blocked pod selected");
+        }
+        Poll();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        long start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < rounds; i++) Poll();
+        double us = Stopwatch.GetElapsedTime(start).TotalMicroseconds;
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        if (replicas.Any(p => state.Sample("worker", p.Uid!)?.Eligible != false))
+            throw new InvalidOperationException("Stale blocked sample");
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            blockedPods = pods, waiters, rounds, checks = (long)pods * waiters * rounds,
+            allocatedBytes = bytes, microsecondsPerPoll = us / (rounds * waiters)
         }));
         return 0;
     }

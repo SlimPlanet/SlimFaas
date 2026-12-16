@@ -141,9 +141,12 @@ curl -fsS "$BASE_URL/metrics" | grep '^slimfaas_function_queue_.*fibonacci2'
 sleep 4
 curl -fsS "$BASE_URL/metrics" | grep '^slimfaas_function_queue_.*fibonacci2'
 wait "${streams[@]}"
+curl -fsS "$BASE_URL/data/dead-letters/fibonacci2/quarantine"
 ```
 
 The async POST returns 202. The first metrics snapshot should show one ready item and zero running or retrying items. When the first stream closes, the queued task can use its slot. The second snapshot should show an empty queue while the other six streams continue. The queue-depth rule still blocks new synchronous calls until depth falls to one. Here `Async.UseMetrics` is `false`, so async delivery shares the capacity limit and skips that rule. See [per-pod admission](functions.md#per-pod-admission) for the other modes.
+
+The final request checks for expired deliveries whose gateway has yet to confirm an outcome. In a clean demo, `Items` is empty. If it contains a previous delivery, check the [quarantine recovery procedure](async-functions.md#recover-an-ambiguous-http-delivery) before retrying it.
 
 ### Understand private access
 

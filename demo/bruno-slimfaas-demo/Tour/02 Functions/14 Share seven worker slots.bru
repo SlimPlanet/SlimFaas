@@ -45,6 +45,12 @@ tests {
       expect(stream.status).to.equal(200);
       expect(stream.data).to.equal("event: ready\ndata: hello\n\ndata: done\n\n");
     }
+    const quarantine = await bru.sendRequest({
+      method: "GET", url: base + "/data/dead-letters/fibonacci2/quarantine"
+    });
+    expect(quarantine.status).to.equal(200);
+    expect(quarantine.data.Items).to.be.an("array");
+    console.log("Expired deliveries requiring review on this page:", quarantine.data.Items.length);
   });
 }
 
