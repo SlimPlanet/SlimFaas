@@ -74,7 +74,7 @@ public sealed class HttpAdmissionGatewayTests
                 Apply(new()
                 {
                     Function = "worker", Term = 1, Revision = 1, Maximum = 1,
-                    Pods = [new(Pod.Ip, "A", 1, true, true)], Batched = mode == AdmissionMode.StrictBatched
+                    Pods = [new(Pod.Ip, "A", 1, true, true)]
                 });
         }
 
@@ -153,7 +153,6 @@ public sealed class HttpAdmissionGatewayTests
     [Theory]
     [InlineData(AdmissionMode.Local)]
     [InlineData(AdmissionMode.Strict)]
-    [InlineData(AdmissionMode.StrictBatched)]
     public async Task Releasing_a_slot_wakes_one_waiter_and_cancellation_removes_it(AdmissionMode mode)
     {
         var gateway = new Gateway(mode, pending: 1);
@@ -176,7 +175,7 @@ public sealed class HttpAdmissionGatewayTests
         await gateway.Service.FinishAsync("worker", second, false);
         Assert.Equal(0, gateway.State.Demand("worker").Total);
         if (mode == AdmissionMode.Local) gateway.Database.VerifyNoOtherCalls();
-        else Assert.DoesNotContain(gateway.Budget.Slots, slot => slot.Id.Length > 0);
+        else Assert.Empty(gateway.Budget.Slots);
     }
 
     private sealed class ManualClock : TimeProvider
@@ -270,7 +269,7 @@ public sealed class HttpAdmissionGatewayTests
     [Fact]
     public async Task Lost_consensus_or_a_new_term_prevents_dispatch_and_an_unknown_outcome_remains_charged()
     {
-        var gateway = new Gateway(AdmissionMode.StrictBatched);
+        var gateway = new Gateway(AdmissionMode.Strict);
         gateway.Cluster.SetupGet(c => c.ConsensusToken).Returns(new CancellationToken(true));
         Assert.Equal(429, (await gateway.Enter()).Error);
         gateway.Cluster.SetupGet(c => c.ConsensusToken).Returns(CancellationToken.None);
@@ -344,15 +343,13 @@ public sealed class HttpAdmissionGatewayTests
         Assert.Null(HttpAdmissionStore.Read(gateway.Data.CapturePayload(), "worker"));
     }
 
-    [Theory]
-    [InlineData(AdmissionMode.Strict)]
-    [InlineData(AdmissionMode.StrictBatched)]
-    public async Task A_confirmed_stream_can_release_during_host_drain(AdmissionMode mode)
+    [Fact]
+    public async Task A_confirmed_stream_can_release_during_host_drain()
     {
         using var stop = new CancellationTokenSource();
-        var gateway = new Gateway(mode, lifetime: Mock.Of<IHostApplicationLifetime>(x => x.ApplicationStopping == stop.Token));
+        var gateway = new Gateway(AdmissionMode.Strict, lifetime: Mock.Of<IHostApplicationLifetime>(x => x.ApplicationStopping == stop.Token));
         var lease = await gateway.Enter();
-        var next = new Gateway(mode);
+        var next = new Gateway(AdmissionMode.Strict);
         int submissions = 0;
         gateway.Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.Is<HttpAdmissionMutation>(
             m => m.Action == HttpAdmissionAction.Release))).Returns((HttpAdmissionMutation command) =>
@@ -367,7 +364,7 @@ public sealed class HttpAdmissionGatewayTests
         var acquired = await next.Enter();
         Assert.Equal("A", acquired.Uid);
         await next.Service.FinishAsync("worker", acquired, true);
-        Assert.True(Assert.Single(next.Budget.Slots, s => s.Id.Length > 0).Uncertain);
+        Assert.True(Assert.Single(next.Budget.Slots).Uncertain);
     }
 
     [Fact]
@@ -1319,7 +1316,7 @@ public sealed class HttpAdmissionGatewayTests
 
     [Theory]
     [InlineData(AdmissionMode.Strict, false)]
-    [InlineData(AdmissionMode.StrictBatched, true)]
+    [InlineData(AdmissionMode.Strict, true)]
     [InlineData(AdmissionMode.Default, false)]
     public async Task Stop_during_snapshot_cannot_start_a_reservation(AdmissionMode mode, bool started)
     {
@@ -1500,18 +1497,16 @@ public sealed class HttpAdmissionGatewayTests
         Assert.Equal(1, gateway.Data.Queue("Queue:worker").Running(DateTime.UtcNow.Ticks, second.Ip));
     }
 
-    [Theory]
-    [InlineData(AdmissionMode.Strict)]
-    [InlineData(AdmissionMode.StrictBatched)]
-    public async Task Global_saturation_ends_when_the_last_slot_is_released(AdmissionMode mode)
+    [Fact]
+    public async Task Global_saturation_ends_when_the_last_slot_is_released()
     {
-        var gateway = new Gateway(mode);
+        var gateway = new Gateway(AdmissionMode.Strict);
         var lease = await gateway.Enter();
         int Count() => HttpAdmission.Candidates(gateway.Data.CapturePayload(), "worker", gateway.Budget,
             gateway.State.Clock.GetUtcNow().Ticks, false).Count;
         Assert.Equal(0, Count());
         await gateway.Service.FinishAsync("worker", lease, false);
-        Assert.Equal(mode == AdmissionMode.StrictBatched ? 1 : 0, gateway.Budget.Grants.Count);
+        Assert.Empty(gateway.Budget.Grants);
         Assert.Equal(1, Count());
     }
 

@@ -341,9 +341,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     {
         var empty = FrozenSet<(string, string)>.Empty;
         // The common saturated sync path needs neither a boxed enumerator nor
-        // a per-pod dictionary. Every non-idle synchronous grant counts now.
-        if (budget.Grants.Count >= budget.Maximum &&
-            budget.Grants.TrueForAll(static grant => grant.Id.Length != 0)) return empty;
+        // a per-pod dictionary. Every synchronous claim counts immediately.
+        if (budget.Grants.Count >= budget.Maximum) return empty;
         var byUid = new Dictionary<string, int>(StringComparer.Ordinal);
         int occupied = 0;
         foreach (var slot in budget.Slots)

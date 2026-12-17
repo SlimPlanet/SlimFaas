@@ -22,10 +22,10 @@ internal static class QueueDrainProbe
         bool dlq = bool.Parse(args.Get("dlq", "false"));
         bool deferred = bool.Parse(args.Get("deferred", "false"));
         int timeout = args.GetInt("timeout", 60, 1, 3600);
-        if (mode is not ("Default" or "Strict" or "StrictBatched"))
-            throw new ArgumentException("Expected Default, Strict or StrictBatched.");
+        if (mode is not ("Default" or "Strict"))
+            throw new ArgumentException("Expected Default or Strict.");
         if (mode == "Default" && deferred)
-            throw new ArgumentException("Deferred replay requires Strict or StrictBatched. Default replay sends immediate callbacks.");
+            throw new ArgumentException("Deferred replay requires Strict. Default replay sends immediate callbacks.");
         bool grants = bool.Parse(args.Get("grants", "false"));
         if (grants && (mode == "Default" || dlq || deferred))
             throw new ArgumentException("Grant replay requires a strict mode with no queue options.");
@@ -80,7 +80,7 @@ internal static class QueueDrainProbe
         if (mode != "Default")
             Apply([Command(new()
             {
-                Function = "probe", Term = 1, Revision = 1, Maximum = width, Batched = mode == "StrictBatched",
+                Function = "probe", Term = 1, Revision = 1, Maximum = width,
                 Pods = [new("pod", "uid", width, true, true)]
             })]);
 #else
@@ -174,7 +174,7 @@ internal static class QueueDrainProbe
         var cpuTime = process.TotalProcessorTime - cpu;
         bool drained = completed == count && (grants || ledger.All(x => x) && state.Queues[Key].IsEmpty);
 #if !LEGACY_QUEUE
-        if (grants) drained &= HttpAdmissionStore.Read(state.CapturePayload(), "probe")!.Slots.All(slot => slot.Id.Length == 0);
+        if (grants) drained &= !HttpAdmissionStore.Read(state.CapturePayload(), "probe")!.Slots.Any();
 #endif
         times.Sort();
         double Quantile(double q) => times[(int)Math.Ceiling(q * times.Count) - 1];

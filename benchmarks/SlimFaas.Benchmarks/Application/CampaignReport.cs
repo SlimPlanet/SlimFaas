@@ -62,14 +62,15 @@ internal static class CampaignReport
                     long errors = source.GetProperty("Failures").GetInt64();
                     JsonElement resources = Property(source, "Resources");
                     // Queue drain alone cannot establish one receipt per accepted message.
-                    bool? integrity = scenario == "warm" ? errors == 0 : null;
+                    bool? integrity = scenario is "warm" or "sse" or "chat" ? errors == 0 : null;
                     if (scenario == "mixed" && source.TryGetProperty("Integrity", out var check) &&
                         check.ValueKind is JsonValueKind.True or JsonValueKind.False)
                         integrity = check.GetBoolean();
-                    rows.Add(new CampaignRow(relative, "admission-" + scenario, "request/s",
-                        scenario == "warm" ? "load" : "load + drain", null, (int?)Number(source, "Concurrency"),
+                    bool direct = Text(source, "DirectUrl") is not null;
+                    rows.Add(new CampaignRow(relative, (direct ? "direct-" : "admission-") + scenario, "request/s",
+                        scenario == "mixed" ? "load + drain" : "load", null, (int?)Number(source, "Concurrency"),
                         (int)(Number(source, "Repetition") ?? 1), Number(source, "RequestsPerSecond"), null, null, null, Number(source, "P95Ms"), Number(source, "P99Ms"),
-                        Number(resources, "CpuMillisecondsPerMessage"), MiB(resources), errors, integrity, null,
+                        direct ? null : Number(resources, "CpuMillisecondsPerMessage"), direct ? null : MiB(resources), errors, integrity, null,
                         Verdict(errors, integrity, resources), Number(source, "Seconds"),
                         Build: Text(source, "Build"), Mode: Text(source, "Mode"),
                         TtfbP99Milliseconds: Number(source, "TtfbP99Ms"),

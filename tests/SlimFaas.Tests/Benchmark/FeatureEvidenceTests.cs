@@ -8,6 +8,22 @@ namespace SlimFaas.Tests.Benchmark;
 
 public sealed class FeatureEvidenceTests
 {
+    [Theory]
+    [InlineData("warm", 0, "hello/admission")]
+    [InlineData("sse", 1, "tour/events?delay=50")]
+    [InlineData("chat", 2, "v1/chat/completions?delay=50")]
+    public void Isolated_routes_use_the_same_worker_path_as_mixed(string scenario, int position, string path)
+    {
+        var mixed = AdmissionRunner.Routes("mixed", "worker", false);
+        Assert.Equal("function/worker/" + path, mixed[position]);
+        Assert.Equal(mixed[position], Assert.Single(AdmissionRunner.Routes(scenario, "worker", false)));
+        Assert.Equal(path, Assert.Single(AdmissionRunner.Routes(scenario, "worker", true)));
+    }
+
+    [Fact]
+    public void Direct_requests_cannot_bypass_durable_delivery() =>
+        Assert.Throws<ArgumentException>(() => AdmissionRunner.Routes("mixed", "worker", true));
+
     [Fact]
     public void Admission_load_skews_each_route_without_dropping_a_gateway()
     {

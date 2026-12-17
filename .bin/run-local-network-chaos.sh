@@ -21,6 +21,6 @@ ip link set lo up
 cd "$repo_root"
 if [[ "${1:-}" == "--admission" ]]; then
   shift
-  exec python3 .bin/test-admission-local.py --partition --modes Strict StrictBatched "$@"
+  exec python3 .bin/test-admission-local.py --partition --modes Strict "$@"
 fi
 exec python3 .bin/test-slimdata-local-chaos.py "$@"

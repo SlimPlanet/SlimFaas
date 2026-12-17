@@ -184,7 +184,7 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
         {
             if (functions.Contains(name) || HttpAdmissionStore.Read(payload, name) is not { } budget) continue;
             var retired = budget.Slots.Where(s => snapshot.ObservedAtTicks > leaderSince &&
-                    s.Predates(snapshot.ObservedAtTicks, budget.LastGrantTicks))
+                    s.Predates(snapshot.ObservedAtTicks))
                 .Select(s => s.Incarnation).Distinct().Where(id => !inventory.Contains(id)).ToArray();
             if (budget.Maximum == 0 && budget.Pods.Length == 0 && retired.Length == 0) continue;
             yield return new()
@@ -219,21 +219,18 @@ internal sealed class AdmissionWorker(AdmissionState state, IReplicasService rep
             return new PodBudget(Proxy.RoutingTarget(p), AdmissionState.Identity(p), Math.Max(sync, queued),
                 sync > 0, queued > 0);
         }).OrderBy(p => p.Incarnation, StringComparer.Ordinal).ToArray();
-        bool batched = f.Admission?.Sync.Mode == AdmissionMode.StrictBatched;
         var retired = current?.Slots.Where(s => snapshot.ObservedAtTicks > leaderSince &&
-                s.Predates(snapshot.ObservedAtTicks, current.LastGrantTicks))
+                s.Predates(snapshot.ObservedAtTicks))
             .Select(s => s.Incarnation).Distinct().Where(id =>
             snapshot.PresentReplicaIds is { } ids ? !ids.Contains(id) :
             f.Pods.All(p => AdmissionState.Identity(p) != id || p.AppFailureReason == "ProcessExited")).ToArray() ?? [];
         if (current?.Term == term && current.Pods.SequenceEqual(pods) && current.Maximum == maximum &&
-            current.Batched == batched && retired.Length == 0 &&
-            !(batched && state.Clock.GetUtcNow().Ticks - current.LastGrantTicks >= TimeSpan.TicksPerSecond &&
-              current.Slots.Any(s => s.Id.Length == 0))) return null;
+            retired.Length == 0) return null;
         return new()
         {
             Function = f.Deployment, Action = HttpAdmissionAction.Configure, Term = term,
             Revision = (current?.Revision ?? 0) + 1, Pods = pods, Maximum = maximum,
-            Batched = batched, Retired = retired, ValidUntilTicks = snapshot.ObservedAtTicks
+            Retired = retired, ValidUntilTicks = snapshot.ObservedAtTicks
         };
     }
 }

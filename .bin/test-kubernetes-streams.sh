@@ -53,7 +53,7 @@ kube create --dry-run=client -f demo/deployment-functions.yml -o json |
         .spec.replicas = 2 |
         .spec.template.metadata.annotations["SlimFaas/Admission"] = ({
           Shared:{MaxConcurrencyQuery:"max(application_max_concurrency)"},
-          Sync:{Mode:"StrictBatched", MaxWaitSeconds:15}, Async:{UseMetrics:true}
+          Sync:{Mode:"Strict", MaxWaitSeconds:15}, Async:{UseMetrics:true}
         } | tojson) |
         .spec.template.spec.containers[0].env += [{name:"AdmissionTour", value:"true"}] |
         .spec.template.metadata.annotations["SlimFaas/MinIdleReplicas"] = "2" |

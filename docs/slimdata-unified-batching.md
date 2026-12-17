@@ -52,15 +52,15 @@ producer sequencing, and the Raft format are unchanged.
 The HTTP worker submits up to 128 consecutive completions for one function
 before awaiting persistence. They use the existing adaptive FIFO and leader
 coordinator. Inside one committed producer request, SlimData reads a budget
-once for a consecutive run of completions or, in StrictBatched, synchronous
-claim and release operations. It applies the original order, timestamp,
+once for a consecutive run of completions or a run of synchronous
+claims, releases and uncertain outcomes in Strict. It applies the original order, timestamp,
 proof and result of each command, then publishes one immutable state view.
 A different queue, producer, configuration, dequeue or operation family ends
 the run. Producer replay still returns the individual cached results.
 
 SlimData keeps limits, pod policies and synchronous grants in a compact header. Two immutable per-function tables hold the callback contract by queue ID and the outstanding strict HTTP exchange by transaction proof. Completing a batch updates the header and the affected rows in one staged state. Queue sweeps prune only the attempts that transition.
 
-Earlier builds of this feature stored all three sets in the header. Readers accept that layout and migrate the rows on the first committed update. Snapshot export includes the tables. Upgrade the gateways together before using admission. Earlier builds cannot read the split tables, so keep a pre-upgrade snapshot for rollback.
+Snapshots preserve the header and both tables together, including active and uncertain claims. Upgrade all gateways before enabling admission. The unmerged preview used a different command and snapshot format. Do not mix preview and final gateways or reuse preview admission state.
 
 The queue indexes protected returns by deadline and element ID. With DLQ capture disabled, sweeps use a separate set of unprotected deadlines across producer batches. A filtered 202 or late transport settlement immediately restores the deadline to that set. Quarantine pages seek past the last deadline and ID. The gauge uses the index count without computing delivery proofs. Running capacity uses the rank of the last elapsed deadline across the queue and per target, including ties. An index of queue positions by transaction returns the selected batch in FIFO order. Snapshot restore rebuilds these indexes from existing queue attempts and admission contracts.
 
@@ -81,12 +81,9 @@ retained dead letters. Stream occupancy is grouped by function and target
 for the lifetime of the immutable active delivery table. A large failing
 backlog with unbounded retention has a different cost from a successful drain.
 
-StrictBatched keeps disjoint idle slots that a committed dequeue, Stream
-reservation, policy change or another gateway can reclaim. Even a gateway
-holding a slot needs a committed check before dispatch. It cannot safely
-reuse capacity locally during a partition because a new leader might have
-lowered capacity or revoked an idle grant. A restarted gateway receives a
-new owner ID. A late response can settle its own claim but cannot acknowledge
+Strict commits one claim per dispatch and retains no spare capacity.
+A partition prevents new claims until a leader can commit them.
+A restarted gateway receives a new owner ID. A late response can settle its own claim but cannot acknowledge
 a newer attempt or delete its offloaded body. An uncertain exchange stays
 charged until a confirmed response or retirement of the pod incarnation.
 A lease timeout or a change of leader alone never proves completion.

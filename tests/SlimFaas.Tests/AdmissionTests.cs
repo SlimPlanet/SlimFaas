@@ -37,8 +37,9 @@ public sealed class AdmissionTests
     {
         var annotations = new Dictionary<string, string>();
         Assert.Null(FunctionMetadataParser.Parse(annotations, "worker").Admission);
-        annotations["SlimFaas/Admission"] = """{"Sync":{"Mode":"StrictBatched"}}""";
+        annotations["SlimFaas/Admission"] = """{"Sync":{"Mode":"Strict"}}""";
         var config = FunctionMetadataParser.Parse(annotations, "worker").Admission!;
+        Assert.Equal([AdmissionMode.Default, AdmissionMode.Local, AdmissionMode.Strict], Enum.GetValues<AdmissionMode>());
         Assert.True(config.Strict);
         Assert.False(config.Collect);
         Assert.Equal(128, config.Sync.MaxPendingPerGateway);
@@ -47,6 +48,8 @@ public sealed class AdmissionTests
     }
 
     [Theory]
+    [InlineData("""{"Sync":{"Mode":"StrictBatched"}}""")]
+    [InlineData("""{"Sync":{"Mode":3}}""")]
     [InlineData("""{"Sync":{"Mode":"MetricsStrict"}}""")]
     [InlineData("""{"Sync":{"MaxWaitSeconds":0}}""")]
     [InlineData("""{"Shared":{"Rules":[{"Query":"max(x)","StopAt":1,"ResumeAt":2}]}}""")]
@@ -88,9 +91,7 @@ public sealed class AdmissionTests
 
     [Theory]
     [InlineData(AdmissionMode.Strict, false, 7)]
-    [InlineData(AdmissionMode.StrictBatched, false, 7)]
     [InlineData(AdmissionMode.Strict, true, 0)]
-    [InlineData(AdmissionMode.StrictBatched, true, 0)]
     [InlineData(AdmissionMode.Local, false, 10)]
     [InlineData(AdmissionMode.Default, true, 0)]
     public void Per_path_eligibility_and_sample_lifetime(AdmissionMode mode, bool useMetrics, int expected)

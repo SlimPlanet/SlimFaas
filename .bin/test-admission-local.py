@@ -189,12 +189,12 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True, help="published SlimFaas executable")
     parser.add_argument("--worker", type=Path, required=True, help="published Fibonacci.dll")
     parser.add_argument("--output", type=Path, required=True, help="fresh directory for state and logs")
-    parser.add_argument("--modes", nargs="+", default=["Local", "Strict", "StrictBatched"],
-                        choices=["Local", "Strict", "StrictBatched"])
+    parser.add_argument("--modes", nargs="+", default=["Local", "Strict"],
+                        choices=["Local", "Strict"])
     parser.add_argument("--partition", action="store_true", help="test Raft packet loss in an isolated Linux netns")
     args = parser.parse_args()
     if args.partition and "Local" in args.modes:
-        parser.error("--partition requires --modes Strict and/or StrictBatched")
+        parser.error("--partition requires --modes Strict")
     for mode in args.modes:
         cluster = AdmissionCluster(args, mode)
         try:

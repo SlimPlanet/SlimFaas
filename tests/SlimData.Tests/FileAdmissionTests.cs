@@ -41,10 +41,8 @@ public sealed class FileAdmissionTests
     private static FileAdmissionResult Apply(SlimDataState state, FileAdmissionMutation mutation, long? now = null) =>
         FileAdmissionStore.Apply(mutation, state, now ?? Now);
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Late_success_cannot_retire_the_offload_needed_by_a_504_retry(bool batched)
+    [Fact]
+    public void Late_success_cannot_retire_the_offload_needed_by_a_504_retry()
     {
         var state = Create();
         Apply(state, Begin());
@@ -54,7 +52,7 @@ public sealed class FileAdmissionTests
         var config = new HttpAdmissionMutation
         {
             Function = "billing", Maximum = 1, Pods = [new("replica", "uid", 1, true, true)],
-            Term = 1, Revision = 1, Batched = batched
+            Term = 1, Revision = 1
         };
         HttpAdmissionStore.Apply(config, state, Now, new());
         var pop = config with { Action = HttpAdmissionAction.Dequeue, Id = "first", Incarnation = "uid" };

@@ -250,7 +250,8 @@ metadata:
 | `Default` (default) | Wait for readiness and use the existing least-connections proxy | Existing queue limits |
 | `Local` | Apply rules and capacity at each gateway independently. Several gateways may exceed the cap together. | Existing queue limits |
 | `Strict` | Reserve one function and pod slot atomically in SlimData | Share static and dynamic limits, skip rules |
-| `StrictBatched` | Reserve groups of up to four slots and apply adjacent claims and releases together. The leader validates every use | Same shared limits as Strict |
+
+In `Strict`, SlimData can apply adjacent claims and releases for the same function in one committed batch. Each operation keeps its own validation and result. A gateway reserves only the slot needed for the current request. A lower capacity pauses new work until enough slots become available. Batching needs no configuration.
 
 When strict requests compete for capacity, each gateway gives its oldest waiting requests priority. The function limit (`NumberParallelRequest`) bounds the group that can try for a slot at once. Cancelling a request removes it from the group. Requests can still complete out of order and gateways do not enforce a global arrival order.
 

@@ -19,10 +19,29 @@ internal static class AdmissionRunner
     internal static int NodeIndex(int index, int nodes, bool skewed) =>
         skewed ? (index / 4 % 10) switch { 8 => 1, 9 => 2, _ => 0 } : index % nodes;
 
+    internal static string[] Routes(string scenario, string function, bool direct)
+    {
+        string prefix = direct ? "" : $"function/{function}/";
+        string hello = prefix + "hello/admission";
+        string events = prefix + "tour/events?delay=50";
+        string chat = prefix + "v1/chat/completions?delay=50";
+        return scenario switch
+        {
+            "warm" => [hello],
+            "sse" => [events],
+            "chat" => [chat],
+            "mixed" when !direct => [hello, events, chat, $"async-function/{function}/compute"],
+            _ => throw new ArgumentException("Expected warm, sse, chat or mixed. Mixed requires gateways.")
+        };
+    }
+
     internal static async Task<int> RunAsync(CommandArguments args)
     {
         string scenario = args.Get("scenario", "mixed");
-        if (scenario is not ("mixed" or "warm")) throw new ArgumentException("Expected warm or mixed.");
+        string? mode = args.GetOptional("mode");
+        if (mode is not (null or "Default" or "Local" or "Strict"))
+            throw new ArgumentException("Expected Default, Local or Strict.");
+        Uri? direct = args.GetOptional("direct-url") is { } url ? new Uri(url.TrimEnd('/') + "/") : null;
         var nodes = args.GetUriList("node-urls", "http://127.0.0.1:30021,http://127.0.0.1:30022,http://127.0.0.1:30023");
         string distribution = args.Get("distribution", "balanced");
         bool skewed = distribution == "skewed";
@@ -30,6 +49,7 @@ internal static class AdmissionRunner
             throw new ArgumentException("Expected balanced or skewed (three gateways required for skewed).");
         int warmup = args.GetInt("warmup-messages", 0, 0, 100000);
         string function = Uri.EscapeDataString(args.Get("function", "fibonacci2"));
+        string[] routes = Routes(scenario, function, direct is not null);
         int repetition = args.GetInt("repetition", 1, 1, 1000);
         int count = args.GetInt("messages", 200, 1, 1000000);
         int concurrency = args.GetInt("concurrency", 16, 1, 1024);
@@ -50,15 +70,9 @@ internal static class AdmissionRunner
             new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = deadline.Token },
             async (index, token) =>
             {
-                int node = NodeIndex(index, nodes.Count, skewed);
+                int node = direct is null ? NodeIndex(index, nodes.Count, skewed) : 0;
                 double? headers = null;
-                string route = (scenario == "warm" ? 0 : index % 4) switch
-                {
-                    1 => $"function/{function}/tour/events?delay=50",
-                    2 => $"function/{function}/v1/chat/completions?delay=50",
-                    3 => $"async-function/{function}/compute",
-                    _ => $"function/{function}/hello/admission"
-                };
+                string route = routes[index % routes.Length];
                 long start = Stopwatch.GetTimestamp();
                 double? first = null;
                 string? error = null;
@@ -69,7 +83,7 @@ internal static class AdmissionRunner
                     bool queued = route.StartsWith("async-", StringComparison.Ordinal);
                     bool chat = route.Contains("chat/completions", StringComparison.Ordinal);
                     using var request = new HttpRequestMessage(queued || chat ? HttpMethod.Post : HttpMethod.Get,
-                        new Uri(nodes[node], route));
+                        new Uri(direct ?? nodes[node], route));
                     if (queued && receipts is not null)
                     {
                         request.Headers.Add("X-Chaos-Id", $"{prefix}-{index}");
@@ -87,7 +101,7 @@ internal static class AdmissionRunner
                     byte[] buffer = new byte[4096];
                     int read = await body.ReadAsync(buffer, token);
                     if (read > 0) first = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                    if (chat || route.Contains("/tour/events", StringComparison.Ordinal))
+                    if (chat || route.Contains("tour/events", StringComparison.Ordinal))
                         await ValidateStreamAsync(body, buffer, read, chat, token);
                     else
                         await body.CopyToAsync(Stream.Null, token);
@@ -122,7 +136,7 @@ internal static class AdmissionRunner
         var after = await ReadCountersAsync(client, nodes, deadline.Token);
         var delta = after.ToDictionary(p => p.Key, p => p.Value - before.GetValueOrDefault(p.Key));
         var latency = successful.Select(s => s.Latency).Order().ToArray();
-        var firstBytes = successful.Where(s => s.FirstByte.HasValue && (s.Route.Contains("/events", StringComparison.Ordinal) ||
+        var firstBytes = successful.Where(s => s.FirstByte.HasValue && (scenario != "mixed" || s.Route.Contains("/events", StringComparison.Ordinal) ||
             s.Route.Contains("/completions", StringComparison.Ordinal))).Select(s => s.FirstByte!.Value).Order().ToArray();
         FeatureReceipts? evidence = null;
         bool? integrity = null;
@@ -138,7 +152,7 @@ internal static class AdmissionRunner
         }
         var result = new
         {
-            Repetition = repetition, Build = args.GetOptional("build"), Mode = args.GetOptional("mode"),
+            Repetition = repetition, Build = args.GetOptional("build"), Mode = mode, DirectUrl = direct,
             Scenario = scenario, Count = count, Concurrency = concurrency, Nodes = nodes, Seconds = seconds,
             Distribution = distribution, WarmupMessages = warmup, StartedUtc = startedUtc,
             Failures = count - successful.Length, RequestsPerSecond = successful.Length / seconds,

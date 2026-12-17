@@ -21,7 +21,6 @@ public sealed partial record HttpAdmissionMutation
     public long Term { get; init; }
     public long Revision { get; init; }
     public int Maximum { get; init; }
-    public bool Batched { get; init; }
     public PodBudget[] Pods { get; init; } = [];
     public string[] Retired { get; init; } = [];
     public string Incarnation { get; init; } = "";
@@ -36,11 +35,8 @@ public sealed partial record HttpAdmissionMutation
 internal sealed partial record HttpSlot(string Owner, string Incarnation, string Target, string Id, bool Uncertain = false,
     long CountFromTicks = 0)
 {
-    // Sync slots are charged immediately. Reuse the existing timestamp field for
-    // their grant time without changing the persisted MemoryPack layout.
-    internal bool CountsAt(long now) => Id.Length != 0 && (Owner.Length != 0 || Uncertain || CountFromTicks <= now);
-    internal bool Predates(long observedAt, long lastGrant) =>
-        observedAt > 0 && observedAt > (CountFromTicks == 0 ? lastGrant : CountFromTicks);
+    internal bool CountsAt(long now) => Owner.Length != 0 || Uncertain || CountFromTicks <= now;
+    internal bool Predates(long observedAt) => observedAt > CountFromTicks;
 }
 
 [MemoryPackable]
@@ -49,13 +45,8 @@ internal sealed partial class HttpBudget
     public long Term { get; set; }
     public long Revision { get; set; }
     public int Maximum { get; set; }
-    public bool Batched { get; set; }
-    public long LastGrantTicks { get; set; }
     public PodBudget[] Pods { get; set; } = [];
-    // Keep the original eight MemoryPack positions. Old snapshots stored
-    // async transports and callback proofs here too. Split them on first write.
     public List<HttpSlot> Grants { get; set; } = [];
-    public Dictionary<string, string> LegacyContracts { get; set; } = new(StringComparer.Ordinal);
 
     [MemoryPackIgnore] internal Table Contracts { get; private set; } = Table.Empty;
     [MemoryPackIgnore] internal Table Transports { get; private set; } = Table.Empty;
@@ -70,14 +61,6 @@ internal sealed partial class HttpBudget
     {
         Contracts = payload.Hashsets?.GetValueOrDefault(ContractKey(function)) ?? Table.Empty;
         Transports = payload.Hashsets?.GetValueOrDefault(TransportKey(function)) ?? Table.Empty;
-        foreach (var (id, value) in LegacyContracts) SetContract(id, value);
-        LegacyContracts.Clear();
-        if (Grants.Exists(s => s.Owner.Length == 0))
-        {
-            foreach (var slot in Grants)
-                if (slot.Owner.Length == 0) SetTransport(slot);
-            Grants.RemoveAll(s => s.Owner.Length == 0);
-        }
     }
 
     // Only capacity and inventory reads need the complete set of charges.
@@ -216,7 +199,7 @@ internal static class HttpAdmissionStore
         string function = mutation.Function;
         var budget = Read(staged.CapturePayload(), function) ?? new();
         budget.Decoded = 0;
-        int family = Family(mutation.Action, budget.Batched);
+        int family = Family(mutation.Action);
         int i = start;
         bool changed = false;
         while (true)
@@ -229,7 +212,7 @@ internal static class HttpAdmissionStore
             if (family == 0 || i == operations.Length || operations[i].Kind != first.Kind ||
                 operations[i].Key != first.Key) break;
             mutation = MemoryPackPayload.Deserialize<HttpAdmissionMutation>(operations[i].Value)!;
-            if (mutation.Function != function || Family(mutation.Action, budget.Batched) != family) break;
+            if (mutation.Function != function || Family(mutation.Action) != family) break;
         }
         written = 0;
         if (changed)
@@ -242,19 +225,12 @@ internal static class HttpAdmissionStore
         return i;
     }
 
-    private static int Family(HttpAdmissionAction action, bool batched) => action switch
+    private static int Family(HttpAdmissionAction action) => action switch
     {
         HttpAdmissionAction.Callback or HttpAdmissionAction.Response or HttpAdmissionAction.WorkerResponse or HttpAdmissionAction.ReturnUnsent => 1,
-        HttpAdmissionAction.Acquire or HttpAdmissionAction.Release or HttpAdmissionAction.Uncertain when batched => 2,
+        HttpAdmissionAction.Acquire or HttpAdmissionAction.Release or HttpAdmissionAction.Uncertain => 2,
         _ => 0
     };
-
-    internal static void ReclaimIdle(SlimDataState state, string function)
-    {
-        var budget = Read(state.CapturePayload(), function);
-        if (budget is not null && budget.Grants.RemoveAll(s => s.Id.Length == 0) > 0)
-            Save(state, function, budget);
-    }
 
     internal static int Save(SlimDataState state, string function, HttpBudget budget)
     {
@@ -290,24 +266,23 @@ internal static class HttpAdmissionStore
                 if (m.Term < budget.Term || m.Term == budget.Term && m.Revision <= budget.Revision) return;
                 budget.Term = m.Term;
                 budget.Revision = m.Revision;
-                budget.Batched = m.Batched;
                 budget.Maximum = m.Maximum;
                 budget.Pods = m.Pods;
                 // Outstanding dispatches survive policy changes. Only confirmed retirement
                 // of their actual incarnation permits reclamation without a completion.
                 bool Retired(HttpSlot s) => m.Retired.Contains(s.Incarnation) &&
-                    s.Predates(m.ValidUntilTicks, budget.LastGrantTicks);
+                    s.Predates(m.ValidUntilTicks);
                 if (m.Retired.Length > 0)
+                {
                     foreach (var charge in budget.Slots)
                         if (charge.Owner.Length == 0 && Retired(charge)) budget.RemoveTransport(charge.Id);
-                budget.Grants.RemoveAll(s => s.Id.Length == 0 || Retired(s));
+                    budget.Grants.RemoveAll(Retired);
+                }
                 break;
             case HttpAdmissionAction.DequeueFiltered:
                 if (budget.Maximum > 0 || now >= m.ValidUntilTicks || m.Pods is not [var selected] ||
                     !selected.Async || m.Count > selected.Capacity) return;
-                // Older filtered commands did not carry a function maximum.
-                int remaining = Available(payload, m.Function, budget, selected, now,
-                    m.Maximum == 0 ? int.MaxValue : m.Maximum);
+                int remaining = Available(payload, m.Function, budget, selected, now, m.Maximum);
                 if (remaining == 0) return;
                 Dequeue(m, state, budget, now, result, selected, Math.Min(m.Count, remaining), strict: false);
                 break;
@@ -323,29 +298,19 @@ internal static class HttpAdmissionStore
                 int available = Available(payload, m.Function, budget, pod, now);
                 if (available == 0) return;
                 if (asyncPath)
-                {
-                    budget.Grants.RemoveAll(s => s.Id.Length == 0);
                     Dequeue(m, state, budget, now, result, pod, Math.Min(available, m.Count), strict: true);
-                }
                 else
                 {
                     if (budget.Slots.Any(s => s.Id == m.Id)) return;
-                    Acquire(budget, pod, m, available, now);
-                    budget.LastGrantTicks = now;
+                    budget.Grants.Add(new(m.Owner, pod.Incarnation, pod.Target, m.Id, CountFromTicks: now));
                 }
                 break;
             case HttpAdmissionAction.Release:
             case HttpAdmissionAction.Uncertain:
                 int index = budget.Grants.FindIndex(s => s.Owner == m.Owner && s.Id == m.Id);
                 if (index < 0) return;
-                var slot = budget.Grants[index];
                 if (m.Action == HttpAdmissionAction.Uncertain)
-                    budget.Grants[index] = slot with { Uncertain = true };
-                else if (budget.Batched && m.Revision == budget.Revision && m.Term == budget.Term)
-                {
-                    budget.Grants[index] = slot with { Id = "", Uncertain = false };
-                    budget.LastGrantTicks = now;
-                }
+                    budget.Grants[index] = budget.Grants[index] with { Uncertain = true };
                 else
                     budget.Grants.RemoveAt(index);
                 break;
@@ -426,29 +391,6 @@ internal static class HttpAdmissionStore
                     CountFromTicks: item.LastRetryTimeTicks + item.HttpTimeoutTicks));
         }
         state.SetQueue(key, queue);
-    }
-
-    private static void Acquire(HttpBudget budget, PodBudget pod, HttpAdmissionMutation m, int available, long now)
-    {
-        var slot = new HttpSlot(m.Owner, pod.Incarnation, pod.Target, m.Id, CountFromTicks: now);
-        int index = budget.Grants.FindIndex(s => s.Id.Length == 0 && s.Owner == m.Owner && s.Incarnation == pod.Incarnation);
-        if (index >= 0)
-        {
-            budget.Grants[index] = slot;
-            return;
-        }
-        // Revoke unused grants before redistributing them. Each use must pass a
-        // new committed validation, so an old owner cannot spend a revoked grant.
-        int idle = budget.Grants.Count(s => s.Id.Length == 0);
-        if (idle >= available)
-        {
-            budget.Grants.RemoveAll(s => s.Id.Length == 0);
-            idle = 0;
-        }
-        budget.Grants.Add(slot);
-        if (budget.Batched)
-            for (int i = 1; i < Math.Min(4, available - idle); i++)
-                budget.Grants.Add(slot with { Id = "" });
     }
 
     private static bool IsOpen(QueueElement? item, string function, string proof) =>

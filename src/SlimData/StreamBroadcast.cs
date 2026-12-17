@@ -162,7 +162,6 @@ public static partial class DurableStreamStore
             SaveAttempt(state, delivery, MemoryPackPayload.Serialize(delivery));
             SaveDelivery(state, logical);
         }
-        HttpAdmissionStore.ReclaimIdle(state, mutation.Function);
         if (due is null)
         {
             subscription.NextSequence = next + 1;

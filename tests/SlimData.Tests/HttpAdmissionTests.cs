@@ -152,14 +152,12 @@ public sealed class HttpAdmissionTests
     }
 
     [Theory]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(false, false)]
-    public async Task Shared_budget_blocks_dequeue_without_consuming_an_attempt(bool batched, bool useRules)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Shared_budget_blocks_dequeue_without_consuming_an_attempt(bool useRules)
     {
         var state = Create();
-        var policy = Policy with { Batched = batched };
+        var policy = Policy;
         Assert.True(Apply(state, policy).Applied);
         await EnqueueAsync(state);
         await EnqueueAsync(state, "job2");
@@ -182,17 +180,15 @@ public sealed class HttpAdmissionTests
         Assert.False(Apply(state, dequeue with { Revision = 4, ValidUntilTicks = Now }).Applied);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Lower_capacity_and_failover_fence_idle_and_uncertain_grants(bool batched)
+    [Fact]
+    public void Lower_capacity_and_failover_preserve_uncertain_claims_until_retirement()
     {
         var state = Create();
-        var policy = Policy with { Batched = batched };
+        var policy = Policy;
         Apply(state, policy);
         Assert.True(Apply(state, Claim(0)).Applied);
         Assert.True(Apply(state, Claim(0) with { Action = HttpAdmissionAction.Uncertain }).Applied);
-        Assert.Equal(batched ? 4 : 1, HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Slots.Count());
+        Assert.True(Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "worker")!.Slots).Uncertain);
         var snapshot = state.Capture();
         state = new(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
         Assert.True(Apply(state, policy with { Term = 2, Maximum = 1 }).Applied);
@@ -298,14 +294,12 @@ public sealed class HttpAdmissionTests
     }
 
     [Theory]
-    [InlineData(true, 200)]
-    [InlineData(false, 200)]
-    [InlineData(true, 202)]
-    [InlineData(false, 202)]
-    public async Task Async_exchange_counts_once_and_a_lost_gateway_cannot_free_the_slot(bool batched, int status)
+    [InlineData(200)]
+    [InlineData(202)]
+    public async Task Async_exchange_counts_once_and_a_lost_gateway_cannot_free_the_slot(int status)
     {
         var state = Create();
-        var policy = Policy with { Maximum = 2, Batched = batched };
+        var policy = Policy with { Maximum = 2 };
         Apply(state, policy);
         await EnqueueAsync(state);
         var pop = Claim(0) with { Action = HttpAdmissionAction.Dequeue };
@@ -550,10 +544,8 @@ public sealed class HttpAdmissionTests
         }, now).Applied);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Disabled_dlq_completion_run_only_prunes_transitioned_proofs(bool legacy)
+    [Fact]
+    public async Task Disabled_dlq_completion_run_only_prunes_transitioned_proofs()
     {
         var state = Create();
         Apply(state, Policy);
@@ -568,14 +560,6 @@ public sealed class HttpAdmissionTests
         long now = Now + 12 * TimeSpan.TicksPerSecond;
         foreach (string id in new[] { "one", "two", "three" }) await EnqueueAsync(state, id);
         Assert.Equal(3, Apply(state, pop with { Id = "batch", Count = 3 }, now).QueueItems!.Length);
-        if (legacy)
-        {
-            var packed = HttpAdmissionStore.Read(state.CapturePayload(), "worker")!;
-            packed.Grants = packed.Slots.ToList();
-            foreach (string key in packed.Contracts.Keys) packed.LegacyContracts[key] = packed.Contract(key)!;
-            state.Hashsets = state.Hashsets.Remove(HttpBudget.ContractKey("worker")).Remove(HttpBudget.TransportKey("worker"));
-            state.KeyValues = state.KeyValues.SetItem(HttpAdmissionStore.Prefix + "worker", MemoryPackPayload.Serialize(packed));
-        }
         var original = state.CapturePayload();
         state = new(original.Hashsets, original.KeyValues, original.Queues);
         string[] ids = ["three", "one", "one", "two"];
@@ -593,7 +577,7 @@ public sealed class HttpAdmissionTests
             out int decoded, out int written));
         Assert.Equal(0, visits);
         Assert.Equal(6, decoded);
-        if (!legacy) Assert.Equal(state.KeyValues[HttpAdmissionStore.Prefix + "worker"].Length, written);
+        Assert.Equal(state.KeyValues[HttpAdmissionStore.Prefix + "worker"].Length, written);
         Assert.Equal([true, true, false, true], results.Select(r => r.Applied));
         Assert.Equal(4, original.Queue("Queue:worker").Count);
         Assert.Equal("held", Assert.Single(state.Queue("Queue:worker").Items).Id);
@@ -644,6 +628,41 @@ public sealed class HttpAdmissionTests
     }
 
     [Fact]
+    public void Strict_coalesces_ordered_claims_and_restores_only_outstanding_slots()
+    {
+        var state = Create();
+        Apply(state, Policy with { Maximum = 2 });
+        HttpAdmissionMutation[] mutations = [
+            Claim(0), Claim(1), Claim(2),
+            Claim(0) with { Action = HttpAdmissionAction.Uncertain },
+            Claim(1) with { Action = HttpAdmissionAction.Release },
+            Claim(2), Policy with { Revision = 2, Maximum = 1 }
+        ];
+        var commands = mutations.Select((m, i) => new SlimDataBatchOperation
+        {
+            Kind = SlimDataBatchOperationKind.HttpAdmission, Key = "Queue:worker", NowTicks = Now + i,
+            RequestId = $"op-{i}", Value = MemoryPackPayload.Serialize(m)
+        }).ToArray();
+        var results = new SlimDataBatchOperationResult[commands.Length];
+        Assert.Equal(6, HttpAdmissionStore.ApplyRun(commands, 0, results, state));
+        Assert.Equal([true, true, false, true, true, true], results.Take(6).Select(r => r.Applied));
+        Assert.Equal(commands.Take(6).Select(c => c.RequestId), results.Take(6).Select(r => r.RequestId));
+        Assert.Equal(7, HttpAdmissionStore.ApplyRun(commands, 6, results, state));
+        Assert.True(results[6].Applied);
+
+        var snapshot = state.Capture();
+        var restored = new SlimDataState(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        var budget = HttpAdmissionStore.Read(restored.CapturePayload(), "worker")!;
+        Assert.Equal(1, budget.Maximum);
+        Assert.Equal([Claim(0).Id, Claim(2).Id], budget.Grants.Select(s => s.Id));
+        Assert.True(budget.Grants[0].Uncertain);
+        Assert.False(budget.Grants[1].Uncertain);
+        Assert.Equal(Now + 5, budget.Grants[1].CountFromTicks);
+        Assert.True(Apply(restored, Claim(2) with { Action = HttpAdmissionAction.Release }).Applied);
+        Assert.False(Apply(restored, Claim(3) with { Revision = 2 }).Applied);
+    }
+
+    [Fact]
     public async Task Contiguous_operations_respect_policy_barriers_committed_times_and_producer_replay()
     {
         var state = Create();
@@ -655,7 +674,7 @@ public sealed class HttpAdmissionTests
             ProofHash = StreamPublication.HashText(StreamPublication.Token("worker", "job", 0, pop.Id))
         };
         var callback = response with { Action = HttpAdmissionAction.Callback, Source = "Callback", Status = 200 };
-        var policy = Policy with { Batched = true, Maximum = 1 };
+        var policy = Policy with { Maximum = 1 };
         HttpAdmissionMutation[] operations = [policy, Claim(1), Claim(2),
             Claim(1) with { Action = HttpAdmissionAction.Release }, pop, response,
             callback with { ProofHash = "bad" }, callback, policy with { Revision = 2 }, Claim(3)];

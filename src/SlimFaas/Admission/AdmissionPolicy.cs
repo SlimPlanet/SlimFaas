@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 namespace SlimFaas.Kubernetes;
 
 [JsonConverter(typeof(JsonStringEnumConverter<AdmissionMode>))]
-public enum AdmissionMode { Default, Local, Strict, StrictBatched }
+public enum AdmissionMode { Default, Local, Strict }
 
 public sealed record AdmissionIntervals(int Idle = 5000, int Active = 1000, int Pressure = 250);
 public sealed record AdmissionRule(string Query, double StopAt, double ResumeAt);
@@ -33,7 +33,7 @@ public sealed record AdmissionPolicy
     public SyncAdmission Sync { get; init; } = new();
     public AsyncAdmission Async { get; init; } = new();
 
-    internal bool Strict => Sync.Mode is AdmissionMode.Strict or AdmissionMode.StrictBatched;
+    internal bool Strict => Sync.Mode == AdmissionMode.Strict;
     internal bool SelectPod => Sync.Mode != AdmissionMode.Default || Async.UseMetrics;
     internal bool Collect => SelectPod && (Shared.MaxConcurrencyQuery is not null || Shared.Rules.Length > 0);
     internal bool UsesCapacity(bool asyncPath) => Shared.MaxConcurrencyQuery is not null &&

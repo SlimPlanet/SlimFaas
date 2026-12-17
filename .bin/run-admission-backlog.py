@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--driver", type=Path, default=ROOT / "benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dll")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=["Strict", "StrictBatched", "Default"], default="Strict")
+    parser.add_argument("--mode", choices=["Strict", "Default"], default="Strict")
     parser.add_argument("--dlq", action="store_true")
     parser.add_argument("--deferred", action="store_true")
     parser.add_argument("--offload", action="store_true")
