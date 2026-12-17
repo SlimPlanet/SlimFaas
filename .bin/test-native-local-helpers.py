@@ -1,4 +1,4 @@
-"""Job polling in the three-node source demo smoke test."""
+"""Readiness and job polling in the three-node source demo smoke test."""
 import importlib.util
 import io
 from pathlib import Path
@@ -11,7 +11,7 @@ native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native)
 
 
-class JobPollingTests(unittest.TestCase):
+class NativePollingTests(unittest.TestCase):
     def setUp(self):
         self.now = 0.0
         self.enterContext(patch.object(native.time, "monotonic", side_effect=lambda: self.now))
@@ -20,6 +20,20 @@ class JobPollingTests(unittest.TestCase):
 
     def advance(self, seconds):
         self.now += seconds
+
+    def test_broadcast_waits_for_a_complete_view_on_every_gateway(self):
+        ready = (200, b'{"NumberReady":2}')
+        self.request.side_effect = [ready, (200, b'{"NumberReady":1}'), ready, ready, ready, ready]
+        native.wait_for_broadcast_replicas()
+        self.assertEqual(self.now, .25)
+        self.assertEqual([call.kwargs["base_url"] for call in self.request.call_args_list],
+                         [f"http://127.0.0.1:{port}" for port in (30021, 30022, 30023)] * 2)
+
+    def test_missing_replica_fails_before_publication(self):
+        self.request.return_value = (200, b'{"NumberReady":1}')
+        with self.assertRaisesRegex(TimeoutError, "30022: 1"):
+            native.wait_for_broadcast_replicas()
+        self.assertEqual(self.now, 90)
 
     def http_error(self, code):
         error = urllib.error.HTTPError("/job/fibonacci", code, "test response", {}, io.BytesIO())

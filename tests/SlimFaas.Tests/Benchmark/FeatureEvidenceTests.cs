@@ -8,6 +8,20 @@ namespace SlimFaas.Tests.Benchmark;
 
 public sealed class FeatureEvidenceTests
 {
+    [Fact]
+    public void Admission_load_skews_each_route_without_dropping_a_gateway()
+    {
+        for (int route = 0; route < 4; route++)
+        {
+            int[] targets = Enumerable.Range(0, 10)
+                .Select(i => AdmissionRunner.NodeIndex(i * 4 + route, 3, true)).ToArray();
+            Assert.Equal(8, targets.Count(n => n == 0));
+            Assert.Single(targets, n => n == 1);
+            Assert.Single(targets, n => n == 2);
+        }
+        Assert.Equal([0, 1, 2, 0], Enumerable.Range(0, 4).Select(i => AdmissionRunner.NodeIndex(i, 3, false)));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(200)]

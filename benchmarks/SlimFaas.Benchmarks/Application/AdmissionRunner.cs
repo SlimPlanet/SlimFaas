@@ -12,16 +12,26 @@ internal static class AdmissionRunner
 {
     private static readonly byte[] ChatTrailer = "data: [DONE]\n\n"u8.ToArray();
     private static readonly byte[] EventTrailer = "data: done\n\n"u8.ToArray();
-    private sealed record Observation(int Id, string Route, int Status, double Latency, double? FirstByte, string? Error, string? QueueId);
+    private sealed record Observation(int Id, string Route, int Status, double Latency, double? FirstByte, string? Error, string? QueueId,
+        int Node, double StartedMs, double? HeadersMs);
+
+    // Keep each of the four mixed routes at 80/10/10 over the three gateways.
+    internal static int NodeIndex(int index, int nodes, bool skewed) =>
+        skewed ? (index / 4 % 10) switch { 8 => 1, 9 => 2, _ => 0 } : index % nodes;
 
     internal static async Task<int> RunAsync(CommandArguments args)
     {
         string scenario = args.Get("scenario", "mixed");
         if (scenario is not ("mixed" or "warm")) throw new ArgumentException("Expected warm or mixed.");
         var nodes = args.GetUriList("node-urls", "http://127.0.0.1:30021,http://127.0.0.1:30022,http://127.0.0.1:30023");
+        string distribution = args.Get("distribution", "balanced");
+        bool skewed = distribution == "skewed";
+        if (distribution != "balanced" && (!skewed || nodes.Count != 3))
+            throw new ArgumentException("Expected balanced or skewed (three gateways required for skewed).");
+        int warmup = args.GetInt("warmup-messages", 0, 0, 100000);
         string function = Uri.EscapeDataString(args.Get("function", "fibonacci2"));
         int repetition = args.GetInt("repetition", 1, 1, 1000);
-        int count = args.GetInt("messages", 200, 1, 100000);
+        int count = args.GetInt("messages", 200, 1, 1000000);
         int concurrency = args.GetInt("concurrency", 16, 1, 1024);
         string output = Path.GetFullPath(args.Get("output", "artifacts/admission"));
         Directory.CreateDirectory(output);
@@ -35,13 +45,13 @@ internal static class AdmissionRunner
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         var samples = new ConcurrentQueue<Observation>();
-        await using var monitor = await ClusterResourceMonitor.StartAsync(client, nodes);
-        var before = await ReadCountersAsync(client, nodes, deadline.Token);
-        long started = Stopwatch.GetTimestamp();
-        await Parallel.ForEachAsync(Enumerable.Range(0, count),
+        Task SendAsync(int size, string prefix, long origin) =>
+            Parallel.ForEachAsync(Enumerable.Range(0, size),
             new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = deadline.Token },
             async (index, token) =>
             {
+                int node = NodeIndex(index, nodes.Count, skewed);
+                double? headers = null;
                 string route = (scenario == "warm" ? 0 : index % 4) switch
                 {
                     1 => $"function/{function}/tour/events?delay=50",
@@ -59,15 +69,16 @@ internal static class AdmissionRunner
                     bool queued = route.StartsWith("async-", StringComparison.Ordinal);
                     bool chat = route.Contains("chat/completions", StringComparison.Ordinal);
                     using var request = new HttpRequestMessage(queued || chat ? HttpMethod.Post : HttpMethod.Get,
-                        new Uri(nodes[index % nodes.Count], route));
+                        new Uri(nodes[node], route));
                     if (queued && receipts is not null)
                     {
-                        request.Headers.Add("X-Chaos-Id", $"{run}-{index}");
+                        request.Headers.Add("X-Chaos-Id", $"{prefix}-{index}");
                         request.Content = new ByteArrayContent(payload);
                         request.Content.Headers.ContentType = new("application/json");
                     }
                     else if (queued || chat) request.Content = JsonContent.Create(new { input = 10, stream = true });
                     using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                    headers = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                     status = (int)response.StatusCode;
                     if (response.StatusCode != (queued ? HttpStatusCode.Accepted : HttpStatusCode.OK))
                         throw new InvalidDataException("Unexpected HTTP status.");
@@ -83,8 +94,23 @@ internal static class AdmissionRunner
                     if (!queued && first is null) throw new InvalidDataException("Missing response body.");
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested) { error = ex.Message; }
-                samples.Enqueue(new(index, route, status, Stopwatch.GetElapsedTime(start).TotalMilliseconds, first, error, queueId));
+                samples.Enqueue(new(index, route, status, Stopwatch.GetElapsedTime(start).TotalMilliseconds, first, error, queueId,
+                    node, Stopwatch.GetElapsedTime(origin, start).TotalMilliseconds, headers));
             });
+
+        if (warmup > 0)
+        {
+            await SendAsync(warmup, run + "-warmup", Stopwatch.GetTimestamp());
+            if (scenario == "mixed") await FeatureRunner.WaitForWebSocketQueueToDrainAsync(client, nodes, deadline.Token);
+            if (samples.Any(sample => sample.Error is not null))
+                throw new InvalidOperationException("The admission warm-up recorded failed requests.");
+            samples.Clear();
+        }
+        await using var monitor = await ClusterResourceMonitor.StartAsync(client, nodes);
+        var before = await ReadCountersAsync(client, nodes, deadline.Token);
+        var startedUtc = DateTimeOffset.UtcNow;
+        long started = Stopwatch.GetTimestamp();
+        await SendAsync(count, run, started);
         double seconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
         if (scenario == "mixed")
         {
@@ -114,6 +140,7 @@ internal static class AdmissionRunner
         {
             Repetition = repetition, Build = args.GetOptional("build"), Mode = args.GetOptional("mode"),
             Scenario = scenario, Count = count, Concurrency = concurrency, Nodes = nodes, Seconds = seconds,
+            Distribution = distribution, WarmupMessages = warmup, StartedUtc = startedUtc,
             Failures = count - successful.Length, RequestsPerSecond = successful.Length / seconds,
             P95Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .95),
             P99Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .99),

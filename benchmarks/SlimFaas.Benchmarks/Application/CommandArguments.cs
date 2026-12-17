@@ -103,6 +103,7 @@ internal static class BenchmarkCli
                       [--dlq false] [--deferred false] [--timeout 60] [--grants false]
           admission --scenario warm|mixed [--node-urls <urls>] [--function fibonacci2]
                     [--messages 200] [--concurrency 16] [--output artifacts/admission]
+                    [--warmup-messages 0] [--distribution balanced|skewed]
                     [--repetition 1] [--build <commit>] [--mode <mode>] [--receipts <directory>]
           features --scenario streams|jobs|ws-sync|ws-async|http-async|ws-events --receipts <directory>
                    [--node-urls <urls>] [--functions <names>] [--messages 200]
