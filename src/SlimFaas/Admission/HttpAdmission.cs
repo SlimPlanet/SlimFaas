@@ -151,10 +151,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var budget = strict ? load.ReadBudget(payload, name)?.Budget : null;
         if (strict && (budget?.Term != cluster.AuditTrail.Term || cluster.ConsensusToken.IsCancellationRequested))
             return null;
-        var eligible = strict ? Candidates(payload, name, budget!, state.Clock.GetUtcNow().Ticks, false) : null;
+        int available = int.MaxValue;
+        var eligible = strict ? Candidates(payload, name, budget!, state.Clock.GetUtcNow().Ticks, false, out available) : null;
         if (eligible is { Count: 0 }) return null;
         var pod = load.TryStart(f, state, eligible is null ? null :
-            p => eligible.Contains((AdmissionState.Identity(p), Proxy.RoutingTarget(p))), waiting);
+            p => eligible.Contains((AdmissionState.Identity(p), Proxy.RoutingTarget(p))), waiting, available);
         if (pod is null) return null;
         string uid = AdmissionState.Identity(pod);
         bool acquired = false;
@@ -337,8 +338,9 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     // Only a selection hint. SlimData validates the chosen pod again at commit.
     // Build this once outside the local load lock, including stream and queue work.
     internal static IReadOnlySet<(string Uid, string Target)> Candidates(SlimDataPayload payload, string function,
-        HttpBudget budget, long now, bool asyncPath)
+        HttpBudget budget, long now, bool asyncPath, out int available)
     {
+        available = 0;
         var empty = FrozenSet<(string, string)>.Empty;
         // The common saturated sync path needs neither a boxed enumerator nor
         // a per-pod dictionary. Every synchronous claim counts immediately.
@@ -353,14 +355,17 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         }
         var targets = DurableStreamStore.CountRunning(payload, function, out int streams);
         var queue = payload.Queue("Queue:" + function);
-        if (occupied + streams + queue.Running(now) >= budget.Maximum) return empty;
+        int remaining = budget.Maximum - occupied - streams - queue.Running(now);
+        if (remaining <= 0) return empty;
         HashSet<(string Uid, string Target)> eligible = [];
         foreach (var policy in budget.Pods)
         {
             if (!(asyncPath ? policy.Async : policy.Sync)) continue;
-            if (byUid.GetValueOrDefault(policy.Incarnation) + targets.GetValueOrDefault(policy.Target) +
-                queue.Running(now, policy.Target) < policy.Capacity)
-                eligible.Add((policy.Incarnation, policy.Target));
+            int used = byUid.GetValueOrDefault(policy.Incarnation) + targets.GetValueOrDefault(policy.Target) +
+                queue.Running(now, policy.Target);
+            if (used >= policy.Capacity) continue;
+            available += Math.Min(remaining - available, policy.Capacity - used);
+            eligible.Add((policy.Incarnation, policy.Target));
         }
         return eligible;
     }
@@ -401,7 +406,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         if (filtered && budget is { Maximum: > 0 }) return [];
         if (strict && (budget?.Term != original.Term || cluster.LeadershipToken.IsCancellationRequested)) return [];
         long now = state.Clock.GetUtcNow().Ticks;
-        var eligible = strict ? Candidates(payload, f.Deployment, budget!, now, true) : null;
+        var eligible = strict ? Candidates(payload, f.Deployment, budget!, now, true, out _) : null;
         if (eligible is { Count: 0 }) return [];
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var reservation in running)

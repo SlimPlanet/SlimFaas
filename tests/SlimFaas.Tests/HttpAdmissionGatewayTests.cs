@@ -1503,7 +1503,7 @@ public sealed class HttpAdmissionGatewayTests
         var gateway = new Gateway(AdmissionMode.Strict);
         var lease = await gateway.Enter();
         int Count() => HttpAdmission.Candidates(gateway.Data.CapturePayload(), "worker", gateway.Budget,
-            gateway.State.Clock.GetUtcNow().Ticks, false).Count;
+            gateway.State.Clock.GetUtcNow().Ticks, false, out _).Count;
         Assert.Equal(0, Count());
         await gateway.Service.FinishAsync("worker", lease, false);
         Assert.Empty(gateway.Budget.Grants);
@@ -2065,16 +2065,17 @@ public sealed class HttpAdmissionGatewayTests
         Assert.Single(active.Budget.Slots);
         Assert.Same(active, load.ReadBudget(payload, "worker"));
         Assert.Same(active.Budget, AdmissionWorker.CurrentBudget(gateway.State, payload, "worker"));
-        Assert.Empty(HttpAdmission.Candidates(payload, "worker", active.Budget, clock.Utc.Ticks, false));
+        Assert.Empty(HttpAdmission.Candidates(payload, "worker", active.Budget, clock.Utc.Ticks, false, out _));
         clock.Utc = clock.Utc.AddSeconds(3);
-        Assert.Empty(HttpAdmission.Candidates(payload, "worker", active.Budget, clock.Utc.Ticks, false));
+        Assert.Empty(HttpAdmission.Candidates(payload, "worker", active.Budget, clock.Utc.Ticks, false, out _));
         await gateway.Service.ReturnUnsentAsync("worker", item);
         var leader = AdmissionWorker.CurrentBudget(gateway.State, gateway.Data.CapturePayload(), "worker");
         var released = load.ReadBudget(gateway.Data.CapturePayload(), "worker")!;
         Assert.Same(leader, released.Budget);
         Assert.Empty(released.Budget.Slots);
         Assert.Single(active.Budget.Slots);
-        Assert.Single(HttpAdmission.Candidates(gateway.Data.CapturePayload(), "worker", released.Budget, clock.Utc.Ticks, false));
+        Assert.Single(HttpAdmission.Candidates(gateway.Data.CapturePayload(), "worker", released.Budget, clock.Utc.Ticks, false, out int available));
+        Assert.Equal(1, available);
     }
 
     [Fact]

@@ -711,7 +711,7 @@ internal static class AdmissionPeerProbe
                         HttpAdmissionStore.Available(image, name, view, policy, now) > 0;
                 }) is not null) throw new InvalidOperationException("Unexpected legacy grant");
             }
-            else if (HttpAdmission.Candidates(payload, name, view, now, false).Count != 0)
+            else if (HttpAdmission.Candidates(payload, name, view, now, false, out _).Count != 0)
                 throw new InvalidOperationException("Unexpected candidate grant");
         }
 

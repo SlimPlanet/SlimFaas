@@ -353,10 +353,12 @@ internal sealed class FunctionLoad
     }
 
     internal PodInformation? TryStart(DeploymentInformation f, AdmissionState state,
-        Func<PodInformation, bool>? eligible = null, bool waiting = false)
+        Func<PodInformation, bool>? eligible = null, bool waiting = false, int available = int.MaxValue)
     {
         lock (_gate)
         {
+            // A wake-up can expose just one free slot to the entire local wait queue.
+            if (waiting && _claiming >= available) return null;
             if (!f.EndpointReady || f.Pods.Count == 0 || _executing >= f.NumberParallelRequest) return null;
             PodInformation? selected = null;
             int least = int.MaxValue;

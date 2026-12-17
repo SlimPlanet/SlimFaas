@@ -180,6 +180,27 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void Strict_waiters_only_propose_as_many_claims_as_free_slots()
+    {
+        var state = new AdmissionState();
+        var load = state.Load("worker");
+        var f = Function(AdmissionMode.Strict) with { NumberParallelRequest = 10 };
+        state.Publish(new("worker", "A", 1, 1, state.Now, 5000, 7, true, false, f.Admission!.Shared.Version));
+        var first = load.TryWait(2)!;
+        var second = load.TryWait(2)!;
+        Assert.NotNull(load.TryStart(f, state, waiting: true, available: 1));
+        Assert.Null(load.TryStart(f, state, waiting: true, available: 1));
+        Assert.Equal(new HttpDemand(2, 0), load.Snapshot());
+
+        load.Finish("A", waiting: true);
+        Assert.NotNull(load.TryStart(f, state, waiting: true, available: 1));
+        Assert.NotNull(load.TryStart(f, state, waiting: true, available: 2));
+        load.StopWaiting(first, confirmed: true);
+        load.StopWaiting(second, confirmed: true);
+        Assert.Equal(new HttpDemand(0, 2), load.Snapshot());
+    }
+
+    [Fact]
     public void A_pending_claim_moves_to_execution_without_duplicating_demand()
     {
         var state = new AdmissionState();
