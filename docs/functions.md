@@ -252,6 +252,8 @@ metadata:
 | `Strict` | Reserve one function and pod slot atomically in SlimData | Share static and dynamic limits, skip rules |
 | `StrictBatched` | Reserve groups of up to four slots and apply adjacent claims and releases together. The leader validates every use | Same shared limits as Strict |
 
+When strict requests compete for capacity, each gateway gives its oldest waiting requests priority. The function limit (`NumberParallelRequest`) bounds the group that can try for a slot at once. Cancelling a request removes it from the group. Requests can still complete out of order and gateways do not enforce a global arrival order.
+
 Set `Async.UseMetrics` to `true` in any mode to apply both the rules and the capacity query to [durable HTTP delivery](async-functions.md#retry-and-concurrency). Pod selection needs directly addressable replicas. For Kubernetes keep `{pod_ip}` in the function URL. With a service URL, SlimFaas logs the name of each function that requires pod selection and excludes it from routing. Discovery continues for other functions. For static limits alone omit `Shared` and the scrape annotations. For example, `SlimFaas/Admission: '{"Sync":{"Mode":"Strict"}}'` needs no admission scrapes.
 
 Use instant PromQL expressions over a single scrape of one pod, for example `max(worker_queue_depth)`. Range selectors such as `[30s]` are rejected. Use the existing autoscaler history for time windows. After a change of leader, pod identity or rule, a new evaluator keeps the rule closed until it observes a value at or below `ResumeAt`.

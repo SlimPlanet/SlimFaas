@@ -83,7 +83,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         var timeout = TimeSpan.FromSeconds(sync.MaxWaitSeconds ?? initial.Configuration.DefaultSync.HttpTimeout);
         var load = state.Load(name);
         long started = state.Clock.GetTimestamp();
-        bool waiting = false;
+        LinkedListNode<long>? waiter = null;
         try
         {
             while (true)
@@ -102,15 +102,16 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                         return DispatchLease.Default(name, replicas, this, new(state.Clock, timeout.Ticks, started),
                             f.Admission.Async.UseMetrics);
                     }
-                    if (f.Admission.Sync.Mode != AdmissionMode.Default)
+                    if (f.Admission.Sync.Mode != AdmissionMode.Default &&
+                        (!f.Admission.Strict || load.CanAttempt(waiter, f.NumberParallelRequest)))
                     {
-                        var lease = await TryStartAsync(f, load, started, timeout, waiting, token);
+                        var lease = await TryStartAsync(f, load, started, timeout, waiter is not null, token);
                         if (lease is not null)
                         {
-                            if (waiting && lease.Uid is not null)
+                            if (waiter is not null && lease.Uid is not null)
                             {
-                                load.Confirm();
-                                waiting = false;
+                                load.StopWaiting(waiter, confirmed: true);
+                                waiter = null;
                                 AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
                             }
                             return lease;
@@ -118,11 +119,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                     }
                 }
                 if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
-                if (!waiting)
-                {
-                    if (!load.TryWait(sync.MaxPendingPerGateway)) return Reject(429);
-                    waiting = true;
-                }
+                waiter ??= load.TryWait(sync.MaxPendingPerGateway);
+                if (waiter is null) return Reject(429);
                 var left = timeout - state.Clock.GetElapsedTime(started);
                 if (left <= TimeSpan.Zero) return Reject(503);
                 await state.Changed.WaitForChangeAsync(version, TimeSpan.FromMilliseconds(Math.Min(100, left.TotalMilliseconds)), token);
@@ -130,9 +128,9 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         }
         finally
         {
-            if (waiting)
+            if (waiter is not null)
             {
-                load.StopWaiting();
+                load.StopWaiting(waiter);
                 AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
             }
         }

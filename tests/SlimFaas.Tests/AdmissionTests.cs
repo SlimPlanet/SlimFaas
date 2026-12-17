@@ -121,6 +121,31 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void Strict_claims_prioritize_the_oldest_waiters_and_cancellation_advances_the_window()
+    {
+        var load = new AdmissionState().Load("worker");
+        var first = load.TryWait(3);
+        var second = load.TryWait(3);
+        var third = load.TryWait(3);
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        Assert.NotNull(third);
+        Assert.True(load.CanAttempt(first, 2));
+        Assert.True(load.CanAttempt(second, 2));
+        Assert.False(load.CanAttempt(third, 2));
+        Assert.False(load.CanAttempt(null, 2));
+        Assert.Null(load.TryWait(3));
+
+        load.StopWaiting(first);
+        Assert.True(load.CanAttempt(third, 2));
+        Assert.False(load.CanAttempt(null, 2));
+        load.StopWaiting(third);
+        Assert.True(load.CanAttempt(null, 2));
+        load.StopWaiting(second);
+        Assert.Equal(0, load.Snapshot().Waiting);
+    }
+
+    [Fact]
     public void Single_pod_counters_are_atomic_and_queues_are_not_summed_across_peers()
     {
         var clock = new Clock();
@@ -131,9 +156,10 @@ public sealed class AdmissionTests
         var load = state.Load("worker");
         Parallel.For(0, 50, _ => load.TryStart(f, state));
         Assert.Equal(7, load.Snapshot().Executing);
-        Assert.True(load.TryWait(1));
-        Assert.False(load.TryWait(1));
-        load.StopWaiting();
+        var waiter = load.TryWait(1);
+        Assert.NotNull(waiter);
+        Assert.Null(load.TryWait(1));
+        load.StopWaiting(waiter);
         load.Finish("A");
         var queue = IndexedQueue.Empty;
         long start = clock.GetUtcNow().Ticks;
@@ -159,10 +185,11 @@ public sealed class AdmissionTests
         var load = state.Load("worker");
         var f = Function(AdmissionMode.Local);
         state.Publish(new("worker", "A", 1, 1, state.Now, 5000, 7, true, false, f.Admission!.Shared.Version));
-        Assert.True(load.TryWait(1));
+        var waiter = load.TryWait(1);
+        Assert.NotNull(waiter);
         Assert.NotNull(load.TryStart(f, state, waiting: true));
         Assert.Equal(new HttpDemand(1, 0), load.Snapshot());
-        load.Confirm();
+        load.StopWaiting(waiter, confirmed: true);
         Assert.Equal(new HttpDemand(0, 1), load.Snapshot());
         load.Finish("A");
         Assert.Equal(0, load.Snapshot().Total);
@@ -470,6 +497,19 @@ public sealed class AdmissionTests
         Assert.Equal(0, leader.Demand(tail).Total);
     }
 
+    private static Dictionary<string, LinkedListNode<long>> AddWaiters(AdmissionState state, int count)
+    {
+        var waiters = new Dictionary<string, LinkedListNode<long>>(StringComparer.Ordinal);
+        for (int i = 0; i < count; i++)
+        {
+            string name = $"f-{i}";
+            var waiter = state.Load(name).TryWait(1);
+            Assert.NotNull(waiter);
+            waiters.Add(name, waiter);
+        }
+        return waiters;
+    }
+
     [Fact]
     public void Final_page_transit_counts_towards_scan_age_until_a_fresh_delta()
     {
@@ -479,7 +519,7 @@ public sealed class AdmissionTests
         leader.Retain(new([Function(AdmissionMode.Local)], new(2, [Pod with { Name = "gateway", Uid = null }]), []), 1, "leader");
         var reporter = new AdmissionReporter();
         var history = new HistoryHttpMemoryService();
-        for (int i = 0; i < 4 * AdmissionReport.Limit; i++) Assert.True(state.Load($"f-{i}").TryWait(1));
+        var waiters = AddWaiters(state, 4 * AdmissionReport.Limit);
         string changed = "";
         for (int i = 0; i < 4; i++)
         {
@@ -493,7 +533,7 @@ public sealed class AdmissionTests
             Assert.True(leader.Incomplete);
             if (i != 0) continue;
             changed = page.Demand.Keys.First();
-            state.Load(changed).StopWaiting();
+            state.Load(changed).StopWaiting(waiters[changed]);
             state.Load(changed).StartDefault();
         }
         var delta = reporter.Next(state, history, "gateway", 1);
@@ -513,12 +553,12 @@ public sealed class AdmissionTests
         leader.Retain(snapshot, 1, "leader");
         var reporter = new AdmissionReporter();
         var history = new HistoryHttpMemoryService();
-        for (int i = 0; i <= 5 * AdmissionReport.Limit; i++) Assert.True(state.Load($"f-{i}").TryWait(1));
+        var waiters = AddWaiters(state, 5 * AdmissionReport.Limit + 1);
         var first = reporter.Next(state, history, "gateway", 1);
         reporter.Accept(first, leader.Exchange(first, 1));
-        foreach (var (_, load) in state.Loads)
+        foreach (var (name, load) in state.Loads)
         {
-            load.StopWaiting();
+            load.StopWaiting(waiters[name]);
             load.StartDefault();
         }
         for (int i = 0; i < 5; i++)

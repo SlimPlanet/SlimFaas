@@ -315,30 +315,42 @@ internal sealed class FunctionLoad
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, int> _active = new(StringComparer.Ordinal);
-    private int _waiting;
+    private LinkedList<long>? _waiting;
     private int _executing;
     private int _cursor;
     private int _claiming;
 
-    internal HttpDemand Snapshot() { lock (_gate) return new(_waiting, _executing - _claiming); }
-    internal bool TryWait(int maximum)
+    internal HttpDemand Snapshot() { lock (_gate) return new(_waiting?.Count ?? 0, _executing - _claiming); }
+
+    internal LinkedListNode<long>? TryWait(int maximum)
     {
         lock (_gate)
         {
-            if (_waiting >= maximum) return false;
-            _waiting++;
-            return true;
+            if ((_waiting?.Count ?? 0) >= maximum) return null;
+            _waiting ??= new();
+            return _waiting.AddLast((_waiting.Last?.Value ?? 0) + 1);
         }
     }
-    internal void Confirm()
+
+    // Only the oldest window competes for strict claims. Later arrivals cannot
+    // repeatedly overtake blocked requests on every capacity notification.
+    internal bool CanAttempt(LinkedListNode<long>? waiter, int parallelism)
     {
         lock (_gate)
         {
-            _claiming--;
-            _waiting--;
+            if (_waiting?.First is not { } first || _waiting.Count < parallelism) return true;
+            return waiter is not null && waiter.Value - first.Value < parallelism;
         }
     }
-    internal void StopWaiting() { lock (_gate) _waiting--; }
+
+    internal void StopWaiting(LinkedListNode<long> waiter, bool confirmed = false)
+    {
+        lock (_gate)
+        {
+            if (confirmed) _claiming--;
+            _waiting!.Remove(waiter);
+        }
+    }
 
     internal PodInformation? TryStart(DeploymentInformation f, AdmissionState state,
         Func<PodInformation, bool>? eligible = null, bool waiting = false)

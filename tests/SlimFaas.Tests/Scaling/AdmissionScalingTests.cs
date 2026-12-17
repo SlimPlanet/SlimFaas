@@ -16,7 +16,7 @@ public sealed class AdmissionScalingTests
         var fixture = new ScalingTestFixture();
         await fixture.SetFunctions(functions: [new(fixture.Name, "default", [], new(), replicas, Admission: Policy)]);
         var load = fixture.Admission.Load(fixture.Name);
-        if (replicas == 0) Assert.True(load.TryWait(1));
+        if (replicas == 0) Assert.NotNull(load.TryWait(1));
         else if (work) load.StartDefault();
         var preview = await fixture.Simulation.SimulateAsync(new(fixture.Name), default);
         Assert.Equal(target, preview.Current.Target);
@@ -152,7 +152,7 @@ public sealed class AdmissionScalingTests
         await Refresh();
         var cycle = fixture.Replicas.CheckScaleAsync("default");
         await provider.Paused.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        Assert.True(fixture.Admission.Load("worker").TryWait(1));
+        Assert.NotNull(fixture.Admission.Load("worker").TryWait(1));
         for (int i = 0; i < 4; i++) await Refresh();
         provider.Resume.SetResult();
         await cycle.WaitAsync(TimeSpan.FromSeconds(3));

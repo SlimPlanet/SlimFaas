@@ -470,7 +470,7 @@ internal static class AdmissionPeerProbe
             state.Publish(new("worker", pod.Uid!, 1, 1, state.Now, 300000, 10, false, true, policy.Shared.Version, target));
         }
         for (int i = 0; i < waiters; i++)
-            if (!load.TryWait(waiters)) throw new InvalidOperationException("Missing waiter");
+            if (load.TryWait(waiters) is null) throw new InvalidOperationException("Missing waiter");
         void Poll()
         {
             for (int i = 0; i < waiters; i++)
