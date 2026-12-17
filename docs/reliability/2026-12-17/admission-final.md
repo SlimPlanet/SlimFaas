@@ -1,5 +1,7 @@
 # HTTP admission on three Native AOT gateways, 17 December 2026
 
+> **Historical result.** The [follow-up measurements](admission-streaming.md) supersede the recommendation below. The maintainer accepted the failed RSS threshold for this PR and tracks it in [issue 615](https://github.com/SlimPlanet/SlimFaas/issues/615). Strict now coalesces compatible operations internally. The separate StrictBatched preview mode was removed.
+
 [Issue 610](https://github.com/SlimPlanet/SlimFaas/issues/610) · [PR 614](https://github.com/SlimPlanet/SlimFaas/pull/614) · [Per-run CSV](admission-results.csv) · [GC profile](admission-heap.csv) · [Previous measurements](../2026-12-16/admission-review.md)
 
 **BLOCKED on peak memory under sustained mixed traffic with admission disabled.** The final cluster peaked at 489.8 and 491.3 MiB. The enclosing main runs peaked at 412.5 and 416.4 MiB. All four comparisons exceed the +10% limit. Plain HTTP met the raw limits. Two targeted changes restored asynchronous drain throughput and eliminated the observed 60-second strict client timeouts in the replay. Keep the public modes and prefer Strict for a shared cap.

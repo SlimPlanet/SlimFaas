@@ -69,10 +69,11 @@ counter resets, failures and journal before interpreting throughput.
 
 ## Per-pod admission
 
-See the [three-gateway Native AOT comparison](reliability/2026-12-17/admission-final.md)
-for the unannotated HTTP and mixed baselines, the peak memory regression,
-the fixed versus adaptive scrape measurements and the earlier comparison
-of strict admission strategies at 16 to 256 clients.
+See the [streaming and Strict validation](reliability/2026-12-17/admission-streaming.md)
+for first-byte distributions, sustained mixed traffic and the comparison with the
+previous Strict implementation. The [earlier Native AOT comparison](reliability/2026-12-17/admission-final.md)
+records the [peak memory regression](https://github.com/SlimPlanet/SlimFaas/issues/615),
+adaptive scrape measurements and the original evaluation at 16 to 256 clients.
 
 Start the [standard local demo](get-started-local.md) with its built-in [admission scenario](guided-tour.md#share-seven-worker-slots) on `fibonacci2`. Warm each gateway with a call to `/function/fibonacci2/hello/admission`. Run each scenario separately from the repository root. Build the Release driver before measuring.
 

@@ -1,5 +1,7 @@
 # HTTP admission and queue drain on 16 December 2026
 
+> This report covers an earlier preview. See the [final streaming and Strict measurements](../2026-12-17/admission-streaming.md) for the current modes and the [memory follow-up](https://github.com/SlimPlanet/SlimFaas/issues/615).
+
 [Reproduction commands](../../benchmarking.md#queue-drain-replay) · [Ordered batching and queue invariants](../../slimdata-unified-batching.md) · [PR 614](https://github.com/SlimPlanet/SlimFaas/pull/614)
 
 ## What the measurements establish
