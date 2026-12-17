@@ -51,7 +51,11 @@ internal sealed class ClusterMembershipAnnouncer(
         var target = BuildUri(candidate, localAddress);
         for (var redirectCount = 0; redirectCount < 2; redirectCount++)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Post, target);
+            using var request = new HttpRequestMessage(HttpMethod.Post, target)
+            {
+                Version = System.Net.HttpVersion.Version11,
+                VersionPolicy = HttpVersionPolicy.RequestVersionExact
+            };
             request.Headers.TryAddWithoutValidation(
                 SlimDataCommandProtocol.HeaderName,
                 SlimDataCommandProtocol.Current);

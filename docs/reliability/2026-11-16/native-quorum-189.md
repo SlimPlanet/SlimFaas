@@ -61,13 +61,13 @@ healthy-runtime window or LTS acceptance.
 
 [Structured evidence](native-quorum-189.json) retains the original report,
 parameters, independent reconciliation and hashes for **50 closed files**.
-The [raw archive](native-quorum-189-raw.tar.gz), SHA-256
+The [raw archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/native-quorum-189-raw.tar.gz), SHA-256
 `adaba6eebe77617e5fb7fa48044bae8e020e46901bc03ad1fa2b27ff30a7c911`,
 includes all top-level reports/logs/metrics/configuration and **15 per-ID
 journals**. Receipt filenames keep distinct writer UUIDs across process restarts.
 
 After all Native writers and the failed kind-startup control stop, the
-[consolidated original-state index](native-original-state-and-failed-kind-index-189.json.gz)
+[consolidated original-state index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/native-original-state-and-failed-kind-index-189.json.gz)
 hashes **36,037 Native files**, including all original state, WALs, snapshots and
 journals, plus **76 files** in the failed kind root. Its SHA-256 is
 `314e22fdc25b7f53b7f363b2de28b7d07a61e9e2a2253bb798cb6a7086b31b2c`.

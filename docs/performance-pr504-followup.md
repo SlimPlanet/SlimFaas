@@ -324,7 +324,7 @@ those windows. An uncommitted-index diagnostic is not an outage count; this
 does not prove continuous quorum availability or reproduce the original M4
 quorum interruption. Startup/shutdown events remain in the original logs.
 
-The [byte-exact evidence ZIP](benchmark-results/pr504-windows-evidence.zip)
+The [byte-exact evidence ZIP](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/benchmark-results/pr504-windows-evidence.zip)
 contains 634 original files with an internal SHA-256/length manifest;
 its SHA-256 is `af9006c937d1ed9fac6ca819069f4ecdf98c36e0653b6f8f523dd814be7edfd0`.
 The derived error analysis records its input hash and source separately.
@@ -357,7 +357,7 @@ disk cutoff; no HTTP attempt triggers that cutoff.
 
 The [additional attempt tables](benchmark-results/pr504-windows-extra.md),
 [structured summaries and plans](benchmark-results/pr504-windows-extra.json)
-and [separate original-evidence archive](benchmark-results/pr504-windows-extra-evidence.zip)
+and [separate original-evidence archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/benchmark-results/pr504-windows-extra-evidence.zip)
 retain all failures and supplement the earlier evidence without replacing it.
 
 ### Sets, mixed operations and warm files

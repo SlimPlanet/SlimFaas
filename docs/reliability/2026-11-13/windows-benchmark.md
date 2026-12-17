@@ -114,7 +114,7 @@ failed or skipped**. Its log and both earlier failed attempts remain retained.
 ## Retained evidence
 
 [Structured reports and SHA-256 index](windows-benchmark.json) and the
-[compact evidence archive](windows-benchmark-evidence.zip) retain the original
+[compact evidence archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-13/windows-benchmark-evidence.zip) retain the original
 client ledgers, independent receipts, metrics, supervisor logs, manifests,
 diagnostic stacks, source patch, validation commands and HTTP samples. Full
 persisted WAL/snapshot directories and heap dumps remain local; they are not

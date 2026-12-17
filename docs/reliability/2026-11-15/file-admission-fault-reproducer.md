@@ -1,6 +1,6 @@
 # Reproduce the source49 Files catch-up failure
 
-The [archive](file-admission-fault-reproducer-49.tar.gz), SHA-256
+The [archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-admission-fault-reproducer-49.tar.gz), SHA-256
 `d4d53cdfba4c3e057d709d3989426ea29be0b604b4c6ce3c64be952e58fa7a7a`,
 contains the actual source49 profile. It includes both passing async controls and
 the failing Files control. Do not substitute a corrected binary and attribute
@@ -18,8 +18,8 @@ Extract a copy of the immutable profile:
 
 ```bash
 mkdir -p artifacts/pr506/profiles
-tar -xzf docs/reliability/2026-11-15/file-admission-fault-reproducer-49.tar.gz \
-  -C artifacts/pr506/profiles
+git show a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4:docs/reliability/2026-11-15/file-admission-fault-reproducer-49.tar.gz |
+  tar -xzf - -C artifacts/pr506/profiles
 profile=artifacts/pr506/profiles/file-admission-fault-net11-27
 ```
 

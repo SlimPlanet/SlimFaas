@@ -106,7 +106,7 @@ public static class ClusterFileTransferRoutes
     private static class IdValidator
     {
         private static readonly System.Text.RegularExpressions.Regex Rx =
-            new("^[A-Za-z0-9._-]{1,200}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+            new("^[A-Za-z0-9._-]{1,200}$", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromSeconds(1));
         public static bool IsSafeId(string id) => Rx.IsMatch(id);
     }
 }

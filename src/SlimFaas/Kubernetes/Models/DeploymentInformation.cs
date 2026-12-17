@@ -11,6 +11,12 @@ public record DeploymentsInformations(
     IEnumerable<PodInformation> Pods,
     Dictionary<string, bool>? LocalProcesses = null)
 {
+    // Complete inventory, including unready instances that could not be mapped to a routing endpoint.
+    [JsonIgnore]
+    internal HashSet<string>? PresentReplicaIds { get; init; }
+    [JsonIgnore]
+    internal long ObservedAtTicks { get; init; } = DateTime.UtcNow.Ticks;
+
     internal DeploymentInformation? FindFunction(string functionName) => FindFunction(Functions, functionName);
 
     internal static DeploymentInformation? FindFunction(IEnumerable<DeploymentInformation> source, string functionName)

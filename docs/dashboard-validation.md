@@ -330,7 +330,7 @@ responses are checked at their actual canvas positions.
 (cd src/SlimFaas/ClientApp && npm run test:e2e -- --grep 'recursive|async')
 ```
 
-Use Node 26 LTS and .NET SDK 11.0.100. Build the runtime for the host RID (`osx-arm64` below; CI uses `linux-x64`):
+Use Node 26 LTS and .NET SDK 11.0.101. Build the runtime for the host RID (`osx-arm64` below; CI uses `linux-x64`):
 
 ```bash
 (cd src/SlimFaas/ClientApp && npm ci --ignore-scripts && ./node_modules/.bin/playwright install chromium)
@@ -423,3 +423,39 @@ retain canonical operations; capacity failures retain the public 413/429/503 sta
 the journal. A browser scenario exercises observation before inventory, revocation during
 Slow playback, buffered activity, reauthorization and fresh authorized activity. Other
 traffic keeps its in-flight animation when Data access is revoked.
+
+## Mirrored workload pyramids (issue #607)
+
+Both captures use the same synthetic inventory, activity and 1920 × 1080 viewport.
+Each side contains 15 workloads with one instance and one adjacent queue per workload.
+Open **Dashboard / NetworkMap / Mirrored pyramids with adjacent queues** in Storybook
+to inspect the layout.
+
+| Single columns at `a57ae96c` | Three, five and seven workloads per column |
+|---|---|
+| ![Tall columns with hidden names](images/dashboard/traffic-columns-before.png) | ![Mirrored pyramids with visible names and clear routes](images/dashboard/traffic-pyramids.png) |
+
+### Larger simulations
+
+Run `npm run storybook` from `src/SlimFaas/ClientApp` and open **Dashboard / NetworkMap**.
+The two **Live pyramids** stories send four direct calls every 350 ms. To see the
+queue activity, choose either story below. Use **Pause** to inspect the map or
+zoom in to follow a marker.
+
+| [Requests and queues · 50 jobs and 50 functions](images/dashboard/traffic-pyramids-50.png) | [Queue deliveries · 100 jobs and 100 functions](images/dashboard/traffic-pyramids-100.png) |
+|---|---|
+| ![Blue direct calls and amber queue messages](images/dashboard/traffic-pyramids-50.png) | ![Job and function queue deliveries across the two pyramids](images/dashboard/traffic-pyramids-100.png) |
+
+Both simulations enqueue one message on each side every 350 ms and cycle through
+all queues. Each item waits five ticks (1.75 seconds) before delivery to the paired
+job execution or function replica. This delay leaves time for the first animation
+to finish even at **Slow** speed. The displayed queue lengths track the pending items.
+
+Watch the close-ups with 15 workloads per side to compare
+[mixed traffic](images/dashboard/traffic-rounded-routes.gif) and
+[queue deliveries alone](images/dashboard/traffic-queue-deliveries.gif).
+
+The geometry tests check each straight segment and the full extent of every curve
+against unrelated boxes, including the margin for moving markers. Browser tests
+compare WebSocket delivery and acknowledgement markers with the curved strokes
+around the Files box, then exercise zoom, full names and keyboard focus on a dense map.

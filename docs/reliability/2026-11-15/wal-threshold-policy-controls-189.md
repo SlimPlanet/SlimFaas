@@ -150,7 +150,7 @@ two-copy guarantees. Neither substitutes for the final standard-default matrix.
 
 [Structured evidence](wal-threshold-policy-evidence-189.json) retains the complete
 policy comparator rows, enclosing-reference checks and all individual verdicts.
-The [frozen raw archive](wal-threshold-policy-raw-189.tar.gz) contains 921 closed
+The [frozen raw archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/wal-threshold-policy-raw-189.tar.gz) contains 921 closed
 local files, including reports, UID/restart-specific logs, configuration, driver
 sources and per-file indices for 21 original VM roots. Archive SHA-256:
 `ef9f98795c3bb755721dfd55bf87057897dd302f524dadf579f675e15cf641ee`.
@@ -165,7 +165,7 @@ Choose a new namespace on every execution; never reopen an existing diagnostic
 directory or reuse its volumes for a new measurement.
 
 ```bash
-tar -xzf docs/reliability/2026-11-15/wal-threshold-policy-raw-189.tar.gz
+git show a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4:docs/reliability/2026-11-15/wal-threshold-policy-raw-189.tar.gz | tar -xzf -
 python3 - <<'PY'
 import json
 from pathlib import Path

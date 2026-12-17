@@ -34,6 +34,7 @@ test('search remains literal for Unicode and punctuation, including newly retain
 test('ANSI color, OSC links and terminal controls cannot change the viewer', () => {
   assert.equal(cleanLogText('\x1b[31mhello\x1b[0m\r\x00'), 'hello');
   assert.equal(cleanLogText('\x1b]8;;https://invalid\x07link\x1b]8;;\x07'), 'link');
+  assert.equal(cleanLogText('\x1b]8;;https://invalid\x1b\\link\x1b]8;;\x1b\\\t\n\x7f'), 'link\t\n');
   assert.equal(cleanLogText('<script>alert(1)</script>'), '<script>alert(1)</script>');
 });
 test('highlights every literal occurrence without changing surrounding text or case', () => {

@@ -76,6 +76,8 @@ startupLogger.LogSlimDataCommandProtocolAssembly(SlimDataCommandProtocol.Current
 // Bind options
 var slimFaasOptions = new SlimFaasOptions();
 configurationRoot.GetSection(SlimFaasOptions.SectionName).Bind(slimFaasOptions);
+if (slimFaasOptions.AllowUnsecureSsl)
+    startupLogger.LogInternalTlsVerificationDisabled();
 
 var slimDataOptions = new SlimDataOptions();
 configurationRoot.GetSection(SlimDataOptions.SectionName).Bind(slimDataOptions);
@@ -117,6 +119,7 @@ serviceCollectionStarter.AddOptions<SlimFaasOptions>()
         Enum.IsDefined(options.Streams.DefaultVisibility), "Invalid Streams visibility.")
     .ValidateOnStart();
 serviceCollectionStarter.AddSingleton<INamespaceProvider, NamespaceProvider>();
+serviceCollectionStarter.AddSingleton<FunctionProtocolDiscovery>();
 serviceCollectionStarter.AddSingleton<IReplicasService, ReplicasService>();
 serviceCollectionStarter.AddSingleton<StreamDemandStore>();
 serviceCollectionStarter.AddSingleton<HistoryHttpMemoryService, HistoryHttpMemoryService>();
@@ -299,6 +302,7 @@ serviceCollectionSlimFaas.AddSingleton<ExternalMetricsSourceStore>(sp =>
     serviceProviderStarter.GetRequiredService<ExternalMetricsSourceStore>());
 serviceCollectionSlimFaas.AddSingleton<IScalerProvider>(sp =>
     serviceProviderStarter.GetRequiredService<IScalerProvider>());
+serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<FunctionProtocolDiscovery>());
 serviceCollectionSlimFaas.AddHostedService<MetricsScrapingWorker>();
 serviceCollectionSlimFaas.AddHttpClient();
 serviceCollectionSlimFaas.AddSingleton<ISlimFaasQueue, SlimFaasQueue>();
@@ -535,11 +539,7 @@ serviceCollectionSlimFaas.AddHostedService<ScheduleJobBackupWorker>();
 serviceCollectionSlimFaas.AddSingleton<IDatabaseService, SlimDataService>();
 serviceCollectionSlimFaas.AddSingleton<IWakeUpFunction, WakeUpFunction>();
 serviceCollectionSlimFaas.AddHttpClient(SlimDataService.HttpClientName)
-    .ConfigureHttpClient(client =>
-    {
-        client.DefaultRequestVersion = HttpVersion.Version11;
-        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
-    })
+    .PreferSlimDataHttp2()
     .ConfigurePrimaryHttpMessageHandler(() =>
         InternalHttpClientHandler.CreateForSlimData(allowUnsecureSSL));
 // Export metrics from all HTTP clients registered in services
@@ -548,13 +548,9 @@ builder.Services.UseHttpClientMetrics(BoundedHttpClientMetrics.Create());
 serviceCollectionSlimFaas.AddSingleton<IMasterService, MasterSlimDataService>();
 
 serviceCollectionSlimFaas.AddHttpClient(SendClient.HttpClientName)
-    .ConfigureHttpClient(client =>
-    {
-        client.DefaultRequestVersion = HttpVersion.Version20;
-        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
-    })
-    .ConfigurePrimaryHttpMessageHandler(() =>
-        InternalHttpClientHandler.CreateForFunctions(allowUnsecureSSL));
+    .ConfigureHttpClient(client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(sp => new FunctionHttpHandler(allowUnsecureSSL,
+        sp.GetRequiredService<FunctionProtocolDiscovery>()));
 serviceCollectionSlimFaas.AddSingleton<ISendClient>(sp => new SendClient(
     sp.GetRequiredService<IHttpClientFactory>().CreateClient(SendClient.HttpClientName),
     sp.GetRequiredService<ILogger<SendClient>>(),
@@ -600,7 +596,12 @@ builder.Configuration.AddInMemoryCollection(slimDataConfiguration!);
 builder.Host.JoinCluster();
 
 Uri uri = new(publicEndPoint);
-var slimfaasPorts = serviceProviderStarter.GetService<ISlimFaasPorts>();
+var slimfaasPorts = serviceProviderStarter.GetRequiredService<ISlimFaasPorts>();
+var functionListeners = FunctionListeners.Create(slimFaasOptions, slimfaasPorts.Ports, uri.Port);
+
+ApplicationHttpListeners.Validate(slimFaasOptions, slimfaasPorts.Ports, uri.Port);
+if (slimFaasOptions.HttpsPorts.Length != 0)
+    builder.WebHost.UseKestrelHttpsConfiguration();
 
 var maxRequestBodySize = builder.Configuration.GetValue<long?>("Kestrel:Limits:MaxRequestBodySize")
                          ?? 524_288_000L;
@@ -613,24 +614,16 @@ builder.WebHost.ConfigureKestrel((context, serverOptions) =>
 {
     serverOptions.Configure(context.Configuration.GetSection("Kestrel"));
     serverOptions.Limits.MaxRequestBodySize = maxRequestBodySize;
-    serverOptions.ListenAnyIP(uri.Port, lo =>
-    {
-        lo.Protocols = HttpProtocols.Http1;
-        lo.KestrelServerOptions.Limits.MaxRequestBodySize = maxRequestBodySize;
-    });
+    SlimDataListener.Listen(serverOptions, uri.Port);
 
-    if (slimfaasPorts == null)
-    {
-        startupLogger.LogNoSlimfaasPorts();
-        return;
-    }
     startupLogger.LogInitializingSlimfaasPorts();
     foreach (int slimFaasPort in slimfaasPorts.Ports.Where(p => p != uri.Port))
     {
         startupLogger.LogSlimfaasListeningOnPort(slimFaasPort);
         serverOptions.ListenAnyIP(slimFaasPort, listenOptions =>
         {
-            listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
+            ApplicationHttpListeners.Configure(listenOptions,
+                slimFaasOptions.H2cPorts.Contains(slimFaasPort), slimFaasOptions.HttpsPorts.Contains(slimFaasPort));
             listenOptions.KestrelServerOptions.Limits.MaxRequestBodySize = maxRequestBodySize;
         });
     }
@@ -661,6 +654,17 @@ builder.Services.ConfigureHttpJsonOptions(opt =>
 });
 
 WebApplication app = builder.Build();
+app.Use((context, next) =>
+{
+    if (context.Connection.LocalPort == uri.Port)
+        ApplicationHttpMetrics.SlimDataRequest(context.Request);
+    else if (slimfaasPorts.Ports.Contains(context.Connection.LocalPort))
+        ApplicationHttpMetrics.Request(context.Request.Protocol);
+    return next(context);
+});
+if (functionListeners is not null)
+    app.Use(functionListeners.RouteAsync);
+
 // DotNext requires snapshot restoration before any service constructs the Raft WAL.
 await app.Services.GetRequiredService<SlimPersistentState>().RestoreAsync();
 
@@ -744,11 +748,6 @@ app.Use(SlimDataCapacityErrorHandler.InvokeAsync);
 
 app.Use(async (context, next) =>
 {
-    if (slimfaasPorts == null)
-    {
-        await next.Invoke();
-        return;
-    }
     if (!HostPort.IsSamePort(context.Connection.LocalPort, context.Request.Host.Port ?? 0, slimfaasPorts.Ports))
     {
         await next.Invoke();
@@ -792,7 +791,9 @@ app.UseHttpMetrics(options =>
     options.ReduceStatusCodeCardinality();
 });
 app.UseMetricServer();
-startup.Configure(app);
+// SlimData registers its own routes and Raft protocol middleware on this listener.
+app.MapWhen(context => context.Connection.LocalPort == uri.Port, startup.Configure);
+app.UseEndpoints(static _ => { });
 
 app.Run(async context =>
 {

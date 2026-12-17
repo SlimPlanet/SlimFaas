@@ -1,12 +1,27 @@
 # Contributing
 
-To get started with the repository:
+Install [Git LFS](https://git-lfs.com/) for documentation media and recordings. To set it up for this checkout only, run
 
 ```sh
-git clone https://github.com/SlimPlanet/SlimFaas.git
-
+GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/SlimPlanet/SlimFaas.git
+cd SlimFaas
+git lfs install --local
+git lfs pull
 ```
-You are now ready to contribute!
+
+For an existing checkout, run the last two commands from the repository root.
+To download only the media for the site, replace the last command with
+`git lfs pull --include="docs/images/**,docs/media/**,docs/*.gif"`.
+
+Follow the [benchmark retention policy](docs/benchmarking.md#benchmark-and-evidence-retention)
+for local cleanup and access to historical archives. Keep new raw evidence in
+`artifacts/` and publish compact reports with their hashes.
+
+Keep dashboard screenshots under `docs/images/dashboard/` and reference each one from a public
+guide or [dashboard validation](docs/dashboard-validation.md). Keep temporary captures in
+`artifacts/`. Run `pnpm test` and `pnpm build` in `src/SlimFaasSite` before submitting changes.
+Check new large binary formats with `git check-attr filter -- path/to/file`. Add a pattern to
+`.gitattributes` with `git lfs track` before staging a new format.
 
 ## Build quality
 

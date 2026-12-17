@@ -23,6 +23,11 @@ public sealed class LocalClusterManifest
     public int Nodes { get; set; } = 1;
     public int EntrypointPort { get; set; } = 30020;
     public int NodeHttpPortBase { get; set; } = 30021;
+    public int? NodeH2cPortBase { get; set; }
+    internal int[] NodePorts(int index) => NodeH2cPortBase is int h2c
+        ? [RaftPortBase + index, NodeHttpPortBase + index, h2c + index]
+        : [RaftPortBase + index, NodeHttpPortBase + index];
+
     public int RaftPortBase { get; set; } = 3262;
     public string NodeLogLevel { get; set; } = "Error";
 }

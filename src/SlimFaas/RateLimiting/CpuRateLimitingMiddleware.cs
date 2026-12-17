@@ -50,7 +50,7 @@ public class CpuRateLimitingMiddleware
                 context.Response.Headers.RetryAfter = _options.RetryAfterSeconds.Value.ToString(CultureInfo.InvariantCulture);
             }
 
-            await context.Response.WriteAsync("Service temporarily overloaded. Please retry later.");
+            await context.Response.WriteAsync("Service temporarily overloaded. Please retry later.", context.RequestAborted);
             return;
         }
 

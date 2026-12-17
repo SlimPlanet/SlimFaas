@@ -76,14 +76,15 @@ public class EventEndpointsTests
     }
 
     [Theory]
-    [InlineData("GET")]
-    [InlineData("POST")]
-    [InlineData("PUT")]
-    [InlineData("DELETE")]
-    [InlineData("PATCH")]
-    [InlineData("HEAD")]
-    [InlineData("OPTIONS")]
-    public async Task PublishEvent_AllHttpMethods_ShouldBeAccepted(string httpMethod)
+    [InlineData("GET", false)]
+    [InlineData("POST", false)]
+    [InlineData("PUT", false)]
+    [InlineData("DELETE", false)]
+    [InlineData("PATCH", false)]
+    [InlineData("HEAD", false)]
+    [InlineData("OPTIONS", false)]
+    [InlineData("POST", true)]
+    public async Task PublishEvent_SupportsHttpMethodsAndCancelsAbortedBodyReads(string httpMethod, bool abortBodyRead)
     {
         // Arrange
         var deployments = CreateTestDeployments();
@@ -111,6 +112,10 @@ public class EventEndpointsTests
             .Setup(a => a.GetAllowedSubscribers(It.IsAny<HttpContext>(), "test-event"))
             .Returns(new List<DeploymentInformation> { deployments.Functions[0] });
 
+        using var requestAborted = new CancellationTokenSource();
+        if (abortBodyRead)
+            await requestAborted.CancelAsync();
+
         using IHost host = await new HostBuilder()
             .ConfigureWebHost(webBuilder =>
             {
@@ -132,6 +137,14 @@ public class EventEndpointsTests
                     })
                     .Configure(app =>
                     {
+                        if (abortBodyRead)
+                        {
+                            app.Use((context, next) =>
+                            {
+                                context.RequestAborted = requestAborted.Token;
+                                return next(context);
+                            });
+                        }
                         app.UseRouting();
                         app.UseEndpoints(endpoints => endpoints.MapEventEndpoints());
                     });
@@ -139,8 +152,15 @@ public class EventEndpointsTests
             .StartAsync();
 
         // Act
-        var client = host.GetTestClient();
-        var request = new HttpRequestMessage(new HttpMethod(httpMethod), "http://localhost:5000/publish-event/test-event");
+        using var client = host.GetTestClient();
+        using var request = new HttpRequestMessage(new HttpMethod(httpMethod), "http://localhost:5000/publish-event/test-event");
+        if (abortBodyRead)
+        {
+            request.Content = new StringContent("event payload");
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.SendAsync(request));
+            Assert.Empty(sendClientMock.Invocations);
+            return;
+        }
         var response = await client.SendAsync(request);
 
         // Assert

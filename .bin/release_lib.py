@@ -1,4 +1,5 @@
 """Release invariants shared by the build, publication, and verification commands."""
+import base64
 import hashlib
 import io
 import json
@@ -21,7 +22,8 @@ VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(alp
 TITLE = re.compile(r"(feat|fix|deps|perf|refactor|docs|test|build|ci|chore|style|revert)(?:\([a-zA-Z0-9_.:/-]+\))?(!)?: [^\r\n]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 SAFE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
-SIGNATURE_FILES = {"SHA256SUMS", "SHA256SUMS.sigstore.json", "provenance.sigstore.jsonl"}
+DETACHED_SIGNATURE = "SHA256SUMS.sig"
+SIGNATURE_FILES = {"SHA256SUMS", DETACHED_SIGNATURE, "SHA256SUMS.sigstore.json", "provenance.sigstore.jsonl"}
 
 
 def run(*args, cwd=ROOT, capture=False, **kwargs):
@@ -35,6 +37,12 @@ def gh(endpoint, method="GET", data=None):
     if data is not None:
         args += ["--input", "-"]
     return json.loads(run(*args, capture=True, input=json.dumps(data) if data is not None else None))
+
+
+def gh_items(endpoint, key=None):
+    """Collect every page of a REST list, including lists nested under a response key."""
+    pages = json.loads(run("gh", "api", "--paginate", "--slurp", f"{endpoint}?per_page=100", capture=True))
+    return [item for page in pages for item in (page if key is None else page[key])]
 
 
 def download(url):
@@ -263,11 +271,28 @@ def make_inventory(directory, version, source_sha, channel):
         files.append({"name": path.name, "sha256": sha256(path), "size": path.stat().st_size})
     manifest = {"schema": 1, "repository": REPOSITORY, "version": version,
                 "source_sha": source_sha, "channel": channel, "images": images,
+                "detached_signature": DETACHED_SIGNATURE,
                 "run_id": os.environ.get("GITHUB_RUN_ID", "local"), "files": files}
     write_json(directory / "release.json", manifest)
     sums = files + [{"name": "release.json", "sha256": sha256(directory / "release.json")}]
     (directory / "SHA256SUMS").write_text("".join(f"{item['sha256']}  {item['name']}\n" for item in sorted(sums, key=lambda x: x["name"])))
     return manifest
+
+
+def checksum_signature(directory):
+    """Return the Base64 signature Cosign produced for SHA256SUMS."""
+    bundle = checked_artifact_path(directory / "SHA256SUMS.sigstore.json")
+    try:
+        signature = json.loads(bundle.read_bytes())["messageSignature"]["signature"]
+    except (KeyError, TypeError) as error:
+        raise ValueError("Missing Cosign message signature for SHA256SUMS") from error
+    if not isinstance(signature, str) or not base64.b64decode(signature, validate=True):
+        raise ValueError("Invalid Cosign signature for SHA256SUMS")
+    return signature.encode("ascii") + b"\n"
+
+
+def export_signature(directory):
+    checked_artifact_path(directory / DETACHED_SIGNATURE).write_bytes(checksum_signature(directory))
 
 
 def verify_inventory(directory, version, source_sha, allow_validate=False):
@@ -317,6 +342,15 @@ def verify_inventory(directory, version, source_sha, allow_validate=False):
             raise ValueError("Release OCI digest mismatch")
         images.append({"name": name, "file": filename, "digest": digest})
     # Give publication commands the catalog names and verified release inputs.
-    return {"schema": 1, "repository": REPOSITORY, "version": version,
-            "source_sha": source_sha, "channel": channel, "images": images,
-            "run_id": manifest["run_id"], "files": manifest["files"]}
+    verified = {"schema": 1, "repository": REPOSITORY, "version": version,
+                "source_sha": source_sha, "channel": channel, "images": images,
+                "run_id": manifest["run_id"], "files": manifest["files"]}
+    # Older signed manifests predate the detached copy. Reject undeclared copies too.
+    if "detached_signature" in manifest or DETACHED_SIGNATURE in actual:
+        if manifest.get("detached_signature") != DETACHED_SIGNATURE:
+            raise ValueError("Unexpected detached signature in release")
+        path = checked_artifact_path(directory / DETACHED_SIGNATURE)
+        if not path.is_file() or path.read_bytes() != checksum_signature(directory):
+            raise ValueError("SHA256SUMS.sig missing or different from the Cosign bundle")
+        verified["detached_signature"] = DETACHED_SIGNATURE
+    return verified

@@ -15,13 +15,13 @@ from pathlib import Path
 BASE_URL = "http://127.0.0.1:30020"
 
 
-def request(route, method="GET", data=None):
+def request(route, method="GET", data=None, *, timeout=120):
     headers = {}
     if isinstance(data, dict):
         data = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(BASE_URL + route, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=120) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.status, response.read()
 
 
@@ -50,18 +50,66 @@ def wait_for_ready(process):
             time.sleep(.2)
 
 
-def wait_for_job(job_id):
-    deadline = time.monotonic() + 120
-    while True:
-        jobs = json.loads(request("/job/fibonacci")[1])
-        matching = [item for item in jobs if item["Id"] == job_id]
-        if matching and matching[0]["Status"] == "Succeeded":
-            return
-        if matching and matching[0]["Status"] == "Failed":
-            raise RuntimeError(f"Smoke job failed: {matching}")
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Smoke job did not succeed: {jobs}")
-        time.sleep(.2)
+def wait_for_job(job_id, timeout=120):
+    deadline = time.monotonic() + timeout
+    status = "not listed"
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            jobs = json.loads(request("/job/fibonacci", timeout=remaining)[1])
+        except urllib.error.HTTPError as error:
+            if error.code != 503:
+                raise
+            error.close()
+            status = "HTTP 503"
+        else:
+            job = next((item for item in jobs if item["Id"] == job_id), None)
+            status = job["Status"] if job else "not listed"
+            if status == "Succeeded":
+                return
+            if status == "Failed":
+                raise RuntimeError(f"Smoke job failed: {job}")
+        time.sleep(min(.2, max(0, deadline - time.monotonic())))
+    raise TimeoutError(f"Smoke job {job_id} did not succeed. Last observation: {status}")
+
+
+def check_http_protocols():
+    # urllib uses HTTP/1.1. Inspect the negotiated versions on the internal hops.
+    samples = {}
+    for port in (30021, 30022, 30023):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+            for line in response:
+                if line.startswith((b"slimfaas_application_http_requests_total{", b"slimfaas_slimdata_http_requests_total{")):
+                    name, value = line.split()[:2]
+                    samples[name] = samples.get(name, 0) + float(value)
+    assert samples.get(b'slimfaas_application_http_requests_total{direction="outgoing",protocol="HTTP/2"}', 0) > 0, samples
+    assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="batch",protocol="HTTP/2"}', 0) > 0, samples
+    assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="raft",protocol="HTTP/1.1"}', 0) > 0, samples
+    assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="raft",protocol="HTTP/2"}', 0) == 0, samples
+
+
+def exercise_broadcast():
+    def wait(route, ready):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            value = json.loads(request(route, timeout=10)[1])
+            if ready(value):
+                return value
+            time.sleep(.25)
+        raise TimeoutError(f"{route} did not reach expected state. Last response {value}")
+
+    assert request("/function/fibonacci3/hello/broadcast")[1] == b"Hello broadcast!"
+    wait("/status-function/fibonacci3", lambda item: item["NumberReady"] == 2)
+    for stream, mode in (("replica-check", "BroadcastAll"), ("agent-responses", "BroadcastAny")):
+        wait(f"/data/streams/{stream}/functions/fibonacci3",
+             lambda item: item["Active"] and item["DeliveryMode"] == mode)
+        code, body = request(f"/publish-stream/{stream}/compute", "POST", {"iterations": 1})
+        assert code == 202
+        message = json.loads(body)["MessageId"]
+        rows = wait(f"/data/streams/{stream}/messages/{message}/deliveries",
+                    lambda page: len(page["Items"]) == 2 and
+                    all(item["Outcome"] == "Acknowledged" for item in page["Items"]))["Items"]
+        assert len({item["Replica"] for item in rows}) == 2, rows
+        assert sum(item["State"] == "Acknowledged" for item in rows) >= (2 if mode == "BroadcastAll" else 1), rows
 
 
 def exercise_cluster(first_start):
@@ -69,12 +117,23 @@ def exercise_cluster(first_start):
     assert b"<html" in request("/")[1].lower(), "Dashboard missing"
     assert request("/function/fibonacci1/hello/local")[1] == b"Hello local!"
     if first_start:
+        # Exercise the replica's own application and SlimData sockets.
+        with urllib.request.urlopen("http://127.0.0.1:3262/SlimData/protocol", timeout=5) as response:
+            assert response.status == 200 and response.read().startswith(b"SLDC/")
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:30021/SlimData/leader", timeout=5):
+                raise AssertionError("SlimData leader discovery was served on the application listener")
+        except urllib.error.HTTPError as error:
+            with error:
+                assert error.code == 404, error.code
         result = json.loads(request("/function/fibonacci1/fibonacci", "POST", {"Input": 10})[1])
         assert result["result"] == 55, result
         assert request("/data/sets/dotnet11-restart", "POST", b"persisted")[0] == 200
         job = json.loads(request("/job/fibonacci", "POST",
                                  {"Args": ["10"], "TtlSecondsAfterFinished": 60})[1])
         wait_for_job(job["Id"])
+        check_http_protocols()
+        exercise_broadcast()
     assert request("/data/sets/dotnet11-restart")[1] == b"persisted"
 
 
@@ -129,7 +188,7 @@ def main():
         for attempt in range(2):
             with running_cluster(command + ["up"] + manifests, root, output / f"startup-{attempt}.log"):
                 exercise_cluster(first_start=attempt == 0)
-    print("Native local passed: three nodes, dashboard, sync, job, persistent restart.")
+    print("Native local passed: three nodes, dashboard, sync, job, both Stream broadcast modes, persistent restart.")
 
 
 if __name__ == "__main__":

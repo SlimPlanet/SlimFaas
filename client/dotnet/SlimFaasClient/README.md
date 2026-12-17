@@ -6,7 +6,7 @@ This version targets **net11.0 only** and requires .NET 11. The previous .NET 8,
 9 and 10 targets have been removed. Upgrade consuming applications to .NET 11
 before updating the package. HTTP/WebSocket protocols and public client method
 contracts are unchanged. Build from source with the SDK selected by the root
-`global.json` (11.0.100 or a newer stable .NET 11 SDK).
+`global.json` (11.0.101 or a newer stable .NET 11 SDK).
 
   <a href="https://slimfaas.dev/">
     <img src="https://raw.githubusercontent.com/SlimPlanet/SlimFaas/main/src/SlimFaasSite/public/slimfaas.svg" alt="SlimFaas" width="96" />
@@ -33,7 +33,10 @@ Durable Streams use `SubscribeStreams` (`SubscribeStreamConfig`) and
 `OnStreamMessage` (`SlimFaasStreamMessage`). The message includes `StreamName`,
 `MessageId`, the delivery `ElementId` and original request. Return final status
 or `202` followed by `SendCallbackAsync`. Registration requires server capability
-`streams-v1`; reconnect preserves progress. See [Streams examples](../../../docs/streams.md#websocket-functions).
+`streams-v1`. Reconnecting resumes progress.
+Set `DeliveryMode = StreamDeliveryMode.BroadcastAny` or `StreamDeliveryMode.BroadcastAll` on each `SubscribeStreamConfig`. Read `message.DeliveryMode` in the handler.
+The default is `Single`. Broadcast modes also require `streams-broadcast-v1`.
+All clients registering the same function must agree on the mode. See [Streams examples](../../../docs/streams.md#websocket-functions).
 
 C# library to connect Jobs or virtual functions to **SlimFaas** via WebSocket.
 Lets any process receive async requests and publish/subscribe events without exposing an HTTP port.

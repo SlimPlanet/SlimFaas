@@ -1,7 +1,7 @@
 <div align="center">
 
-Python 3.10 or later is supported. The client uses websockets 16.1.1 or a newer
-16.x release; websockets 17 requires Python 3.11. The development dependency
+The client uses websockets 16.1.1 or a newer 16.x release on Python 3.10
+and websockets 17.4 or a newer 17.x release on Python 3.11 and later. The development dependency
 Pygments remains at 2.19.2 pending FOSSA approval of a newer distribution.
 
   <a href="https://slimfaas.dev/">
@@ -26,7 +26,10 @@ Durable Streams use `subscribe_streams=[SubscribeStreamConfig("orders")]` and
 `client.on_stream_message(handler)`. A `StreamMessage` includes `stream_name`,
 `message_id`, attempt `element_id` and the original request. Return final status
 or `202`, then complete through `send_callback`. Registration requires
-`streams-v1`; reconnect preserves progress.
+`streams-v1`. Reconnecting resumes progress.
+Pass `delivery_mode=StreamDeliveryMode.BROADCAST_ANY` or `StreamDeliveryMode.BROADCAST_ALL` to `SubscribeStreamConfig`. Read `message.delivery_mode` in the handler.
+The default is `Single`. Broadcast modes also require `streams-broadcast-v1`.
+All clients registering the same function must agree on the mode.
 See [Streams examples](../../../docs/streams.md#websocket-functions).
 
 Python client to connect Jobs or virtual functions to **SlimFaas** via WebSocket.

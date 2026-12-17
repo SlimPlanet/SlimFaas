@@ -175,6 +175,45 @@ public sealed class DiskFileRepositoryCacheTests : IDisposable
         Assert.False(stream.SafeFileHandle.IsClosed);
     }
 
+    [Fact]
+    public void Linux_cache_control_keeps_the_file_open_and_readable()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        var logger = new Mock<ILogger<DiskFileRepository>>(MockBehavior.Strict);
+        var control = new LinuxFileCacheControl(enabled: true, logger.Object);
+        Directory.CreateDirectory(_directory);
+        using var stream = File.Create(Path.Combine(_directory, "file.bin"));
+        stream.WriteByte(42);
+        stream.Flush();
+
+        control.Drop(stream);
+
+        Assert.False(stream.SafeFileHandle.IsClosed);
+        stream.Position = 0;
+        Assert.Equal(42, stream.ReadByte());
+    }
+
+    [Fact]
+    public void Linux_cache_control_logs_a_closed_stream_without_throwing()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        var logger = new Mock<ILogger<DiskFileRepository>>();
+        logger.Setup(log => log.IsEnabled(LogLevel.Debug)).Returns(true);
+        var control = new LinuxFileCacheControl(enabled: true, logger.Object);
+        Directory.CreateDirectory(_directory);
+        using var stream = File.Create(Path.Combine(_directory, "file.bin"));
+        stream.Dispose();
+
+        control.Drop(stream);
+
+        logger.Verify(log => log.Log(LogLevel.Debug, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(),
+            It.IsAny<ObjectDisposedException>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Once);
+    }
+
     private DiskFileRepository CreateRepository(IFileCacheControl cache)
     {
         Directory.CreateDirectory(_directory);

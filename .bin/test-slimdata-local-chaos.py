@@ -486,15 +486,34 @@ class Campaign:
     def node_state_directory(self, node):
         return self.state_root / "data" / f"slimfaas-{node}"
 
+    def convergence_read(self, port, path, deadline):
+        # A recovering node can shed reads under CPU pressure even after /ready.
+        # Only repeat the GET. All nodes and keys share the original phase deadline.
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"Convergence verification exceeded phase deadline at {port}{path}")
+            status, headers, body = request(port, path, timeout=min(5, remaining))
+            if status != 429:
+                return status, headers, body
+            retry_after = next((v for k, v in headers.items() if k.lower() == "retry-after"), "")
+            try:
+                delay = max(.2, int(retry_after))
+            except ValueError:
+                delay = .2
+            self.client.append({"event": "convergence-throttled", "phase": self.phase, "port": port,
+                                "path": path, "status": status, "retry_after": retry_after})
+            if delay >= deadline - time.monotonic():
+                raise AssertionError(f"Convergence failure at {port}{path}: HTTP 429, retry exceeds phase deadline")
+            time.sleep(delay)
+
     def verify(self):
-        # All reads share a deadline; 404 is allowed only while catching up. Wrong
-        # values and server errors fail immediately, never becoming a retry pass.
         deadline = time.monotonic() + self.options.recovery_timeout
         for path, expected in self.expected.items():
             self.verify_value(path, expected, deadline)
         for path in self.deleted:
             for port in self.ports:
-                status, _, _ = request(port, path, timeout=5)
+                status, _, _ = self.convergence_read(port, path, deadline)
                 if status != 404:
                     raise AssertionError(f"Confirmed deletion is visible on {port}{path}: HTTP {status}")
         self.verify_counters(deadline)
@@ -502,10 +521,7 @@ class Campaign:
     def verify_value(self, path, expected, deadline):
         for port in self.ports:
             def check(port=port):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError("Convergence verification exceeded phase deadline")
-                status, _, body = request(port, path, timeout=min(5, remaining))
+                status, _, body = self.convergence_read(port, path, deadline)
                 if status == 404:
                     return False
                 if status != 200 or sha256(body) != expected:
@@ -525,15 +541,8 @@ class Campaign:
         previous = None
         def converged():
             nonlocal previous
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AssertionError("Mixed counter convergence exceeded phase deadline")
-            values = []
-            for port in self.ports:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError("Mixed counter convergence exceeded phase deadline")
-                values.append(request(port, "/data/sets/chaos-mixed-counter", timeout=min(5, remaining)))
+            values = [self.convergence_read(port, "/data/sets/chaos-mixed-counter", deadline)
+                      for port in self.ports]
             if lower == 0 and all(status == 404 for status, _, _ in values):
                 return True
             if any(status != 200 for status, _, _ in values):
@@ -1162,6 +1171,9 @@ class Campaign:
     def websocket(self):
         asyncio.run(WebSocketCampaign(self).run())
 
+    def broadcast(self):
+        asyncio.run(WebSocketCampaign(self, profile="broadcast").broadcast())
+
     def websocket_timeout(self):
         asyncio.run(WebSocketCampaign(self, profile="timeout").owner_timeout())
 
@@ -1535,11 +1547,11 @@ class WebSocketCampaign:
         from slimfaas_client import SlimFaasClient, SlimFaasClientConfig, SubscribeStreamConfig
         self.campaign = campaign
         self.client_type = SlimFaasClient
-        config_path = campaign.output / ("websocket.json" if profile == "default" else "websocket-timeout.json")
+        config_path = campaign.output / {"default": "websocket.json", "broadcast": "broadcast.json", "timeout": "websocket-timeout.json"}[profile]
         prior = next((record["path"].split("/")[2] for record in campaign.accepted.values()
                       if record["kind"] == "async" and record["path"].startswith("/async-function/chaos-ws-") and
                       (record["phase"] == "websocket-owner-timeout") == (profile == "timeout")), None)
-        self.function = prior or "chaos-ws-" + uuid.uuid4().hex
+        self.function = (prior if profile != "broadcast" else None) or "chaos-ws-" + uuid.uuid4().hex
         if config_path.is_file():
             self.function = json.loads(config_path.read_text())["function"]
         self.stream = "stream-" + self.function
@@ -1638,6 +1650,60 @@ class WebSocketCampaign:
     async def observe(self, identifiers):
         for identifier in identifiers:
             await asyncio.to_thread(self.campaign.observe, identifier)
+
+    async def broadcast(self):
+        from slimfaas_client import StreamDeliveryMode
+        campaign = self.campaign
+        campaign.phase = "broadcast-leader-recovery"
+        self.config.subscribe_streams[0].delivery_mode = StreamDeliveryMode.BROADCAST_ALL
+        self.config.configuration = json.dumps({"DefaultAsync": {"HttpTimeout": 120}})
+        leader = await asyncio.to_thread(campaign.leader)
+        if leader is None:
+            raise AssertionError("Missing leader before broadcast")
+        owners = [(leader + 1) % 3, (leader + 2) % 3]
+        clients = []
+        pending = asyncio.Queue()
+        async def defer(req):
+            await self.consume(req)
+            await pending.put(req)
+            return 202
+
+        try:
+            for node in owners:
+                clients.append(await self.connect(node))
+            clients[1][0].on_stream_message(defer)
+            await self.publish(campaign.ports[leader])
+            message = await asyncio.wait_for(pending.get(), campaign.options.recovery_timeout)
+            path = f"/data/streams/{self.stream}/messages/{message.message_id}/deliveries"
+
+            def states(port):
+                status, _, body = request(port, path)
+                return sorted(row["State"] for row in json.loads(body)["Items"]) if status == 200 else []
+
+            ingress = campaign.ports[owners[0]]
+            partial = ["Acknowledged", "WaitingForCallback"]
+            await asyncio.to_thread(wait_until, "one committed ACK and one outstanding callback",
+                                    lambda: states(ingress) == partial, campaign.options.recovery_timeout)
+            pid = campaign.node_pid(leader)
+            campaign.kill_node(pid)
+            campaign.client.append({"event": "killed", "node": leader, "pid": pid})
+            await asyncio.to_thread(wait_until, "new leader and retained ACK", lambda:
+                campaign.leader(excluded=(leader,)) is not None and states(ingress) == partial,
+                campaign.options.recovery_timeout)
+            await clients[1][0].send_callback(message.element_id, 200)
+            await asyncio.to_thread(wait_until, "two committed ACKs after failover", lambda:
+                states(ingress) == ["Acknowledged", "Acknowledged"], campaign.options.recovery_timeout)
+            await asyncio.to_thread(campaign.ready)
+        finally:
+            for client, running in clients:
+                await self.disconnect(client, running)
+        await asyncio.to_thread(campaign.stop)
+        await asyncio.to_thread(campaign.start)
+        for port in campaign.ports:
+            await asyncio.to_thread(wait_until, "retained broadcast after persistent restart",
+                lambda port=port: states(port) == ["Acknowledged", "Acknowledged"], campaign.options.recovery_timeout)
+        campaign.results.append({"phase": campaign.phase, "message": message.message_id, "passed": True})
+        print(json.dumps(campaign.results[-1]), flush=True)
 
     async def owner_timeout(self):
         campaign = self.campaign
@@ -1741,7 +1807,7 @@ def parse_arguments(argv=None):
         parser.error("absence durations must be positive")
     if set(options.roles.split(",")) - {"follower", "leader", "quorum"}:
         parser.error("roles must be follower, leader or quorum")
-    if set(options.scenarios.split(",")) - {"payloads", "api", "files", "wake", "retries", "streams", "schedules", "websocket", "websocket-timeout", "lease-burst", "leader-route", "protocol-timeout", "job-environments", "job-recovery", "startup-jobs", "job-during-node-stop", "chaos", "latency", "partitions", "diskfull", "job-diskfull", "restarts"}:
+    if set(options.scenarios.split(",")) - {"payloads", "api", "files", "wake", "retries", "streams", "schedules", "broadcast", "websocket", "websocket-timeout", "lease-burst", "leader-route", "protocol-timeout", "job-environments", "job-recovery", "startup-jobs", "job-during-node-stop", "chaos", "latency", "partitions", "diskfull", "job-diskfull", "restarts"}:
         parser.error("unknown scenario")
     if not 1024 <= options.port_base <= 65475:
         parser.error("port base must reserve 61 nonprivileged ports")
@@ -1786,6 +1852,7 @@ def main():
              "wake": campaign.wake_and_cancel,
              "schedules": campaign.schedules,
              "streams": campaign.stream_contracts,
+             "broadcast": campaign.broadcast,
              "websocket": campaign.websocket,
              "websocket-timeout": campaign.websocket_timeout,
              "lease-burst": campaign.lease_burst,

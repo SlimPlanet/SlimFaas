@@ -41,12 +41,12 @@ not a reduction of the underlying approximately 200 s startup limitation. The
 long role continues separately in the fresh namespace.
 
 The [evidence manifest](protocol-startup-budget-evidence-112.json) and
-[frozen reproducer](protocol-startup-budget-reproducer-112.tar.gz) retain 37
+[frozen reproducer](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/protocol-startup-budget-reproducer-112.tar.gz) retain 37
 files: old/current sources, failing/passing test output, patch, original failure
 report and collected UID/restart-specific controller logs/configuration. Archive
 SHA-256:
 `5439237654dde50b164394c024886b1eb29b3333380277c2750976e616ae17df`.
-The [quiescent original-state index](native-original-state-and-failed-kind-index-189.json.gz)
+The [quiescent original-state index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/native-original-state-and-failed-kind-index-189.json.gz)
 also retains hashes for all 76 files in the stopped failed kind root, alongside
 the three completed Native role originals. No original volume is reused for a
 new measurement, cold-bootstrapped or resubmitted to obtain a passing result.

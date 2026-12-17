@@ -7,6 +7,16 @@ namespace SlimFaas.Tests.Benchmark;
 public sealed class BenchmarkResourceTests
 {
     [Fact]
+    public void Socket_samples_separate_upstream_protocols_from_incoming_connections()
+    {
+        Assert.Equal((9, 2), ClusterResourceMonitor.ReadApplicationConnections("""
+            slimfaas_application_http_connections{direction="outgoing",protocol="HTTP/1.1"} 9
+            slimfaas_application_http_connections{direction="incoming",protocol="HTTP/2"} 30
+            slimfaas_application_http_connections{protocol="HTTP/2",direction="outgoing"} 2
+            """));
+    }
+
+    [Fact]
     public async Task Burst_finishing_before_the_periodic_tick_still_has_initial_and_final_resource_samples()
     {
         using var handler = new ResourceHandler { PostBurstProbeCpuSeconds = 5 };

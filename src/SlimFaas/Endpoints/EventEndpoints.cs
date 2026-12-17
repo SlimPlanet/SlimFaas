@@ -89,7 +89,7 @@ public static class EventEndpoints
             var lastSetTicks = DateTime.UtcNow.Ticks;
             List<DeploymentInformation> calledFunctions = new();
             CustomRequest customRequest = await FunctionEndpointsHelpers.InitCustomRequest(
-                context, context.Request, "", functionPath);
+                context, context.Request, "", functionPath, ct: context.RequestAborted);
 
             List<Task> tasks = new();
             var queryString = context.Request.QueryString.ToUriComponent();
@@ -145,7 +145,10 @@ public static class EventEndpoints
                     }
 
                     Task task = SendRequestAsync(queryString, sendClient, customRequest with { FunctionName = function.Deployment },
-                        baseUrl, pod.Name, logger, eventName, function.Configuration.DefaultPublish, caller.SourcePod, deliveryId);
+                        baseUrl, pod.Name, logger, eventName, function.Configuration.DefaultPublish with
+                        {
+                            Transport = function.Configuration.HttpTransport
+                        }, caller.SourcePod, deliveryId);
                     tasks.Add(task);
                 }
             }

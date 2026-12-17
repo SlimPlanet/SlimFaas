@@ -121,33 +121,35 @@ SlimFaas exposes a route to check the readiness status of all registered functio
 
 ## 5. Private vs. Public Functions
 
-By default, functions are **Public** (accessible from anywhere). You can specify them as **Private**—restricting access to calls originating from within the same namespace.
+Functions default to **Public**. To make a Kubernetes Deployment or StatefulSet private, set `SlimFaas/DefaultVisibility` to `Private` on its pod template. Use `SlimFaas/PathsStartWithVisibility` to make exceptions for specific path prefixes. For example, the public listener can serve paths beginning with `/health` on this private function.
 
 ```yaml
-metadata:
-    annotations:
+spec:
+  template:
+    metadata:
+      annotations:
+        SlimFaas/Function: "true"
         SlimFaas/DefaultVisibility: "Private"
-        # or define paths:
-        SlimFaas/PathsStartWithVisibility: "Private:/mypath,Public:/otherpath"
-        SlimFaas/DefaultTrusted: "Trusted"
+        SlimFaas/PathsStartWithVisibility: "Public:/health"
 ```
-This helps you control which services can call certain endpoints.
 
-`SlimFaas/PathsStartWithVisibility` rules are evaluated in their declared order. The first matching path prefix determines visibility; matching ignores case and an optional leading `/`. Rules that do not match are skipped silently. If no rule matches, `SlimFaas/DefaultVisibility` applies (Public when omitted).
+With separate function listeners, the public port returns `403` for private paths and the private port accepts both visibilities. SlimFaas uses the local TCP port for that decision. The cluster network controls which pods can reach each listener. The receiving application authenticates callers and authorizes operations. See [Security](security.md).
+
+`SlimFaas/PathsStartWithVisibility` rules are evaluated in their declared order. The first matching path prefix determines visibility; matching ignores case and an optional leading `/`. Rules that do not match are skipped silently. If no rule matches, the configured function visibility applies.
 
 The `Public:` and `Private:` prefixes are parsed when the configuration is loaded. In status responses, each rule therefore has separate `Path` and `Visibility` fields; the prefix is not part of `Path`. Event subscription visibility is configured separately through [`SlimFaas/SubscribeEvents`](events.md#1-subscribe-to-events).
 
-An **Untrusted** function will be considered as outside the namespace and will not be able to access Private actions.  By default, a function is **Trusted**.
+In single-listener mode, an **Untrusted** function will be considered as outside the namespace and will not be able to access Private actions.  By default, a function is **Trusted**.
 
 ```yaml
 metadata:
     annotations:
-        SlimFaas/DefaultTrusted: "Trusted" # Trusted or Untrusted
+        SlimFaas/DefaultTrust: "Trusted" # Trusted or Untrusted
 ```
 
 ### How callers are classified
 
-A call is **internal** when the source address of its TCP connection is the address of a Trusted function pod or of a job pod. The comparison is exact (`10.0.0.1` never matches `10.0.0.10` or `110.0.0.1`), and IPv4-mapped IPv6 addresses compare equal to their IPv4 form.
+In the default single-listener setup, a call is **internal** when the source address of its TCP connection is the address of a Trusted function pod or of a job pod. The comparison is exact (`10.0.0.1` never matches `10.0.0.10` or `110.0.0.1`), and IPv4-mapped IPv6 addresses compare equal to their IPv4 form.
 
 The `X-Forwarded-For` header is **ignored by default**: a caller cannot become internal by forging it. If a reverse proxy sits between the callers and SlimFaas and must pass the original client address, declare it in `SlimFaas:TrustedProxies` (IP addresses or CIDR networks). SlimFaas then honours **one hop** of `X-Forwarded-For`, and only for connections coming from those proxies:
 
@@ -220,6 +222,51 @@ Every section is optional. When a section or property is omitted, SlimFaas appli
   }
 }
 ```
+
+### HTTP versions and streaming
+
+Configure the two sides of the proxy independently. The [application listener](get-started.md#http-listeners) accepts client connections. SlimFaas uses `Auto` for outgoing requests by default. It applies to synchronous calls, queued deliveries, Pub/Sub and Durable Streams. No annotation is required.
+
+To override the protocol or connection limits for one function, add `HttpTransport` inside `SlimFaas/Configuration` alongside any existing timeouts and retry policies. This example keeps automatic detection and allows up to four pooled connections to the same destination.
+
+```yaml
+annotations:
+  SlimFaas/Function: "true"
+  SlimFaas/Configuration: |
+    {
+      "HttpTransport": {
+        "MaxConnectionsPerServer": 4
+      }
+    }
+```
+
+| Protocol | Connection to the function |
+|---|---|
+| `Auto` (default) | On HTTPS, negotiate HTTP/2 or HTTP/1.1 using ALPN. On plain HTTP, detect h2c before sending the request and otherwise use HTTP/1.1. |
+| `Http11` | Use HTTP/1.1 and skip detection. |
+| `Http2OrLower` | On HTTPS, negotiate HTTP/2 or HTTP/1.1 using ALPN. Plain HTTP uses HTTP/1.1. |
+| `Http2` | Require HTTPS and HTTP/2. Negotiation fails if the destination only supports HTTP/1.1. |
+| `H2c` | Use HTTP/2 prior knowledge on a cleartext HTTP endpoint. The server must accept the HTTP/2 preface directly. |
+
+`UseTls` defaults to false. Set it to true to use HTTPS on the selected function port, including when the base URL template uses HTTP. An HTTPS URL stays HTTPS. Use a certificate trusted by SlimFaas that matches the destination host. For direct pod routing the host can be a pod IP. Configuring both `UseTls` and `H2c` is invalid.
+
+#### Automatic detection on plain HTTP
+
+Each SlimFaas node probes one ready replica on a separate TCP connection, or starts the probe on first use. It sends the HTTP/2 connection preface and an empty SETTINGS frame. It selects h2c only after receiving valid server settings. The probe carries no application headers, credentials or body. Concurrent requests for the same function share the probe and can cancel their own wait independently.
+
+Each node caches the result **by function name** for five minutes. Replicas of a function must support the same protocol, including during rolling updates. Changes to replica IPs, ports or counts (even scaling to zero) preserve the choice. Removing the function or leaving cleartext `Auto` clears the entry. Requests still use the selected replica's address and port, with separate connections per destination. HTTPS negotiates the protocol on each new connection using ALPN.
+
+A timeout (one second), reset or inconclusive reply leads to HTTP/1.1 for up to five seconds. A successful HTTP/1.1 response confirms the choice for five minutes. A transport failure invalidates the choice for a future request. SlimFaas never resends a synchronous request to switch protocols. Durable retries still follow the configured delivery policy.
+
+HTTP/1.1 servers may log a rejected `PRI` request for the probe. Set `Protocol` to `Http11` to prevent probes, or to `H2c` for a known HTTP/2-only port. For a load-balanced hostname, use a protocol that all backends support. Probe sockets are short-lived and separate from the application connection pool.
+
+#### Connection limits and streaming
+
+HTTP/2 streams share a connection. `EnableMultipleHttp2Connections` defaults to `true`, so SlimFaas can open another connection when all available streams are busy. This lets new requests proceed while long-lived SSE streams occupy the first connection. Set it to `false` to queue requests until a stream becomes available.
+
+`MaxConnectionsPerServer` defaults to `128`. Each SlimFaas node opens connections on demand up to this limit per destination and transport configuration. The limit counts TCP connections for both HTTP/1.1 and HTTP/2. Each HTTP/2 connection can carry multiple streams. Functions with the same settings share a pool. Set a positive value to override the limit independently of the function's execution slots.
+
+The synchronous proxy streams uploads and responses, including SSE. It removes connection-specific headers and fields named by `Connection`, forwards redirects to the caller and keeps cookies under caller control. Negotiation adds no application retry. If the function fails after response headers have been sent, SlimFaas aborts the response. HTTP/2 keeps unrelated streams open. For applications that implement SSE replay, reconnect with their original `Last-Event-ID`. SlimFaas forwards that header and leaves event bytes unchanged.
 
 ---
 

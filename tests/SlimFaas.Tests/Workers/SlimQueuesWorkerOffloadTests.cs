@@ -710,16 +710,14 @@ public class SlimQueuesWorkerOffloadTests
             functionName,
             new QueueData("leadership-element", MemoryPackSerializer.Serialize(request), 0, true, 0, 0));
         var master = new Mock<IMasterService>();
-        var leadershipChecks = 0;
-        master.Setup(s => s.IsMaster).Returns(() => Interlocked.Increment(ref leadershipChecks) == 1);
+        var requestStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        master.Setup(s => s.IsMaster).Returns(() => !requestStarted.Task.IsCompleted);
         var (worker, sendClient) = BuildWorker(
             queue.Object,
             BuildReplicasService(functionName, "192.168.99.11"),
             fileSync.Object,
             db.Object,
             masterService: master);
-        CancellationTokenSource? capturedCancellation = null;
-        var requestCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         sendClient.Reset();
         sendClient.Setup(s => s.SendHttpRequestAsync(
                 It.IsAny<CustomRequest>(),
@@ -731,7 +729,7 @@ public class SlimQueuesWorkerOffloadTests
                 It.IsAny<string?>(),
                 It.IsAny<string?>(),
                 It.IsAny<Stream?>(), It.IsAny<string?>(), activityCorrelationId: It.IsAny<string?>()))
-            .Returns(async (
+            .Returns((
                 CustomRequest _,
                 SlimFaasDefaultConfiguration _,
                 string? _,
@@ -742,15 +740,18 @@ public class SlimQueuesWorkerOffloadTests
                 string? _,
                 Stream? _, string? _, string? _) =>
             {
-                capturedCancellation = cancellation;
-                using var registration = cancellation!.Token.Register(() => requestCanceled.TrySetResult());
-                return await WaitForCancellationAsync(cancellation.Token);
+                var token = cancellation!.Token;
+                requestStarted.SetResult(token);
+                return WaitForCancellationAsync(token);
             });
-        await RunUntilAsync(worker, Task.WhenAll(requestCanceled.Task, stream.DisposedTask));
+        await RunUntilAsync(worker, AssertCleanupAfterLeadershipLossAsync());
 
-        Assert.NotNull(capturedCancellation);
-        Assert.True(capturedCancellation.IsCancellationRequested);
-        Assert.True(stream.Disposed);
+        async Task AssertCleanupAfterLeadershipLossAsync()
+        {
+            var token = await requestStarted.Task;
+            await stream.DisposedTask;
+            Assert.True(token.IsCancellationRequested);
+        }
     }
 
     [Theory]

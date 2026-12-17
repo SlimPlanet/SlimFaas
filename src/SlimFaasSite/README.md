@@ -15,6 +15,12 @@ Relative links between public documents become site routes. Links to technical
 references become GitHub links, and relative documentation assets are served
 from the checked-out repository into the static export.
 
+## Markdown for agents
+
+The site publishes [a Markdown index](https://slimfaas.dev/llms.txt) and a Markdown version of every guide. Append `.md` to a guide's route (for example, `/get-started/local.md`), or use `/index.md` for the homepage. Each HTML page links to its Markdown version and declares it with `rel="alternate"`. The build generates the index and both representations from the documentation catalog and the same Markdown sources.
+
+GitHub Pages serves HTML at the canonical page URL, including when a client sends `Accept: text/markdown`. On this host, clients can use the explicit Markdown URL. An HTTP host implementing content negotiation must select the representation according to the request's `Accept` preferences, send `Content-Type: text/markdown` for Markdown, and include `Vary: Accept` on both responses so caches keep them separate.
+
 ## Develop
 
 From this directory:
@@ -42,7 +48,7 @@ page.
 
 ## Navigation, search and downloads
 
-Use Node.js 26 LTS and pnpm 12.21.0. The catalogue defines page sources and metadata; `DOCUMENTATION_GROUPS` defines navigation and previous/next order. Keep every public document except the homepage in exactly one group.
+Use Node.js 26 LTS and pnpm 12.29.0. The catalogue defines page sources and metadata; `DOCUMENTATION_GROUPS` defines navigation and previous/next order. Keep every public document except the homepage in exactly one group.
 
 `dev` and `build` first run `scripts/prepare-assets.mts` to generate `public/search-index.json`, copy local documentation images, and package `demo/bruno-slimfaas-demo` into `/downloads/slimfaas-demo.zip`. These generated files are ignored by Git. Restart the dev server to refresh search/downloads after editing Markdown or Bruno files. The build uses Node's built-in APIs and existing dependencies, with no external search service or ZIP package.
 

@@ -22,8 +22,13 @@ This page describes how SlimFaas selects, updates, pins and retires third-party 
 
 ## Updating dependencies
 
-- [Dependabot](../.github/dependabot.yml) is configured for security updates. Each entry sets `open-pull-requests-limit: 0` to disable scheduled version updates. Maintainers submit routine upgrades separately.
-- Every update runs the full CI: unit tests, coverage, SonarCloud, FOSSA, Docker builds and the native AOT publish for the runtime projects.
+[Dependabot](../.github/dependabot.yml) opens grouped security PRs per ecosystem across the configured directories. npm and pnpm share the JavaScript group. NuGet, Python, Docker and GitHub Actions each have their own group. Scheduled version updates are disabled with `open-pull-requests-limit: 0`.
+
+Maintainers can merge security updates as soon as review and the required checks pass, regardless of when a dependency was published.
+
+Dependabot prefixes already include a scope, such as `deps(npm)`. Keep `include: scope` unset. If an older PR fails `check-title` with a prefix like `deps(pnpm:site)(deps)`, edit the title to use `deps(pnpm:site)`. This triggers a new CI run without changing the branch.
+
+- Check unit tests, coverage, FOSSA, Docker builds and native AOT publication for the runtime projects. The [release guide](releasing.md) describes when SonarCloud can be skipped.
 - Major updates and base-image changes are reviewed by a maintainer and tested with the local end-to-end demo (`dotnet run --project src/SlimFaas -- local validate -f ../../slimfaas.local.yaml`) before merge.
 - After any change, regenerate every affected lockfile and commit it together with the manifest change.
 

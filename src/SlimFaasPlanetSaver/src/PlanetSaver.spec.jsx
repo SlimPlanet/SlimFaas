@@ -29,30 +29,25 @@ describe('PlanetSaver Component', () => {
         // Wait for the overlay
         await waitFor(() => screen.getByText('🌳 Starting the environment.... 🌳'));
         expect(screen.getByText('🌳 Starting the environment.... 🌳')).toBeTruthy();
-        screen.debug();
 
         // Switch status to ON
         setAlternateStatusFunctionsBody(alternateStatusFunctionsBodyOn);
         await waitFor(() => screen.getByText('Child Component'), { timeout: 4000 });
         expect(screen.getByText('Child Component')).toBeTruthy();
-        screen.debug();
 
         // Switch status to OFF, hide page
         setAlternateStatusFunctionsBody(alternateStatusFunctionsBodyOff);
         setDocumentVisibility('hidden');
-        screen.debug();
 
         // Show page again
         setDocumentVisibility('visible');
         await waitFor(() => screen.getByText('Waiting activity to start environment...'), { timeout: 5000 });
         expect(screen.getByText('Waiting activity to start environment...')).toBeTruthy();
-        screen.debug();
 
         // Mouse movement triggers wake-up
         document.dispatchEvent(new MouseEvent('mousemove', { clientX: 100, clientY: 100 }));
         await waitFor(() => screen.getByText('🌳 Starting the environment.... 🌳'), { timeout: 10000 });
         expect(screen.getByText('🌳 Starting the environment.... 🌳')).toBeTruthy();
-        screen.debug();
 
         unmount();
     });
@@ -71,7 +66,6 @@ describe('PlanetSaver Component', () => {
         expect(
             screen.getByText('An error occurred when starting environment. Please contact an administrator.')
         ).toBeTruthy();
-        screen.debug();
 
         unmount();
     });
@@ -105,7 +99,6 @@ describe('PlanetSaver Component', () => {
         // Wait for Child Component to appear
         await waitFor(() => screen.getByText('Child Component'), { timeout: 5000 });
         expect(screen.getByText('Child Component')).toBeTruthy();
-        screen.debug();
 
         unmount();
     });

@@ -32,6 +32,13 @@ internal sealed class CommandArguments
     public string? GetOptional(string name) =>
         _values.TryGetValue(name, out string? value) ? value : null;
 
+    internal Version HttpVersion(string defaultVersion = "1.1") => Get("http-version", defaultVersion) switch
+    {
+        "1.1" => System.Net.HttpVersion.Version11,
+        "2" => System.Net.HttpVersion.Version20,
+        _ => throw new ArgumentException("--http-version must be 1.1 or 2.")
+    };
+
     public int GetInt(string name, int defaultValue, int minimum, int maximum)
     {
         string raw = Get(name, defaultValue.ToString(CultureInfo.InvariantCulture));
@@ -95,14 +102,14 @@ internal static class BenchmarkCli
                    [--payload-bytes 4096] [--concurrency 1] [--output artifacts/features]
           sdk-target --url <ws-url> --function <name> --receipts <directory>
           micro [--extended] [BenchmarkDotNet options, for example --filter '*' or --list flat]
-          target [--port 31080] [--host 127.0.0.1]
+          target [--port 31080] [--host 127.0.0.1] [--http-version 1.1|2]
           report --input <results.json> --output <summary.md> (offline; no workload)
           report --campaign <directory> --output <summary.md> (offline JSON, CSV and Markdown)
           compare --baseline <baseline-results.json> --candidate <candidate-results.json>
                   [--profile sync|async]
                   [--criteria optimization|non-regression]
                   [--output artifacts/slimfaas-local-benchmark/comparison]
-          run [--profile standard|async-queue]
+          run [--profile standard|async-queue|transport] [--http-version 1.1|2] [--delay-ms 10]
               [--slimfaas-url http://127.0.0.1:31020]
               [--direct-url http://127.0.0.1:31080]
               [--node-urls http://127.0.0.1:31021,http://127.0.0.1:31022,http://127.0.0.1:31023]

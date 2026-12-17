@@ -23,6 +23,10 @@ unchanged. See [async delivery metadata](async-functions.md#deferred-completion-
 For retained events, use `SubscribeStreams` / `subscribe_streams` and
 `OnStreamMessage` / `on_stream_message`. See [Durable Streams](streams.md) for
 registration, deferred callbacks, visibility, and reconnect semantics.
+A `subscribeStreams` entry can specify `deliveryMode` as `Single` (default),
+`BroadcastAny` or `BroadcastAll`. Broadcast requires `streams-broadcast-v1`.
+Every connection of a function must register the same modes. Use `messageId`
+for deduplication and `elementId` for each individual deferred callback.
 
 SlimFaas clients let a process register itself as a **virtual function** through WebSocket instead of exposing an HTTP server.
 
@@ -35,7 +39,8 @@ This is useful for jobs, agents, desktop services, local workers, or any process
 Try the [independent persistent WebSocket job in the Guided Tour](guided-tour.md#10-run-an-independent-websocket-job).
 It reuses `FibonacciBatch --ws-mode` from the base demos, exercising sync replies,
 async/event processing proofs and exact Stream ACK/history checks through the official
-.NET client. `--subscribe-stream Public:name` is repeatable; the equivalent
+.NET client. Repeat `--subscribe-stream Public:name` or use a mode such as
+`--subscribe-stream Public:notifications:BroadcastAll`. The equivalent
 `SLIMFAAS_SUBSCRIBE_STREAMS` environment value accepts comma-separated
 subscriptions. The demonstration's proof writes use `SlimFaas__BaseUrl`;
 `SLIMFAAS_WS_URL` supplies one outbound connection address; comma-separated
@@ -94,7 +99,7 @@ runtime must upgrade before taking this client version. Registration payloads,
 HTTP routes, WebSocket messages and sync streaming contracts remain compatible.
 
 The Python client supports **Python 3.10 or later**. It uses `websockets>=16.1.1,<17`
-because websockets 17 requires Python 3.11. Development dependencies retain
+on Python 3.10 and `websockets>=17.4,<18` on Python 3.11 and later. Development dependencies retain
 `pygments==2.19.2` until a newer distribution passes the repository's FOSSA policy.
 
 ## A worker connects to SlimFaas

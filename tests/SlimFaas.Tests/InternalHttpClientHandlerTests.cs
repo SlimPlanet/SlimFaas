@@ -26,12 +26,13 @@ public sealed class InternalHttpClientHandlerTests
     }
 
     [Fact]
-    public void FunctionConnectionsExpireAfterFiveMinutesWithoutChangingOtherHandlerSettings()
+    public void FunctionConnectionsExpireAfterFiveMinutesWithoutFollowingRedirectsOrSharingCookies()
     {
         using var handler = InternalHttpClientHandler.CreateForFunctions(allowUnsecureSsl: false);
 
         Assert.Equal(TimeSpan.FromMinutes(5), handler.PooledConnectionLifetime);
-        Assert.True(handler.AllowAutoRedirect);
+        Assert.False(handler.AllowAutoRedirect);
+        Assert.False(handler.UseCookies);
         Assert.False(handler.UseProxy);
         Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
     }

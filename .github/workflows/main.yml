@@ -9,11 +9,12 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.event_name == 'push' && 'slimfaas-release' || format('ci-{0}', github.event.pull_request.number) }}
-  queue: max
-  cancel-in-progress: false
+  # Main shares the release queue with manual publications. Only PR builds supersede one another.
+  queue: ${{ github.event_name == 'pull_request' && 'single' || 'max' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
-  PNPM_VERSION: '12.21.0'
-  NODE_VERSION: '26.13.1'
+  PNPM_VERSION: '12.29.0'
+  NODE_VERSION: '26.15.0'
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml
@@ -38,6 +39,11 @@ jobs:
         with:
           name: dashboard-coverage
           path: artifacts/dashboard-coverage
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-file-cache-coverage
+          path: artifacts/sonar-boundary
 
       - name: Cache SonarCloud packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -64,7 +70,7 @@ jobs:
           New-Item -Path .\.sonar\scanner -ItemType Directory -Force | Out-Null
           dotnet tool update dotnet-sonarscanner --version 12.1.0 --tool-path .\.sonar\scanner
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           check-latest: true
@@ -88,9 +94,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.13.9'
+          version: '0.13.15'
       - name: Test Python client with coverage
         shell: powershell
         run: |
@@ -133,7 +139,8 @@ jobs:
             [IO.File]::WriteAllLines($report.FullName, [string[]]$lines)
           }
           $coverageReports = @((Get-Item src/SlimFaasPlanetSaver/coverage/lcov.info).FullName) + $dashboardReports.FullName -join ','
-          .\.sonar\scanner\dotnet-sonarscanner begin /k:"SlimPlanet_SlimFaas" /o:"slimplanet" /d:sonar.token="$env:SONAR_TOKEN" /d:sonar.host.url="https://sonarcloud.io" /d:sonar.qualitygate.wait=true /d:sonar.exclusions="$benchmarkExclusions" /d:sonar.test.exclusions="$benchmarkExclusions" /d:sonar.typescript.tsconfigPaths="$typescriptConfigurations" /d:sonar.cs.vscoveragexml.reportsPaths=coverage.xml /d:sonar.coverageReportPaths="python-client-coverage.xml" /d:sonar.coverage.exclusions="samples/**/*,benchmarks/**/*,demo/**/*,docs/reliability/*/scripts/*.py,src/SlimFaasPlanetSaver/coverage/**/*,src/SlimFaasSite/**/*,.bin/**/*,client/python/**/tests/**/*" /d:sonar.javascript.lcov.reportPaths="$coverageReports" /d:sonar.javascript.file.suffixes="js,jsx"
+          $localCoverageReport = 'artifacts/sonar-boundary/managed-local-coverage.xml'
+          .\.sonar\scanner\dotnet-sonarscanner begin /k:"SlimPlanet_SlimFaas" /o:"slimplanet" /d:sonar.token="$env:SONAR_TOKEN" /d:sonar.host.url="https://sonarcloud.io" /d:sonar.qualitygate.wait=true /d:sonar.exclusions="$benchmarkExclusions" /d:sonar.test.exclusions="$benchmarkExclusions" /d:sonar.typescript.tsconfigPaths="$typescriptConfigurations" /d:sonar.cs.vscoveragexml.reportsPaths="coverage.xml,$localCoverageReport" /d:sonar.coverageReportPaths="python-client-coverage.xml,artifacts/sonar-boundary/linux-file-cache-coverage.xml" /d:sonar.coverage.exclusions="samples/**/*,benchmarks/**/*,demo/**/*,docs/reliability/*/scripts/*.py,src/SlimFaasPlanetSaver/coverage/**/*,src/SlimFaasSite/**/*,.bin/**/*,client/python/**/tests/**/*" /d:sonar.javascript.lcov.reportPaths="$coverageReports" /d:sonar.javascript.file.suffixes="js,jsx"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet tool install --global dotnet-coverage --version 18.12.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -142,11 +149,36 @@ jobs:
           # Keep the WAL and Raft test projects from competing for the same runner during coverage.
           dotnet-coverage collect "dotnet test --no-build -m:1" -f xml -o "coverage.xml"
           $testExitCode = $LASTEXITCODE
+
+          # Instrument a published copy of the managed build so the unit test outputs stay intact.
+          $localRuntime = Join-Path $env:RUNNER_TEMP 'sonar-local-runtime'
+          dotnet publish src/SlimFaas/SlimFaas.csproj -c Debug --no-build --no-restore -p:PublishAot=false -p:PublishTrimmed=false -o $localRuntime
+          $localExitCode = $LASTEXITCODE
+          if ($localExitCode -eq 0) {
+            $localScript = Join-Path $env:GITHUB_WORKSPACE '.bin/test-native-local.py'
+            $localLogs = Join-Path $env:GITHUB_WORKSPACE 'artifacts/sonar-boundary/managed-local'
+            $localReportPath = Join-Path $env:GITHUB_WORKSPACE $localCoverageReport
+            Push-Location $localRuntime
+            try {
+              # Match the Raft membership test's timing for instrumented disk writes on Windows.
+              $env:SlimData__Configuration = '{"lowerElectionTimeout":"3000","upperElectionTimeout":"5000","requestTimeout":"00:00:10","rpcTimeout":"00:00:05"}'
+              dotnet-coverage collect -f xml -o $localReportPath --include-files SlimFaas.dll --include-files SlimData.dll -- python $localScript --runtime SlimFaas.dll --output $localLogs
+              $localExitCode = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+          }
+          if ($localExitCode -eq 0) {
+            python .bin/check-sonar-benchmark-boundary.py --local-coverage-report $localCoverageReport --report artifacts/sonar-boundary/managed-local-coverage.json
+            $localExitCode = $LASTEXITCODE
+          }
+
           python .bin/check-sonar-benchmark-boundary.py --project-directory .sonarqube/out --report artifacts/sonar-boundary/submitted-projects.json
           $metadataExitCode = $LASTEXITCODE
           .\.sonar\scanner\dotnet-sonarscanner end /d:sonar.token="$env:SONAR_TOKEN" 2>&1 | Tee-Object -FilePath artifacts/sonar-boundary/scanner-end.log
           $scanExitCode = $LASTEXITCODE
           if ($testExitCode -ne 0) { exit $testExitCode }
+          if ($localExitCode -ne 0) { exit $localExitCode }
           if ($metadataExitCode -ne 0) { exit $metadataExitCode }
           if ($scanExitCode -ne 0) { exit $scanExitCode }
 
@@ -198,7 +230,10 @@ jobs:
           test "$CANDIDATE" = success
           test "$SONAR" = success || { test "$SONAR_OPTIONAL" = true && test "$SONAR" = skipped; }
   release_bot:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASES_ENABLED == 'true'
+    # The required gate already evaluates optional checks that can be skipped.
+    if: >-
+      ${{ !cancelled() && needs.required.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASES_ENABLED == 'true' }}
     needs: required
     runs-on: ubuntu-24.04
     environment: release-bot
@@ -210,7 +245,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 .bin/install-release-tools.py gh
-      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -218,7 +253,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
         id: release
         with:
           token: ${{ steps.app.outputs.token }}
@@ -229,7 +264,7 @@ jobs:
         run: python3 .bin/release.py stable-candidate
   publish:
     needs: release_bot
-    if: needs.release_bot.outputs.created == 'true'
+    if: ${{ !cancelled() && needs.release_bot.result == 'success' && needs.release_bot.outputs.created == 'true' }}
     permissions:
       contents: write
       id-token: write
@@ -239,6 +274,10 @@ jobs:
       pull-requests: read
       actions: write
     uses: ./.github/workflows/release.yml
+    # Forward only the Docker credentials. The called job resolves the values from its docker environment.
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
     with:
       mode: stable
       tag: ${{ needs.release_bot.outputs.tag }}
@@ -246,6 +285,7 @@ jobs:
   # Keep PyPI OIDC at the top level: PyPI does not support reusable callers.
   publish_pypi:
     needs: [release_bot, publish]
+    if: ${{ !cancelled() && needs.release_bot.result == 'success' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
@@ -272,6 +312,9 @@ jobs:
           attestations: true
   finalize:
     needs: [release_bot, publish, publish_pypi]
+    if: >-
+      ${{ !cancelled() && needs.release_bot.result == 'success' &&
+      needs.publish.result == 'success' && needs.publish_pypi.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -287,9 +330,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/verify-release
         with:
+          from-release: 'true'
           version: ${{ env.RELEASE_VERSION }}
           source_sha: ${{ env.RELEASE_SHA }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           registry-url: https://registry.npmjs.org
@@ -299,45 +343,42 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
       - run: python3 .bin/release.py finalize
+  build_release_website:
+    needs: finalize
+    if: ${{ !cancelled() && needs.finalize.result == 'success' && github.repository == 'SlimPlanet/SlimFaas' }}
+    uses: ./.github/workflows/SiteBuild.yml
+    with:
+      upload_pages_artifact: true
   deploy_website:
-    needs: required
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    needs: [release_bot, build_release_website]
+    if: ${{ !cancelled() && needs.release_bot.result == 'success' && needs.build_release_website.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     permissions:
-      contents: write
+      contents: read
+      pages: write
+      id-token: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          check-latest: true
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        name: Install pnpm
-        with:
-          version: ${{ env.PNPM_VERSION }}
-          run_install: false
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: ./src/SlimFaasSite
-
-      - name: Build site
-        run: pnpm build
-        working-directory: ./src/SlimFaasSite
-
-      - name: Add CNAME file
-        run: echo 'slimfaas.dev' > out/CNAME
-        working-directory: ./src/SlimFaasSite
-
+      - name: Check that the release is still latest
+        id: latest_release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release_bot.outputs.tag }}
+        run: |
+          latest=$(curl --fail-with-body --silent --show-error \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/latest" | jq --raw-output --exit-status .tag_name)
+          if [[ "$latest" == "$RELEASE_TAG" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Pages deployment because $RELEASE_TAG is no longer the latest release"
+          fi
       - name: Deploy to GitHub Pages
-        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
+        if: steps.latest_release.outputs.current == 'true'
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./src/SlimFaasSite/out
-          cname: slimfaas.dev
+          artifact_name: ${{ needs.build_release_website.outputs.pages_artifact }}

@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.92.0](https://github.com/SlimPlanet/SlimFaas/compare/0.91.0...0.92.0) (2026-12-15)
+
+
+### Features
+
+* **dashboard:** improve topology layout, message routing and zoom-adaptive labels ([#608](https://github.com/SlimPlanet/SlimFaas/issues/608)) ([01687b5](https://github.com/SlimPlanet/SlimFaas/commit/01687b5d19dfa5009dcd8b3464ae0b168c63e71b))
+
+## [0.91.0](https://github.com/SlimPlanet/SlimFaas/compare/0.90.0...0.91.0) (2026-12-14)
+
+
+### Features
+
+* **proxy:** support end-to-end HTTP/2 for application traffic ([#598](https://github.com/SlimPlanet/SlimFaas/issues/598)) ([b669e39](https://github.com/SlimPlanet/SlimFaas/commit/b669e399ea9a99a50e8a3097545d3a3ca71bbf56))
+* **streams:** add durable broadcast delivery and idempotent publication ([#599](https://github.com/SlimPlanet/SlimFaas/issues/599)) ([e8a1320](https://github.com/SlimPlanet/SlimFaas/commit/e8a1320a281ba66fd834413fd11afe38b8cfdefe))
+
+
+### Bug Fixes
+
+* **ci:** remove the Dependabot release age gate and guard PR titles ([#603](https://github.com/SlimPlanet/SlimFaas/issues/603)) ([078d529](https://github.com/SlimPlanet/SlimFaas/commit/078d529b3d0e262c766f7c8897466290f3a2641d)), closes [#602](https://github.com/SlimPlanet/SlimFaas/issues/602)
+* **release:** forward Docker Hub credentials to stable publishing ([#588](https://github.com/SlimPlanet/SlimFaas/issues/588)) ([280f296](https://github.com/SlimPlanet/SlimFaas/commit/280f296c3c3451ac09e32f85285b73cd7fc43e17))
+* **release:** wait for registry indexing and verify npm 12 dist-tags ([#601](https://github.com/SlimPlanet/SlimFaas/issues/601)) ([787b8d0](https://github.com/SlimPlanet/SlimFaas/commit/787b8d0a1869a84e2d509c20ed15fc324dede152))
+
+## [0.90.0](https://github.com/SlimPlanet/SlimFaas/compare/0.89.2...0.90.0) (2026-12-10)
+
+
+### Features
+
+* isolate public and private function listeners on Kubernetes ([#584](https://github.com/SlimPlanet/SlimFaas/issues/584)) ([dfcd461](https://github.com/SlimPlanet/SlimFaas/commit/dfcd4611abb3543d2361df9212bc73f5728ad564))
+* Publish Markdown documentation for CLOMonitor agent readiness ([#570](https://github.com/SlimPlanet/SlimFaas/issues/570)) ([c886ce4](https://github.com/SlimPlanet/SlimFaas/commit/c886ce48a2a4f4168c3bf57e96bed6084f2686bd))
+
+
+### Bug Fixes
+
+* **ci:** coordinate verifiable releases through reviewed release PRs ([#368](https://github.com/SlimPlanet/SlimFaas/issues/368)) ([9acf000](https://github.com/SlimPlanet/SlimFaas/commit/9acf00097accc10c00fb9e14e18b096f2aaf23b5))
+* **ci:** deploy the website with stable releases ([#586](https://github.com/SlimPlanet/SlimFaas/issues/586)) ([a1ebc9a](https://github.com/SlimPlanet/SlimFaas/commit/a1ebc9a489fa4e55830147e3378013721c779432))
+* **ci:** handle Raft elections during the Sonar local smoke test ([#582](https://github.com/SlimPlanet/SlimFaas/issues/582)) ([97d8b60](https://github.com/SlimPlanet/SlimFaas/commit/97d8b601fb62a48303c2474710aad55564b57a23))
+* **ci:** stabilize Windows readiness and HTTP connection tests ([#571](https://github.com/SlimPlanet/SlimFaas/issues/571)) ([e1605ff](https://github.com/SlimPlanet/SlimFaas/commit/e1605ff43ec9382ef273c881c2e0cd81f62bbcb0))
+* Group Dependabot security updates and enforce a 7-day release age ([#576](https://github.com/SlimPlanet/SlimFaas/issues/576)) ([c4fee1e](https://github.com/SlimPlanet/SlimFaas/commit/c4fee1eb5e3c78533dcd4a4aaa1a0fddb5e0ba9e))
+* harden Sonar findings and make MCP upstream TLS verification configurable ([#565](https://github.com/SlimPlanet/SlimFaas/issues/565)) ([6575800](https://github.com/SlimPlanet/SlimFaas/commit/6575800b434dbf83ea0215bc5c43c02128bcca13))
+* **release:** paginate required CI checks before staging ([#581](https://github.com/SlimPlanet/SlimFaas/issues/581)) ([39309a6](https://github.com/SlimPlanet/SlimFaas/commit/39309a6da10a271275794f13e02996091d1e8f02))
+* **release:** resolve draft releases by their pending tag ([#572](https://github.com/SlimPlanet/SlimFaas/issues/572)) ([c1b70d7](https://github.com/SlimPlanet/SlimFaas/commit/c1b70d750715601e604137244128d56c14ad0bee))
+* **release:** verify signed workflow artifacts in registry jobs ([#583](https://github.com/SlimPlanet/SlimFaas/issues/583)) ([f617b92](https://github.com/SlimPlanet/SlimFaas/commit/f617b92993fc19685b82af861301b22774f8eeb7))
+* **release:** wait for Docker Hub image signatures ([#585](https://github.com/SlimPlanet/SlimFaas/issues/585)) ([352ffa9](https://github.com/SlimPlanet/SlimFaas/commit/352ffa9caffe3dc7ce9364ea8811ce2c5f7b5a46))
+
 ## v0.89.2
 
 - [104eaabc](https://github.com/SlimPlanet/SlimFaas/commit/104eaabcbddaa98ef3dbc725355960ba133248cc) - Restore the active replica floor and support scheduled replica minimums (#559) (release), 2026-11-26 by *Guillaume Chervet*
@@ -277,6 +321,3 @@
 
 
 ## 0.84.1
-
-
-

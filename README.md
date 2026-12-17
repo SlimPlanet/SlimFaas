@@ -20,7 +20,7 @@
 
 Choose [Kubernetes](docs/get-started-kubernetes.md), [native local processes](docs/get-started-local.md), or [Docker Compose](docs/get-started-docker-compose.md). Open the built-in dashboard and follow the [Guided Tour](docs/guided-tour.md) with cURL or the [Bruno collection](demo/bruno-slimfaas-demo). Find all runtime routes in the [API Reference](docs/api-reference.md).
 
-Source builds and the .NET client require **.NET SDK 11.0.100 or a newer stable .NET 11 SDK**. Frontend builds use **Node 26 LTS** and **pnpm 12.21.0** where applicable. The NuGet client now targets `net11.0` only; see [client compatibility](docs/clients.md#runtime-compatibility).
+Source builds and the .NET client require **.NET SDK 11.0.101 or a newer stable .NET 11 SDK**. Frontend builds use **Node 26 LTS** and **pnpm 12.29.0** where applicable. The NuGet client now targets `net11.0` only; see [client compatibility](docs/clients.md#runtime-compatibility).
 
 The [precompiled local demo](docs/get-started-local.md) packages the dashboard, functions and jobs without requiring a .NET or Node installation. It requires a release containing the new `SlimFaas-Local-*` bundles; source-based development remains available in [Local Mode](docs/native-local-mode.md).
 
@@ -103,6 +103,7 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
 
 ### 🧵 Synchronous and Asynchronous Functions
 
+- [HTTP/2 proxying](docs/functions.md#http-versions-and-streaming) uses HTTP/2 by default for the Fibonacci demo. SlimFaas detects cleartext HTTP/2 support once per function on each node, falls back to HTTP/1.1 for older servers and multiplexes SSE streams.
 - Simple HTTP endpoints for both **sync** and **async** calls.
 - Async mode:
     - Limit the number of concurrent requests per function.
@@ -119,9 +120,7 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
 
 ### 🔐 Private/Public Functions and Jobs
 
-- Mark functions as **public** or **private**:
-    - Private: only accessible from within the cluster or from trusted pods.
-    - Public: fronted by Ingress / API Gateways as usual.
+Mark functions as **public** or **private**. The Kubernetes demo installs standard NetworkPolicies for the private listener and the private function pods. Its optional Ingress serves public function calls. See [Security](docs/security.md) for pod-to-pod authentication and [the Kubernetes guide](docs/get-started-kubernetes.md#isolate-public-and-private-function-calls) for the listener configuration.
 
 ### 📣 Publish/Subscribe Internal Events
 
@@ -188,7 +187,7 @@ Check out:
     - [User Interface](docs/user-interface.md) – Monitor functions, queues, jobs, and real-time messages.
     - [Clients](docs/clients.md) – Integrate SlimFaas with .NET and Python applications.
     - [Events](docs/events.md) – Use internal publish/subscribe events.
-    - [Streams](docs/streams.md) - Durable events, retained history, and independent HTTP/WebSocket function consumption.
+    - [Streams](docs/streams.md) - Durable events and retained history. Each HTTP or WebSocket subscription can deliver to one replica, accept the first success or wait for all ready replicas. Try the [broadcast demo](docs/guided-tour.md#broadcast-to-two-ready-replicas).
     - [Jobs](docs/jobs.md) – Define, schedule, and run one-off jobs.
     - [OpenTelemetry](docs/opentelemetry.md) – Enable distributed tracing, metrics, and logs.
     - [Benchmarks](docs/benchmarking.md) – Measure sync/async, data, Files, Streams, Jobs and WebSocket throughput, CPU/RAM, latency and native-local scaling; export campaign tables offline.

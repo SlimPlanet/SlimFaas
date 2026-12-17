@@ -1,4 +1,5 @@
 import type { FunctionStatusDetailed, JobConfigurationStatus, NetworkActivityEvent } from '../types.ts';
+import { jobQueueName } from './topology.ts';
 
 // Synthetic opaque tokens for visual fixtures; production tokens are keyed on the server.
 export const fixtureIdentity = (index: number) => `id_${index.toString(16).padStart(64, '0')}`;
@@ -81,4 +82,88 @@ export function makeObservationFixture(replicas = 4, executions = 5) {
     MemoryBytes: (replicas * 128 + activeRuns * 256 + slimFaasNodes.length * 64) * 1048576,
     KnownPods: replicas + activeRuns + slimFaasNodes.length, UnknownPods: 0 };
   return { ...fixture, slimFaasNodes, requests };
+}
+
+/** One replica and one execution per workload, with independently addressable queue pairs. */
+export function makePyramidFixture(count = 15) {
+  const { functions: [fn], jobs: [job], slimFaasNodes } = makeFixtures(1, 1);
+  const digits = Math.max(2, String(count).length);
+  const number = (i: number) => String(i + 1).padStart(digits, '0');
+  const functions = Array.from({ length: count }, (_, i) => {
+    const Name = 'worker-' + number(i);
+    return { ...fn, Name, Pods: [{ ...fn.Pods![0], Name: Name + '-0', Identity: fixtureIdentity(i + 1) }] };
+  });
+  const jobs = Array.from({ length: count }, (_, i) => {
+    const Name = 'batch-' + number(i);
+    return { ...job, Name, RunningJobs: [{ ...job.RunningJobs[0], Name: Name + '-slimfaas-job-0' }] };
+  });
+  const queues = functions.map(({ Name }, i) => ({ Name, Length: i % 4 + 1 }));
+  const activity: NetworkActivityEvent[] = [];
+  for (let i = 0; i < count; i += 2) {
+    const base = { TimestampMs: Date.now(), NodeId: 'slimfaas-0', QueueName: null };
+    activity.push(
+      { ...base, Id: 'in-' + i, Type: 'request_in', Source: jobs[i].Name, SourcePod: jobs[i].RunningJobs[0].Name,
+        Target: 'slimfaas', TargetPod: null },
+      { ...base, Id: 'out-' + i, Type: 'request_out', Source: 'slimfaas', SourcePod: null,
+        Target: functions[i].Name, TargetPod: functions[i].Pods[0].Identity },
+    );
+  }
+  return { functions, jobs, queues, queuesWithActivity: new Set(queues.map(q => q.Name)), slimFaasNodes, slimFaasReplicas: 3, activity };
+}
+
+/** Spread each wave over both pyramids. The outgoing request follows its matching job call. */
+export function pyramidWave(fixture: ReturnType<typeof makePyramidFixture>, wave: number, calls = 4): NetworkActivityEvent[] {
+  const count = fixture.functions.length;
+  const events: NetworkActivityEvent[] = [];
+  const base = { TimestampMs: Date.now(), ReceivedAt: performance.now(), NodeId: 'slimfaas-0', QueueName: null };
+  const lanes = Math.min(calls, count);
+  for (let lane = 0; lane < lanes; lane++) {
+    const index = (wave * 7 + Math.floor(lane * count / lanes)) % count;
+    const job = fixture.jobs[index], fn = fixture.functions[count - 1 - index];
+    const id = `wave-${wave}-${lane}`;
+    events.push(
+      { ...base, Id: id, Type: 'request_in', Source: job.Name, SourcePod: job.RunningJobs[0].Name,
+        Target: 'slimfaas', TargetPod: null },
+      { ...base, Id: id + '-out', Type: 'request_out', CorrelationId: id, Source: 'slimfaas', SourcePod: null,
+        Target: fn.Name, TargetPod: fn.Pods[0].Identity },
+    );
+  }
+  return events;
+}
+
+export type PyramidMode = 'requests' | 'mixed' | 'queues';
+export const PYRAMID_INTERVAL = 350;
+
+/** Send to one queue on each side, then deliver to its own execution or replica.
+ * Five ticks leave time for even the slowest inbound animation to arrive. */
+export function pyramidFrame(fixture: ReturnType<typeof makePyramidFixture>, wave: number, mode: PyramidMode) {
+  const { functions, jobs, queues } = fixture;
+  const calls = mode === 'mixed' ? Math.min(2, Math.ceil(jobs.length / 25)) : 4;
+  const activity = mode === 'queues' ? [] : pyramidWave(fixture, wave, calls);
+  if (mode === 'requests' || !jobs.length) return { jobs, queues, activity };
+
+  const delay = 5;
+  // A different stride from the direct calls visits every queue at all three demo sizes.
+  const index = (tick: number) => tick * 11 % jobs.length;
+  const pending = new Array<number>(jobs.length).fill(0);
+  for (let tick = Math.max(0, wave - delay + 1); tick <= wave; tick++) pending[index(tick)]++;
+  const base = { TimestampMs: Date.now(), ReceivedAt: performance.now(), NodeId: 'slimfaas-0', Source: 'slimfaas', SourcePod: null };
+  const send = (tick: number, type: 'enqueue' | 'dequeue') => {
+    const job = jobs[index(tick)], fn = functions[index(tick)];
+    for (const [target, queue, pod] of [
+      [job.Name, jobQueueName(job.Name), job.RunningJobs[0].Name],
+      [fn.Name, fn.Name, fn.Pods[0].Identity],
+    ]) {
+      const element = `${queue}-${tick}`;
+      activity.push({ ...base, Id: `${type}-${element}`, ElementId: element, Type: type,
+        Target: target, QueueName: queue, TargetPod: type === 'dequeue' ? pod : null });
+    }
+  };
+  send(wave, 'enqueue');
+  if (wave >= delay) send(wave - delay, 'dequeue');
+  return {
+    activity,
+    jobs: jobs.map((job, i) => ({ ...job, QueueLength: pending[i] })),
+    queues: queues.map((queue, i) => ({ ...queue, Length: pending[i] })),
+  };
 }

@@ -2,6 +2,8 @@
 
 Open this directory as a collection, select Local, Kubernetes or Compose, then run **Tour** in order. Set up the matching demo first: https://slimfaas.dev/get-started. Follow the UI observations at https://slimfaas.dev/guided-tour.
 
+For Kubernetes, keep `kubectl -n slimfaas-demo port-forward svc/slimfaas-private 30021:5000` running for the whole **Tour**. To compare private and public access, also forward `svc/slimfaas-public 30024:5001` in a second terminal and run **Manual / 01** and **Manual / 19**. The private Service returns 200 and the public Service returns 403 for the same private path. For the pod-to-pod NetworkPolicy checks, run `bash demo/kubernetes-access-tour.sh "$(kubectl config current-context)" slimfaas-demo` from the repository root.
+
 ```bash
 bru run Tour -r --env Local
 ```

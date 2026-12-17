@@ -7,6 +7,8 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
+namespace FibonacciSample;
+
 internal static class TourEndpoints
 {
     internal static void MapTourEndpoints(this IEndpointRouteBuilder endpoints, string slimFaasBaseUrl)

@@ -369,5 +369,6 @@ wait "$sampler_pid" 2>/dev/null || true
 sampler_pid=""
 
 dotnet "$lab_dll" report --csv "$memory_csv" | tee "$run_dir/report.csv"
+echo "load_exit_code=$load_status" >>"$run_dir/manifest.txt"
 echo "Memory lab artifacts: $run_dir"
 exit "$load_status"

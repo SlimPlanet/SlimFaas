@@ -1,7 +1,7 @@
 import { access, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { load } from 'cheerio';
-import { DOCUMENTATION_CATALOG } from '../src/lib/documentation-catalog.ts';
+import { DOCUMENTATION_CATALOG, SITE_ORIGIN, markdownRoute } from '../src/lib/documentation-catalog.ts';
 
 const out = path.resolve('out');
 const ids = new Map<string, Set<string>>();
@@ -13,6 +13,20 @@ for (const entry of Object.values(DOCUMENTATION_CATALOG)) {
     if (new Set(headings).size !== headings.length) throw new Error(`Duplicate IDs on ${entry.route}`);
     ids.set(entry.route, new Set(headings));
     pages.set(entry.route, $);
+}
+// Every catalog page needs an address in both representations and in the agent index.
+const markdownIndex = await readFile(path.join(out, 'llms.txt'), 'utf8');
+for (const [route, $] of pages) {
+    const markdown = markdownRoute(route);
+    if (!markdownIndex.includes(`](${SITE_ORIGIN}${markdown})`)) throw new Error(`Missing index entry for ${route}`);
+    if ($('link[rel="alternate"][type="text/markdown"]').attr('href') !== markdown ||
+        !$('a[href="/llms.txt"]').length || !$('a').toArray().some(link => $(link).attr('href') === markdown)) {
+        throw new Error(`Missing Markdown discovery links on ${route}`);
+    }
+    const content = await readFile(path.join(out, markdown), 'utf8');
+    if (!content.includes(`(${SITE_ORIGIN}/llms.txt)`) || !/^# .+/m.test(content)) {
+        throw new Error(`Missing documentation or index link in ${markdown}`);
+    }
 }
 let checked = 0;
 for (const [route, $] of pages) {

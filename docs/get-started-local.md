@@ -38,7 +38,7 @@ For a native Windows demo, use **Git Bash** and select `win-x64`; you do not nee
 
 The bundled sample applications include their own .NET runtime. Standard OS libraries are still needed (including ICU, OpenSSL and the C/C++ runtime on Linux); a missing-library error identifies what to install. Linux release builds use Ubuntu 24.04. The installer does not install system packages or request administrator privileges.
 
-Keep ports `30020–30023`, `3262–3264` and `5000–5999` available. Stop other SlimFaas demos first because their ports overlap. Git, Docker and Kubernetes are not required.
+Keep ports `30020–30023`, `30031–30033`, `3262–3264` and `5000–5999` available. Stop other SlimFaas demos first because their ports overlap. Git, Docker and Kubernetes are not required.
 
 ### Download and validate
 
@@ -89,7 +89,7 @@ The bundle contains `runtime/`, `functions/fibonacci/`, `jobs/fibonacci-batch/`,
 
 ## Run from a Git clone
 
-Use this path to try a branch before it has a release, or to develop the dashboard and runtime together. Install **Git**, the **.NET 11 SDK** (`11.0.100` or a newer .NET 11 SDK, as selected by `global.json`), and **Node.js 26 or later with npm**. Keep ports `30020–30023`, `3262–3264` and `5000–5999` available.
+Use this path to try a branch before it has a release, or to develop the dashboard and runtime together. Install **Git**, the **.NET 11 SDK** (`11.0.101` or a newer .NET 11 SDK, as selected by `global.json`), and **Node.js 26 or later with npm**. Keep ports `30020–30023`, `30031–30033`, `3262–3264` and `5000–5999` available.
 
 On Windows, run `dotnet --version` and `node --version` in the Git Bash terminal used for the build. Older Node versions cannot run all dashboard and documentation checks. Install `jq` separately for the terminal tour; using the precompiled bundle does not require Node or the .NET SDK.
 
@@ -123,7 +123,7 @@ Open the dashboard and run the checks below. To test a different branch or new e
 
 ## Open the dashboard
 
-Open **http://127.0.0.1:30020/**. This is the shared entrypoint for the dashboard, application requests and WebSocket connections. Ports `30021–30023` belong to individual nodes.
+Open **http://127.0.0.1:30020/**. This is the shared entrypoint for the dashboard, application requests and WebSocket connections. The gateway accepts both HTTP/1.1 and cleartext HTTP/2 (h2c). Individual nodes listen on `30021–30023` for HTTP/1.1 and `30031–30033` for h2c.
 
 In another terminal:
 
@@ -135,6 +135,12 @@ curl -fsS "$BASE_URL/function/fibonacci1/hello/local"
 ```
 
 Expect `200 READY`, four functions in the JSON list, and `Hello local!`. Retry readiness while the cluster starts. In **Views → Overview**, find `fibonacci1` through `fibonacci4`. A successful synchronous request wakes its target and waits for readiness.
+
+SlimFaas calls all four Fibonacci functions over HTTP/2 by default, even when your client uses HTTP/1.1. With an HTTP/2-enabled curl, check for `HTTP/2 200` on the same entrypoint.
+
+```bash
+curl -i --http2-prior-knowledge "$BASE_URL/function/fibonacci1/hello/local"
+```
 
 The demo exposes the data APIs for local exploration and includes the `fibonacci` and `fibonacci5` job configurations. Local processes share the host network and have no container resource isolation.
 

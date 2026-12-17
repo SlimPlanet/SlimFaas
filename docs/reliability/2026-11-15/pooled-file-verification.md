@@ -24,7 +24,7 @@ These are finite microprobe observations, not an application throughput, p99,
 RSS or durable-copy cost verdict. Pool growth and scheduling are included in
 process allocation/CPU counters; all original rows and both enclosing references
 remain available in the [probe results](file-verification-probes.json).
-The [reproducible archive](file-verification-probes.tar.gz) contains exact project
+The [reproducible archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/file-verification-probes.tar.gz) contains exact project
 sources, commands, logs and results; its [index](file-verification-probes-index.json)
 records their hashes.
 
@@ -42,7 +42,7 @@ failure. Existing corrupted/truncated-body, copy-receipt, Range and persistence
 controls stay green. Full UI builds, analyzers and audits remain active; 41
 platform tests and the documentation build pass. Dependencies are unchanged.
 See the [exact tested source and results](pooled-file-verification-evidence.json)
-and [closed raw index](pooled-file-verification-index.json.gz).
+and [closed raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/pooled-file-verification-index.json.gz).
 
 New-source AOT publication, container fault controls and application comparisons
 are still required before attributing an application improvement. The

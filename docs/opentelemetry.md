@@ -19,6 +19,15 @@ replication, and node-local persistence-failure counter semantics.
 * **Minimal configuration** via `appsettings.json` or environment variables
 * **Production-ready** with configurable endpoints and service names
 
+### Try Jaeger with Docker Compose
+
+Run `docker compose up -d jaeger` from the repository root. The demo uses
+Jaeger 2 with OTLP enabled on ports 4317 (gRPC) and 4318 (HTTP).
+Use `http://localhost:4317` for a host process or `http://jaeger:4317`
+for SlimFaas on the Compose network. Open the [Jaeger UI](http://localhost:16686)
+to inspect traces. Scripts that list services should use `/api/v3/services`
+when upgrading from Jaeger 1.
+
 ---
 
 ## 📖 Configuration Parameters
@@ -157,6 +166,41 @@ Open **Views → Scaling** to inspect real trigger values, source health, policy
 
 Playground previews emit no production scaling telemetry and do not extend real decision histories. Their results and capture time are returned directly to the browser. The bounded live journal is for recent troubleshooting rather than persistent audit storage; use your existing metrics/logs pipeline for longer retention. See [Scaling diagnostics and playground](user-interface.md#scaling-diagnostics-and-playground).
 
+
+## Application HTTP metrics
+
+Scrape `/metrics` for the two Prometheus series below. Both use `direction` (`incoming` or `outgoing`) and `protocol` (for example `HTTP/1.1` or `HTTP/2`). They exclude Raft and omit function names and pod IPs.
+
+- `slimfaas_application_http_requests_total` counts incoming requests and upstream responses at header arrival, using the observed version. Incoming requests include probes and metric scrapes. Failed negotiation has no upstream response.
+- `slimfaas_application_http_connections` counts open connections, including idle pooled sockets. Several simultaneous HTTP/2 streams may share one socket.
+
+## SlimData HTTP metrics
+
+`slimfaas_slimdata_http_requests_total` counts incoming requests on the private peer port by `operation` and negotiated `protocol`. Operations are `batch`, `files`, `protocol`, `raft` and `membership`. These counts include rejected requests. During normal operation, batches, file transfers and protocol checks prefer HTTP/2. Raft messages and membership announcements use HTTP/1.1.
+
+To check the negotiated protocols across the cluster, use the following PromQL query.
+
+```promql
+sum by (operation, protocol) (rate(slimfaas_slimdata_http_requests_total[5m]))
+```
+
+## Durable Stream delivery
+
+The `SlimFaas.Streams` activity source records Stream operations. Delivery spans
+include `messaging.destination.name`, `messaging.message.id` and `slimfaas.stream.*`
+attributes for mode, event, attempt, replica, target count, removals and outcome
+when available. The meter of the same name exports the following instruments.
+
+| Instrument | Meaning |
+| --- | --- |
+| `slimfaas.stream.events` | Operations by `mode` and `event`, including delivery, redelivery, callback wait, target ACK and function ACK |
+| `slimfaas.stream.targets` | Target count sampled at each reservation |
+| `slimfaas.stream.targets.removed` | Targets removed after disappearance |
+
+A `stream_target_ack` records progress toward a function ACK. Use `stream_ack`
+for the committed function outcome. Message and replica identities stay out of
+metric labels. Inspect [retained deliveries](streams.md#observe-without-consuming)
+for the current durable state.
 
 ## SlimData Raft progress
 

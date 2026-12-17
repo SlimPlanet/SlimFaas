@@ -212,6 +212,62 @@ experiments, SDKs, platforms and measurement windows are not pooled. Missing
 repetitions, unsupported legacy shapes and failed executions remain visible.
 Review these artifacts before explicitly adding measured rows to this page.
 
+## Benchmark and evidence retention
+
+Keep the reviewed report, verdicts, failed attempts, source and binary hashes,
+parameters and links to retained evidence with the publication. Store new raw
+archives, request journals and database state under `artifacts/`. Git ignores
+common raw formats under `docs/benchmark-results/` and `docs/reliability/` as
+a precaution. Removing a Git LFS pointer
+[does not reclaim hosted storage](https://docs.github.com/en/repositories/working-with-files/managing-large-files/removing-files-from-git-large-file-storage).
+
+Historical reports link to the original [benchmark archives](https://github.com/SlimPlanet/SlimFaas/tree/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/benchmark-results)
+and [reliability evidence](https://github.com/SlimPlanet/SlimFaas/tree/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability)
+at commit `a57ae96c`. Resolve filenames and hashes in the original JSON manifests
+against that snapshot. Use **Download raw file** on GitHub or extract one archive
+from a clone containing that commit.
+
+```bash
+mkdir -p artifacts
+git show a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4:docs/benchmark-results/pr504-windows-evidence.zip > artifacts/pr504-windows-evidence.zip
+shasum -a 256 artifacts/pr504-windows-evidence.zip
+```
+
+| GitHub Actions artifact | Retention |
+|---|---:|
+| Coverage inputs and browser diagnostics | 7 days |
+| Native local diagnostics and quick reliability runs | 14 days |
+| Linux and Windows endurance runs | 30 days |
+
+Download and verify any [reliability evidence](slimdata-reliability.md#evidence-to-retain)
+needed for publication, investigation or replay before the CI artifact expires.
+Keep an independent copy of the raw data and its SHA-256 if a report relies on it.
+
+The SlimFaas benchmark skill runs local cleanup after every campaign once the
+host is idle and the evidence has been verified. To run it independently, preview
+the exact paths and byte count from the repository root. The default minimum age is 30 days. Change
+`--days` in both commands to use a different positive number of days.
+
+```bash
+python3 .bin/prune-benchmarks.py --days 30
+# Only after reviewing the preview and preserving required evidence
+python3 .bin/prune-benchmarks.py --days 30 --apply
+```
+
+Only successful, timestamped runs in these default directories are eligible.
+
+| Directory under `artifacts/` | Files eligible for cleanup |
+|---|---|
+| `slimfaas-local-benchmark/` | HTTP latency sample CSVs (plain or gzip) and the local runtime log |
+| `memory-lab/` | Operation CSV, data stream capture and workload logs after a recorded successful exit |
+| `slimdata-benchmark/` | The same MemoryLab files after a successful run matrix and passing comparison |
+
+Place an empty `.keep` file in a run directory to protect it. The tool skips
+recently modified runs, tracked files, links, locks, incomplete reports and
+failures. Older standalone MemoryLab runs without an exit code stay intact.
+It preserves manifests, JSON results, summaries, comparisons, WALs, snapshots
+and custom output directories. It never cleans Git LFS or CI storage.
+
 ## Offload, WAL and queue optimization candidates
 
 Use **1 MiB (1,048,576 bytes)** as the general async body offload threshold.
@@ -330,6 +386,39 @@ passes all four enclosing-reference comparisons for the bounded two-copy
 200 × 1 MiB/C16 case. This diagnostic result does not replace the full timed
 HTTP/MemoryLab matrices or earlier policy-cost failures.
 
+## Compare HTTP/1.1 and HTTP/2 connections
+
+Run the following commands from the repository root with .NET 11. Use a separate terminal for each long-running process. Build once before timing.
+
+```bash
+dotnet publish src/SlimFaas -c Release -o artifacts/transport/native
+dotnet build benchmarks/SlimFaas.Benchmarks -c Release -p:SkipClientAppBuild=true
+```
+
+In the first terminal, start the existing local benchmark cluster. Its manifest also starts the target. The environment variable sets the target protocol and an explicit `target --http-version` takes precedence.
+
+```bash
+SLIMFAAS_BENCHMARK_HTTP_VERSION=2 artifacts/transport/native/SlimFaas local up -f benchmarks/slimfaas.local.benchmark.yaml
+```
+
+In a second terminal, run the measurement. The default `Auto` transport detects h2c on the target without a function override. The driver checks the protocol on both hops.
+
+```bash
+version=2
+base=3103
+run=B1
+dotnet benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dll run \
+  --profile transport --http-version "$version" --delay-ms 10 \
+  --slimfaas-url "http://127.0.0.1:${base}1" --direct-url http://127.0.0.1:31080 \
+  --node-urls "http://127.0.0.1:${base}1,http://127.0.0.1:${base}2,http://127.0.0.1:${base}3" \
+  --payload-bytes 4096 --concurrency 16 --warmup 2 --duration 5 --repetitions 1 \
+  --output "artifacts/transport/$run"
+```
+
+For HTTP/1.1, stop the cluster and restart it with `SLIMFAAS_BENCHMARK_HTTP_VERSION=1.1` to exercise automatic fallback. Set `version=1.1`, `base=3102` and a fresh run name. For a comparison run HTTP/1.1, HTTP/2, HTTP/2 and HTTP/1.1 in order with fresh processes and output directories. Keep other traffic off the cluster.
+
+`summary.md` reports successful requests per second, p50 and p99 latency, runtime CPU milliseconds per success, sampled peak aggregate working set, peak open upstream sockets for the selected protocol and failures. `transport.json` retains per-node samples and process start times. Measurements include idle pooled sockets and background cluster work. The monitor samples the runtime at the boundaries and every 500 ms during load. Warmup is excluded. The target delay creates overlap between requests. This short test does not characterize sustained SSE memory use or production capacity.
+
 ## Run the benchmark
 
 One managed driver, `benchmarks/SlimFaas.Benchmarks`, provides `micro`, `target`,
@@ -436,7 +525,7 @@ cluster with `slimfaas local`, runs the matrix, and shuts down every managed
 process. Docker and Kubernetes are not required.
 
 It requires the repository's .NET 11 SDK plus Bash and `curl`. Ports 31020-31023,
-3162-3164, 31080, and the 32000-32015 process pool must be free.
+31031-31033, 3162-3164, 31080, and the 32000-32015 process pool must be free.
 
 Results are written below
 `artifacts/slimfaas-local-benchmark/<profile>-<UTC timestamp>/`:
@@ -785,7 +874,7 @@ all correctness failures determine that profile's verdict. Use the default
 
 ### Warm synchronous overhead
 
-The benchmark target is one minimal HTTP/1.1 server. The driver calls that exact
+The standard benchmark target is one minimal HTTP/1.1 server. The driver calls that exact
 process in two ways:
 
 1. directly at `http://127.0.0.1:31080/echo`;

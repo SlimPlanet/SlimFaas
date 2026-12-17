@@ -289,7 +289,7 @@ public sealed class LocalProcessManager : IAsyncDisposable
             runtime.Terminal = true;
             if (process is not null)
             {
-                await process.StopAsync(null, TimeSpan.FromSeconds(5));
+                await process.StopAsync(null, TimeSpan.FromSeconds(5), CancellationToken.None);
                 await process.DisposeAsync();
             }
 

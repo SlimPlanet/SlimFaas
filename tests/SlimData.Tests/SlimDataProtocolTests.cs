@@ -114,6 +114,7 @@ public sealed partial class SlimDataProtocolTests
     [InlineData(HttpStatusCode.OK, "SLDC/0", "SLDC/0", false)]
     [InlineData(HttpStatusCode.OK, "SLDC/2", null, false)]
     [InlineData(HttpStatusCode.OK, "SLDC/2", "SLDC/2", false)]
+    [InlineData(HttpStatusCode.OK, "SLDC/6", "SLDC/6", false)]
     [InlineData(HttpStatusCode.OK, SlimDataCommandProtocol.Current, SlimDataCommandProtocol.Current, true)]
     public async Task Protocol_probe_requires_a_successful_endpoint_body_and_header(
         HttpStatusCode status,
@@ -296,7 +297,8 @@ public sealed partial class SlimDataProtocolTests
         var member = new Mock<IRaftClusterMember>(MockBehavior.Strict);
         member.SetupGet(x => x.EndPoint).Returns(new UriEndPoint(new Uri("http://localhost:3263/")));
         var cluster = new Mock<IRaftHttpCluster>(MockBehavior.Strict);
-        cluster.SetupGet(x => x.LeadershipToken).Returns(CancellationToken.None);
+        var leadershipToken = CancellationToken.None;
+        cluster.Setup(x => x.GetLeadershipTicket(out leadershipToken)).Returns(new LeadershipTicket(1, 2));
         cluster.SetupGet(x => x.LocalMemberAddress).Returns(new Uri("http://localhost:3262/"));
         cluster.As<IRaftCluster>()
             .SetupGet(x => x.Members)
@@ -322,7 +324,8 @@ public sealed partial class SlimDataProtocolTests
         var member = new Mock<IRaftClusterMember>(MockBehavior.Strict);
         member.SetupGet(x => x.EndPoint).Returns(new UriEndPoint(new Uri("http://localhost:3263/")));
         var cluster = new Mock<IRaftHttpCluster>(MockBehavior.Strict);
-        cluster.SetupGet(x => x.LeadershipToken).Returns(CancellationToken.None);
+        var leadershipToken = CancellationToken.None;
+        cluster.Setup(x => x.GetLeadershipTicket(out leadershipToken)).Returns(new LeadershipTicket(1, 2));
         cluster.As<IRaftCluster>()
             .SetupGet(x => x.Members)
             .Returns([member.Object]);

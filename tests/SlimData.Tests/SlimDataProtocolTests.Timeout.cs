@@ -54,7 +54,8 @@ public sealed partial class SlimDataProtocolTests
         var healthy = new Mock<IRaftClusterMember>(MockBehavior.Strict);
         healthy.SetupGet(member => member.EndPoint).Returns(new UriEndPoint(new Uri("http://localhost:3264/")));
         var cluster = new Mock<IRaftHttpCluster>(MockBehavior.Strict);
-        cluster.SetupGet(value => value.LeadershipToken).Returns(CancellationToken.None);
+        var leadershipToken = CancellationToken.None;
+        cluster.Setup(x => x.GetLeadershipTicket(out leadershipToken)).Returns(new LeadershipTicket(1, 2));
         cluster.SetupGet(value => value.LocalMemberAddress).Returns(new Uri("http://localhost:3262/"));
         cluster.As<IRaftCluster>().SetupGet(value => value.Members).Returns([missing.Object, healthy.Object]);
         var compatibility = new SlimDataProtocolCompatibility(NullLogger<SlimDataProtocolCompatibility>.Instance);

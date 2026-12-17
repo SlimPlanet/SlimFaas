@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -23,7 +22,7 @@ internal class NeverReadyReplicasService : IReplicasService
     private readonly DeploymentInformation _function;
     private readonly DeploymentsInformations _deployments;
 
-    public NeverReadyReplicasService(int httpTimeoutTenthsSeconds = 2)
+    public NeverReadyReplicasService(int httpTimeoutSeconds)
     {
         _function = new DeploymentInformation(
             Replicas: 1,
@@ -34,7 +33,7 @@ internal class NeverReadyReplicasService : IReplicasService
                 DefaultSync = new SlimFaasSyncConfiguration
                 {
                     // HttpTimeout est en secondes
-                    HttpTimeout = httpTimeoutTenthsSeconds
+                    HttpTimeout = httpTimeoutSeconds
                 }
             },
             Pods: new List<PodInformation>
@@ -123,14 +122,15 @@ internal class SendClientGatewayTimeout : ISendClient
         => Task.FromResult(new HttpResponseMessage(HttpStatusCode.GatewayTimeout));
 }
 
-// === TEST 1 : Timeout ~2s quand aucun pod ne devient prêt ===
 public class TimeoutReadyEndpointTests
 {
-    [Fact]
-    public async Task Sync_TimesOut_When_No_Pod_Ready_After_2s()
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    public async Task Sync_waits_for_the_configured_timeout_when_no_pod_is_ready(int timeoutSeconds)
     {
-        // HttpTimeout = 2 -> 2 secondes de timeout
-        var replicas = new NeverReadyReplicasService(httpTimeoutTenthsSeconds: 2);
+        var clock = new ReadinessClock();
+        var replicas = new NeverReadyReplicasService(timeoutSeconds);
         var sendClient = new SendClientGatewayTimeout();
 
         var wakeUpFunctionMock = new Mock<IWakeUpFunction>();
@@ -145,6 +145,7 @@ public class TimeoutReadyEndpointTests
                     .UseTestServer()
                     .ConfigureServices(s =>
                     {
+                        s.AddSingleton<TimeProvider>(clock);
                         s.AddSingleton<HistoryHttpMemoryService, HistoryHttpMemoryService>();
                         s.AddSingleton<ISendClient>(sendClient);
                         s.AddSingleton<ISlimFaasQueue, MemorySlimFaasQueue>();
@@ -169,15 +170,25 @@ public class TimeoutReadyEndpointTests
             })
             .StartAsync();
 
-        var client = host.GetTestClient();
-
-        var sw = Stopwatch.StartNew();
-        HttpResponseMessage response = await client.GetAsync("http://localhost:5000/function/fibonacci/compute");
-        sw.Stop();
+        using var client = host.GetTestClient();
+        using HttpResponseMessage response = await client.GetAsync("http://localhost:5000/function/fibonacci/compute");
 
         Assert.Equal(HttpStatusCode.GatewayTimeout, response.StatusCode);
-        // marge de tolérance CI : 1.7s à 4s
-        Assert.InRange(sw.Elapsed, TimeSpan.FromMilliseconds(1700), TimeSpan.FromMilliseconds(4000));
+        Assert.Equal(TimeSpan.FromSeconds(timeoutSeconds), clock.GetElapsedTime(0));
+    }
+
+    private sealed class ReadinessClock : TimeProvider
+    {
+        private long _timestamp;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref _timestamp);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            // Advance by the requested polling delay and schedule its callback immediately.
+            Interlocked.Add(ref _timestamp, dueTime.Ticks);
+            return base.CreateTimer(callback, state, TimeSpan.Zero, period);
+        }
     }
 }
 

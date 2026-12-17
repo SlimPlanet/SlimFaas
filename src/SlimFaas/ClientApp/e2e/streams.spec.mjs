@@ -1,5 +1,6 @@
 import { test, expect, startCoverage, saveCoverage } from './coverage.mjs';
 import { randomUUID } from 'node:crypto';
+import { observeCanvas } from './canvas-observer.mjs';
 import { startNative } from './native.mjs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -214,5 +215,166 @@ test('Streams retain history, deliver independently, render inert bodies, and re
   } finally {
     for (const socket of sockets) socket.close();
     await saveCoverage(page); await page.close(); await cluster.close();
+  }
+});
+
+test('Broadcast targets ready HTTP instances and peer WebSockets, retries and retires lost targets', async ({ page, request }, info) => {
+  const cluster = await startNative(info.outputPath('broadcast-runtime.log'), 'streams');
+  const sockets = [];
+  const name = 'worker-' + randomUUID();
+  const configuration = {
+    defaultVisibility: 'Public', numberParallelRequest: 3, numberParallelRequestPerPod: 1,
+    configuration: JSON.stringify({ DefaultAsync: { HttpTimeout: 45, TimeoutRetries: [1, 1], HttpStatusRetries: [503] } }),
+    subscribeStreams: ['BroadcastAny', 'BroadcastAll'].map(deliveryMode => ({
+      name: deliveryMode, deliveryMode, visibility: 'Public',
+    })),
+  };
+  const connect = async url => {
+    const client = await openStreamSocket(url, name, configuration, sockets);
+    expect(client.registration.success).toBe(true);
+    expect(client.registration.capabilities).toContain('streams-broadcast-v1');
+    return client;
+  };
+  const publish = async stream => {
+    const params = { data: { iterations: 1 }, headers: { 'SlimFaas-Idempotency-Key': randomUUID() } };
+    const path = '/publish-stream/' + stream + '/compute';
+    const response = await request.post(cluster.url + path, params);
+    expect(response.status()).toBe(202);
+    const id = (await response.json()).MessageId;
+    const duplicate = await request.post(cluster.peerUrl + path, params);
+    expect((await duplicate.json()).MessageId).toBe(id);
+    return id;
+  };
+  const rows = async (stream, id) => {
+    const response = await request.get(cluster.peerUrl + '/data/streams/' + stream + '/messages/' + id + '/deliveries');
+    return response.ok() ? (await response.json()).Items : [];
+  };
+  const receive = async (client, id, attempt = 1) => {
+    const read = () => client.messages.find(m => m.type === 2 && m.payload.messageId === id && m.payload.tryNumber === attempt);
+    await expect.poll(read).toBeTruthy();
+    return read().payload;
+  };
+  const reply = (client, delivery, statusCode) => client.socket.send(JSON.stringify({
+    type: 3, payload: { elementId: delivery.elementId, statusCode },
+  }));
+  try {
+    await page.addInitScript(observeCanvas);
+    await page.goto(cluster.url + '/#/live/traffic');
+    await expect.poll(() => page.evaluate(() => window.__traffic.state?.Functions?.find(f => f.Name === 'fibonacci4')?.NumberReady)).toBe(2);
+    // Replica readiness can precede subscription reconciliation. A new subscription starts at the tail.
+    await expect.poll(async () => {
+      const result = await request.get(cluster.peerUrl + '/data/streams/replicas/functions/fibonacci4');
+      if (result.status() === 404) return false;
+      expect(result.status()).toBe(200);
+      const subscription = await result.json();
+      return subscription.Active && subscription.DeliveryMode === 'BroadcastAll';
+    }).toBe(true);
+    const http = await publish('replicas');
+    await expect.poll(async () => (await rows('replicas', http)).filter(t => t.State === 'Acknowledged').length).toBe(2);
+    await page.goto(cluster.url + '/#/streams/replicas/messages/' + http);
+    const details = page.getByRole('region', { name: 'Delivery details' });
+    await expect(details.getByText('BroadcastAll')).toHaveCount(2);
+    await details.focus();
+    await expect(details).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+    const a = await connect(cluster.url);
+    const b = await connect(cluster.peerUrl);
+    const any = await publish('BroadcastAny');
+    const [first, second] = await Promise.all([receive(a, any), receive(b, any)]);
+    expect(first.elementId).not.toBe(second.elementId);
+    expect(first.deliveryMode).toBe('BroadcastAny');
+    reply(a, first, 404);
+    reply(b, second, 404);
+    const [retryA, retryB] = await Promise.all([receive(a, any, 2), receive(b, any, 2)]);
+    reply(a, retryA, 202);
+    reply(b, retryB, 202);
+    await expect.poll(async () => (await rows('BroadcastAny', any)).filter(t => t.State === 'WaitingForCallback').length).toBe(2);
+    reply(a, retryA, 200);
+    reply(b, retryB, 200);
+    await expect.poll(async () => (await rows('BroadcastAny', any)).filter(t => t.Outcome === 'Acknowledged').length).toBe(2);
+    const all = await publish('BroadcastAll');
+    const [left, right] = await Promise.all([receive(a, all), receive(b, all)]);
+    reply(a, left, 200);
+    reply(b, right, 202);
+    await expect.poll(async () => (await rows('BroadcastAll', all)).map(t => t.State).sort()).toEqual(['Acknowledged', 'WaitingForCallback']);
+    const newcomer = await connect(cluster.peerUrl);
+    b.socket.close();
+    await expect.poll(async () => (await rows('BroadcastAll', all)).filter(t => t.Outcome === 'Acknowledged').map(t => t.State).sort())
+      .toEqual(['Acknowledged', 'Removed']);
+    expect(newcomer.messages.filter(m => m.type === 2)).toHaveLength(0);
+  } finally {
+    for (const socket of sockets) socket.close();
+    await cluster.close();
+  }
+});
+
+test('Partial agent output separates producer retries from consumer retries and rejects stale writes', async ({ request }, info) => {
+  const cluster = await startNative(info.outputPath('agent-runtime.log'), 'streams');
+  const sockets = [];
+  const agent = 'agent-' + randomUUID();
+  const worker = 'owner-' + randomUUID();
+  const config = {
+    defaultVisibility: 'Public', numberParallelRequest: 1, numberParallelRequestPerPod: 1,
+    configuration: JSON.stringify({ DefaultAsync: { HttpTimeout: 45, TimeoutRetries: [2, 2], HttpStatusRetries: [503] } }),
+  };
+  const subscriber = { ...config, subscribeStreams: [{ name: 'answers', visibility: 'Public', deliveryMode: 'BroadcastAny' }] };
+  const next = async (client, match) => {
+    const read = () => client.messages.find(m => m.type === 2 && match(m.payload))?.payload;
+    await expect.poll(read).toBeTruthy();
+    return read();
+  };
+  const finish = (client, payload, statusCode) => client.socket.send(JSON.stringify({
+    type: 3, payload: { elementId: payload.elementId, statusCode },
+  }));
+  const chunk = (attempt, text, key = 'chunk-1') => request.post(cluster.peerUrl + '/publish-stream/answers/chunk', {
+    data: { index: 1, text },
+    headers: { 'SlimFaas-Idempotency-Key': key, 'SlimFaas-Producer-Token': attempt.headers['SlimFaas-Producer-Token'][0] },
+  });
+  try {
+    const producer = await openStreamSocket(cluster.url, agent, config, sockets);
+    const old = await openStreamSocket(cluster.peerUrl, worker, subscriber, sockets);
+    expect(producer.registration.success && old.registration.success).toBe(true);
+    const queued = await request.post(cluster.url + '/async-function/' + agent + '/answer', { data: { prompt: 'hello' } });
+    expect(queued.status()).toBe(202);
+    const initial = await next(producer, m => m.tryNumber === 0);
+    const accepted = await chunk(initial, 'Hello');
+    expect(accepted.status()).toBe(202);
+    const id = (await accepted.json()).MessageId;
+    const delivery = await next(old, m => m.messageId === id);
+    expect(delivery.headers['SlimFaas-Producer-Execution-Id']).toEqual([initial.elementId]);
+    expect(delivery.headers['SlimFaas-Producer-Token']).toBeUndefined();
+    finish(old, delivery, 404);
+    await expect.poll(async () => (await (await request.get(cluster.url + '/data/streams/answers/functions/' + worker)).json()).RetryScheduledCount).toBe(1);
+    old.socket.close();
+    const owner = await openStreamSocket(cluster.url, worker, subscriber, sockets);
+    expect(owner.registration.success).toBe(true);
+    const retry = await next(owner, m => m.messageId === id);
+    expect(retry.elementId).not.toBe(delivery.elementId);
+    expect(retry.tryNumber).toBe(2);
+    expect(retry.headers['SlimFaas-Producer-Try-Number']).toEqual(['0']);
+    finish(owner, retry, 202);
+    finish(producer, initial, 503);
+    const current = await next(producer, m => m.tryNumber === 1);
+    expect(current.elementId).toBe(initial.elementId);
+    const replay = await chunk(initial, 'Hello');
+    expect(replay.status()).toBe(202);
+    expect((await replay.json()).MessageId).toBe(id);
+    expect((await chunk(initial, 'late', 'chunk-2')).status()).toBe(409);
+    const replacement = await chunk(current, 'Bonjour');
+    expect(replacement.status()).toBe(202);
+    const newId = (await replacement.json()).MessageId;
+    expect(newId).not.toBe(id);
+    finish(owner, retry, 200);
+    const received = await next(owner, m => m.messageId === newId);
+    expect(received.headers['SlimFaas-Producer-Try-Number']).toEqual(['1']);
+    expect(received.tryNumber).toBe(1);
+    finish(owner, received, 200);
+    finish(producer, current, 200);
+    await expect.poll(async () => (await (await request.get(cluster.url + '/data/streams/answers/functions/' + worker)).json()).Lag).toBe(0);
+  } finally {
+    for (const socket of sockets) socket.close();
+    await cluster.close();
   }
 });

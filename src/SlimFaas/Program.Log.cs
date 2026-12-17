@@ -1,6 +1,12 @@
 // LogTool: [LoggerMessage] definitions for Program.cs (#358, phase 3).
+
+namespace SlimFaas;
+
 internal static partial class ProgramLog
 {
+    [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Warning, Message = "SlimFaas:AllowUnsecureSsl is enabled. HTTPS connections to functions and internal SlimFaas services accept untrusted certificates.")]
+    internal static partial void LogInternalTlsVerificationDisabled(this global::Microsoft.Extensions.Logging.ILogger logger);
+
     [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Information, Message = "SlimData command protocol {Protocol}, assembly {AssemblyVersion}")]
     internal static partial void LogSlimDataCommandProtocolAssembly(this global::Microsoft.Extensions.Logging.ILogger logger, string protocol, string assemblyVersion);
 
@@ -46,8 +52,6 @@ internal static partial class ProgramLog
     [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Information, Message = "SlimData configuration: {Key}={Value}")]
     internal static partial void LogSlimDataConfiguration(this global::Microsoft.Extensions.Logging.ILogger logger, string key, string @value);
 
-    [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Warning, Message = "No Slimfaas ports")]
-    internal static partial void LogNoSlimfaasPorts(this global::Microsoft.Extensions.Logging.ILogger logger);
 
     [global::Microsoft.Extensions.Logging.LoggerMessage(Level = global::Microsoft.Extensions.Logging.LogLevel.Information, Message = "Initializing Slimfaas ports")]
     internal static partial void LogInitializingSlimfaasPorts(this global::Microsoft.Extensions.Logging.ILogger logger);

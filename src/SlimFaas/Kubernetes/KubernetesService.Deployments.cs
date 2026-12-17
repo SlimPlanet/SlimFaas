@@ -13,6 +13,7 @@ public partial class KubernetesService
     {
         try
         {
+            long observedAt = DateTime.UtcNow.Ticks;
             k8s.Kubernetes client = _client;
             IList<DeploymentInformation>? deploymentInformationList = new List<DeploymentInformation>();
 
@@ -44,7 +45,11 @@ public partial class KubernetesService
 
             return new DeploymentsInformations(deploymentInformationList,
                 slimFaasDeploymentInformation ?? new SlimFaasDeploymentInformation(1, new List<PodInformation>()),
-                podInformations);
+                podInformations)
+            {
+                ObservedAtTicks = observedAt,
+                PresentReplicaIds = actualPods.Items.Select(p => p.Metadata?.Uid).OfType<string>().ToHashSet(StringComparer.Ordinal)
+            };
         }
         catch (HttpOperationException e)
         {

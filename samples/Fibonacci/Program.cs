@@ -1,12 +1,21 @@
+using FibonacciSample;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Primitives;
 using Prometheus;
 
 WebApplicationBuilder builder = WebApplication.CreateSlimBuilder(args);
+// The Kubernetes demo reserves one internal port for HTTP/2 and keeps HTTP/1.1 probes.
+if (builder.Configuration.GetValue<int?>("Fibonacci:H2cPort") is int h2cPort)
+{
+    builder.WebHost.ConfigureKestrel(options => options.ConfigureEndpointDefaults(endpoint =>
+        endpoint.Protocols = endpoint.IPEndPoint?.Port == h2cPort ? HttpProtocols.Http2 : HttpProtocols.Http1));
+}
+
 IServiceCollection serviceCollection = builder.Services;
 string slimFaasBaseUrl = (
     builder.Configuration["SlimFaas:BaseUrl"] ??
@@ -314,39 +323,6 @@ app.MapPost("/computeWithCallback", async (
 
 
 app.Run();
-
-internal sealed class RequestCounter
-{
-    private int _inProgress;
-    private int _completed;
-
-    public void Begin() => Interlocked.Increment(ref _inProgress);
-
-    public void End()
-    {
-        Interlocked.Decrement(ref _inProgress);
-        Interlocked.Increment(ref _completed);
-    }
-
-    public int  InProgress => _inProgress;
-    public int  Completed  => _completed;
-    public string State    => _inProgress > 0 ? "processing" : "idle";
-}
-
-internal sealed class Fibonacci
-{
-    [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static",
-        Justification = "Resolved from the DI container as an instance service by the endpoints.")]
-    public long Run(int i)
-    {
-        if (i <= 2)
-        {
-            return 1;
-        }
-
-        return Run(i - 1) + Run(i - 2);
-    }
-}
 
 public record FibonacciInput {
     public int Input { get; set; }

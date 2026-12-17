@@ -93,10 +93,10 @@ See [earlier cost findings](persisted-copy-validation-511.md),
 recorded. No merge, final non-regression acceptance or LTS certification follows.
 
 [Evidence and hashes](admission-root-evidence.json), the
-[closed raw index](admission-root-application-index-03.json.gz) (500 local files,
-six retained VM roots), [per-ID journals](admission-root-per-id-ledgers-03.json.gz)
+[closed raw index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/admission-root-application-index-03.json.gz) (500 local files,
+six retained VM roots), [per-ID journals](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/admission-root-per-id-ledgers-03.json.gz)
 (1,510 rows from 25 originals) and the
-[frozen reproducer](admission-root-reproducer.tar.gz) retain both failures and
+[frozen reproducer](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-15/admission-root-reproducer.tar.gz) retain both failures and
 passing controls. The reproducer starts from `f13e8a60`, copies the exact test
 sources, runs the fifteen failing-before cases, applies the product-only patch
 and reruns them. Its README records the commands and safe fresh-root requirement.

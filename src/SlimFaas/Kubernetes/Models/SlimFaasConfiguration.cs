@@ -4,6 +4,7 @@ namespace SlimFaas.Kubernetes;
 
 public record SlimFaasConfiguration
 {
+    public FunctionHttpTransport HttpTransport { get; init; } = FunctionHttpTransport.Default;
     public SlimFaasSyncConfiguration DefaultSync { get; init; } = new();
     public SlimFaasDefaultConfiguration DefaultAsync { get; init; } = new();
     public SlimFaasDefaultConfiguration DefaultPublish { get; init; } = new();
@@ -11,11 +12,13 @@ public record SlimFaasConfiguration
 
 public record SlimFaasSyncConfiguration
 {
+    internal FunctionHttpTransport Transport { get; init; } = FunctionHttpTransport.Default;
     public int HttpTimeout { get; init; } = 120;
 }
 
 public record SlimFaasDefaultConfiguration
 {
+    internal FunctionHttpTransport Transport { get; init; } = FunctionHttpTransport.Default;
     public int HttpTimeout { get; init; } = 120;
     public List<int> TimeoutRetries { get; init; } = [2, 4, 8];
     public List<int> HttpStatusRetries { get; init; } = [500, 502, 503, 504];

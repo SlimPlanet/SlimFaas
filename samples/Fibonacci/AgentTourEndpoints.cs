@@ -1,4 +1,7 @@
 // Small, opt-in consumers used by the Live Stream recording.
+
+namespace FibonacciSample;
+
 internal static class AgentTourEndpoints
 {
     internal static void MapAgentTour(this WebApplication app, string? role)

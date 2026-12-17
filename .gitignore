@@ -57,6 +57,30 @@ dlldata.c
 # Benchmark Results
 BenchmarkDotNet.Artifacts/
 
+# Keep new raw evidence in artifacts/. Existing published archives stay tracked.
+/docs/benchmark-results/**/*.zip
+/docs/benchmark-results/**/*.gz
+/docs/benchmark-results/**/*.tgz
+/docs/benchmark-results/**/*.tar
+/docs/benchmark-results/**/*.tar.xz
+/docs/benchmark-results/**/*.zst
+/docs/benchmark-results/**/*.jsonl
+/docs/benchmark-results/**/latency-samples.csv
+/docs/benchmark-results/**/operations.csv
+/docs/benchmark-results/**/state/
+/docs/benchmark-results/**/receipts/
+/docs/reliability/**/*.zip
+/docs/reliability/**/*.gz
+/docs/reliability/**/*.tgz
+/docs/reliability/**/*.tar
+/docs/reliability/**/*.tar.xz
+/docs/reliability/**/*.zst
+/docs/reliability/**/*.jsonl
+/docs/reliability/**/latency-samples.csv
+/docs/reliability/**/operations.csv
+/docs/reliability/**/state/
+/docs/reliability/**/receipts/
+
 # .NET
 project.lock.json
 project.fragment.lock.json

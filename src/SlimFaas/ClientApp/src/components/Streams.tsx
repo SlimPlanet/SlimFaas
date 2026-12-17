@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MouseEventHandler } from 'react';
 import { isPage, PREVIEW_BYTES, readDeadLetterPreview } from '../lib/deadLetters';
-import { isStreamFunction, isStreamMessage, isStreamSummary, newerStreamObservation, reconcileStreamCatalog, streamLink, streamPath, streamRequest,
+import { isStreamDelivery, type StreamDelivery, isStreamFunction, isStreamMessage, isStreamSummary, newerStreamObservation, reconcileStreamCatalog, streamLink, streamPath, streamRequest,
   type StreamFunction, type StreamMessage, type StreamPage, type StreamSummary } from '../lib/streams';
 
 function parseRoute(route: string) {
@@ -23,6 +23,7 @@ export default function Streams({ route, revision, stale, onNavigate }: { route:
   const [functions, setFunctions] = useState<StreamPage<StreamFunction> | null>(null);
   const [messages, setMessages] = useState<StreamPage<StreamMessage> | null>(null);
   const [functionDetail, setFunctionDetail] = useState<StreamFunction | null>(null);
+  const [deliveries, setDeliveries] = useState<StreamPage<StreamDelivery> | null>(null);
   const [message, setMessage] = useState<StreamMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ text: string; truncated: boolean } | null>(null);
@@ -38,7 +39,7 @@ export default function Streams({ route, revision, stale, onNavigate }: { route:
     latestSummary.current = null; retiredGenerations.current = [];
   }, [route, prefix]);
   useEffect(() => {
-    setSummary(null); setCatalog(null); setFunctions(null); setMessages(null); setMessage(null); setFunctionDetail(null);
+    setSummary(null); setCatalog(null); setFunctions(null); setMessages(null); setMessage(null); setDeliveries(null); setFunctionDetail(null);
   }, [selection, after, functionAfter, prefix]);
   useEffect(() => () => previewRequest.current?.abort(), []);
   useEffect(() => {
@@ -64,13 +65,19 @@ export default function Streams({ route, revision, stale, onNavigate }: { route:
         }
         if (known && known.Generation !== metadata.Generation) {
           retiredGenerations.current = [...retiredGenerations.current.slice(-7), known.Generation];
-          setFunctions(null); setMessages(null); setMessage(null); setFunctionDetail(null); setPreview(null);
+          setFunctions(null); setMessages(null); setMessage(null); setDeliveries(null); setFunctionDetail(null); setPreview(null);
         }
         latestSummary.current = metadata;
         setSummary(metadata);
         if (selection.kind === 'messages') {
-          const incoming = await streamRequest(`${path}/messages/${encodeURIComponent(selection.key ?? '')}`, isStreamMessage, signal);
-          if (!signal.aborted) setMessage(previous => newerStreamObservation(previous, incoming));
+          const address = path + '/messages/' + encodeURIComponent(selection.key ?? '');
+          const [incoming, rows] = await Promise.all([
+            streamRequest(address, isStreamMessage, signal),
+            streamRequest(address + '/deliveries' + query, isPage(isStreamDelivery), signal),
+          ]);
+          if (signal.aborted) return;
+          setMessage(previous => newerStreamObservation(previous, incoming));
+          setDeliveries(previous => newerStreamObservation(previous, rows));
         }
         else if (selection.kind === 'functions') {
           const incoming = await streamRequest(`${path}/functions/${encodeURIComponent(selection.key ?? '')}`, isStreamFunction, signal);
@@ -105,7 +112,7 @@ export default function Streams({ route, revision, stale, onNavigate }: { route:
       if (!controller.signal.aborted) setPreview(result);
     } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Body unavailable.'); }
   };
-  const next = catalog?.NextCursor ?? messages?.NextCursor;
+  const next = catalog?.NextCursor ?? messages?.NextCursor ?? deliveries?.NextCursor;
   return <section className="streams" aria-label="Durable Streams">
     <nav className="streams__breadcrumbs" aria-label="Streams navigation">
       <a onClick={onNavigate} href={streamLink()}>Streams</a>{selection.name && <> / <a onClick={onNavigate} href={streamLink(selection.name)}>{selection.name}</a></>}
@@ -126,10 +133,10 @@ export default function Streams({ route, revision, stale, onNavigate }: { route:
         <dt>Earliest / latest retained ID</dt><dd>{summary.EarliestMessageId ?? 'Empty'} / {summary.LatestMessageId ?? 'Empty'}</dd>
         <dt>Captured / revision</dt><dd>{summary.CapturedAt} / {summary.Revision}</dd></dl></div>}
     {(functions || functionDetail) && <div className="streams__table"><table><caption>Independent function consumption</caption>
-      <thead><tr>{['Function', 'Subscription', 'Lag', 'Pending', 'Callback waits', 'Retries', 'Failed', 'Runnable', 'ACK through / last ACK', 'Retention gaps', 'Last status'].map(label => <th key={label}>{label}</th>)}</tr></thead>
+      <thead><tr>{['Function', 'Subscription', 'Delivery mode', 'Lag', 'Pending', 'Callback waits', 'Retries', 'Failed', 'Runnable', 'ACK through / last ACK', 'Retention gaps', 'Last status'].map(label => <th key={label}>{label}</th>)}</tr></thead>
       <tbody>{(functionDetail ? [functionDetail] : functions?.Items ?? []).map(item => <tr key={item.Function}>
         <td><a onClick={onNavigate} href={streamLink(item.Stream, 'functions', item.Function)}>{item.Function}</a></td><td>{item.Active ? 'Active' : 'Unsubscribed'}</td>
-        <td>{item.Lag}</td><td>{item.PendingCount}</td><td>{item.WaitingForCallbackCount}</td><td>{item.RetryScheduledCount}</td>
+        <td>{item.DeliveryMode ?? 'Single'}</td><td>{item.Lag}</td><td>{item.PendingCount}</td><td>{item.WaitingForCallbackCount}</td><td>{item.RetryScheduledCount}</td>
         <td>{item.FailedCount}</td><td>{item.RunnableCount}</td><td>{item.AcknowledgedThrough} / {item.LastAcknowledged}</td>
         <td>{item.RetentionGapCount}</td><td>{item.LastStatus ?? 'None'}</td></tr>)}</tbody></table>
       <p>Pending, callback waits, retries and failures overlap lag; do not add them together.</p>
@@ -143,7 +150,20 @@ export default function Streams({ route, revision, stale, onNavigate }: { route:
       {!stale && <a className="button" href={`${streamPath(selection.name)}/messages/${encodeURIComponent(message.Id)}/body`} download>Download body</a>}</div>
       {preview && <><p>{preview.truncated ? 'Preview truncated at 65,536 bytes.' : 'Complete preview.'} Untrusted content is displayed as inert text.</p><pre className="streams__preview">{preview.text}</pre></>}
     </article>}
-    {(catalog || messages) && <nav className="streams__pagination" aria-label="Stream pages">
+    {deliveries && <div className="streams__table" role="region" aria-label="Delivery details" tabIndex={0}>
+      <table><caption>Delivery by replica</caption>
+        <thead><tr>{['Function', 'Mode', 'Outcome', 'Replica', 'Delivery state', 'Attempt', 'HTTP', 'Retry at']
+          .map(label => <th key={label} scope="col">{label}</th>)}</tr></thead>
+        <tbody>{deliveries.Items.map(row => <tr key={JSON.stringify([row.Function, row.Replica])}>
+          <td>{row.Function}</td><td>{row.DeliveryMode}</td><td>{row.Outcome}</td>
+          <td className="streams__replica">{row.Replica ?? 'Awaiting dispatch'}</td>
+          <td>{row.State === 'WaitingForCallback' ? 'Waiting for callback' : row.State}</td>
+          <td>{row.Attempt || '—'}</td><td>{row.LastStatus || '—'}</td><td>{row.RetryAt ?? '—'}</td>
+        </tr>)}</tbody>
+      </table>
+      {!deliveries.Items.length && <p>No visible subscriptions for this message.</p>}
+    </div>}
+    {(catalog || messages || deliveries) && <nav className="streams__pagination" aria-label="Stream pages">
       <button className="button" disabled={cursors.length === 1 || busy} onClick={() => setCursors(value => value.slice(0, -1))}>Previous</button>
       <span>Page {cursors.length}</span><button className="button" disabled={!next || busy} onClick={() => { if (next) setCursors(value => [...value, next]); }}>Next</button>
     </nav>}

@@ -83,3 +83,27 @@ command. Record throughput units, CPU per operation and sampled peak RAM, includ
 the load and drain windows. When publication is requested, update the report
 on the intended PR and verify the remote commit. Keep raw journals, original
 state and interrupted attempts in the campaign evidence.
+
+## Clean up after every campaign
+
+Run the [retention policy](../../../docs/benchmarking.md#benchmark-and-evidence-retention)
+after every benchmark or reliability campaign, including failed attempts.
+Wait for writers to stop and for all timed work on the host to finish. If a
+campaign stays active, record the pending cleanup in its handoff. Export and
+verify the evidence first. Pin runs needed for a comparison, publication,
+investigation or resume with a `.keep` file in the run directory.
+
+From the repository root, preview the eligible files, check the paths, then
+apply the same 30-day policy even if the preview is empty.
+
+```bash
+python3 .bin/prune-benchmarks.py --days 30
+python3 .bin/prune-benchmarks.py --days 30 --apply
+```
+
+Remove temporary build and publish directories created solely for this
+campaign once their inputs and binary hashes are recorded and no replay
+depends on them. Keep shared toolchains, original volumes, unresolved
+operations and failed evidence. Never sweep `artifacts/` or publish new raw
+archives in Git LFS. Record removed paths and free space before and after.
+Let CI enforce its own retention periods.

@@ -26,7 +26,11 @@ public class SyncFunctionEndpointTests
     [InlineData("/function/fibonacci/download", HttpStatusCode.OK)]
     [InlineData("/function/wrong/download", HttpStatusCode.NotFound)]
     [InlineData("/function/fibonacci/private", HttpStatusCode.NotFound)]
-    public async Task CallFunctionInSyncModeAndReturnOk(string path, HttpStatusCode expected)
+    [InlineData("/function/fibonacci/compute", HttpStatusCode.OK, 9002)]
+    [InlineData("/function/fibonacci/private", HttpStatusCode.Forbidden, 9002)]
+    [InlineData("/function/fibonacci/private", HttpStatusCode.OK, 5000)]
+    [InlineData("/function/fibonacci/private", HttpStatusCode.NotFound, 5003)]
+    public async Task CallFunctionInSyncModeAndReturnOk(string path, HttpStatusCode expected, int? listenerPort = null)
     {
         Mock<IWakeUpFunction> wakeUpFunctionMock = new();
         HttpResponseMessage responseMessage = new();
@@ -41,6 +45,10 @@ public class SyncFunctionEndpointTests
             .Setup(k => k.SyncJobsAsync())
             .ReturnsAsync(new List<KubernetesJob>());
         jobServiceMock.Setup(k => k.Jobs).Returns(new List<KubernetesJob>());
+
+        if (listenerPort == 9002)
+            jobServiceMock.SetupGet(service => service.Jobs).Returns(
+                [new KubernetesJob("trusted-job", JobStatus.Running, ["10.42.0.17"], [], "id", 0, 0)]);
 
         using IHost host = await new HostBuilder()
             .ConfigureWebHost(webBuilder =>
@@ -67,6 +75,16 @@ public class SyncFunctionEndpointTests
                     })
                     .Configure(app =>
                     {
+                        if (listenerPort.HasValue)
+                        {
+                            app.Use(async (context, next) =>
+                            {
+                                context.Connection.LocalPort = listenerPort.Value;
+                                context.Connection.RemoteIpAddress = IPAddress.Parse("10.42.0.17");
+                                await next(context);
+                            });
+                            app.Use(new FunctionListeners(9002, 5000).RouteAsync);
+                        }
                         app.UseRouting();
                         app.UseEndpoints(endpoints => endpoints.MapSlimFaasEndpoints());
                     });

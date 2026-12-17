@@ -5,15 +5,21 @@ catalog, passive history/body/subscription routes, explicit reservation/ACK,
 deletion guards and `/publish-stream/{stream}/{path}` append alias.
 All publication forms return `202 {"Stream":"...","MessageId":"..."}` with
 `Location` after durable commit, without waiting for recipients or ACKs.
-This replaces the previous `201` publication status, with unchanged receipt fields.
+Optional `SlimFaas-Idempotency-Key` replays a retained receipt. Forward
+`SlimFaas-Producer-Token` to bind a publication to a live async attempt.
+Conflicting replays and new writes from stale attempts return `409`.
+See [producer retries](streams.md#producer-retries-and-partial-results).
+`GET /data/streams/{stream}/messages/{messageId}/deliveries` lists visible
+replicas, individual states, retry details and the subscription outcome.
+It accepts `after` and `limit` and requires Stream management access.
 
 This inventory describes the routes registered by the SlimFaas runtime in this checkout. Use the [Guided Tour](guided-tour.md) for executable cURL examples and the [Bruno collection](https://slimfaas.dev/downloads/slimfaas-demo.zip) for ordered requests with assertions.
 
 ## Addresses and response conventions
 
-Use `http://127.0.0.1:30020` for the native-local entrypoint, or `http://127.0.0.1:30021` for the tutorial's Kubernetes port-forward and Docker Compose. WebSockets use `/ws` on the entrypoint in native local mode and a dedicated port, `5003` by default, in the other orchestrators.
+Use `http://127.0.0.1:30020` for the native-local entrypoint, or `http://127.0.0.1:30021` for the tutorial's Kubernetes private Service port-forward and Docker Compose. WebSockets use `/ws` on the entrypoint in native local mode and a dedicated port, `5003` by default, in the other orchestrators.
 
-HTTP function, event, job and dashboard endpoints check the configured SlimFaas ports. Visibility and trust are evaluated by the relevant endpoint; there is no universal bearer-token authentication scheme supplied by these routes. Private functions return `404` to untrusted callers. Callers are classified by their connection address; `X-Forwarded-For` is honoured only from the proxies declared in `SlimFaas:TrustedProxies` (see [Functions](functions.md#how-callers-are-classified)). Native local mode shares the host network.
+HTTP function, event, job and dashboard endpoints check the configured SlimFaas ports. Visibility and trust are evaluated by the relevant endpoint; there is no universal bearer-token authentication scheme supplied by these routes. In the Kubernetes demo and other installations with separate function listeners, a private invocation on the public port returns `403`. The private listener accepts both visibilities. In installations using a single listener, private functions return `404` to untrusted callers. Those callers are classified by their connection address; `X-Forwarded-For` is honoured only from the proxies declared in `SlimFaas:TrustedProxies` (see [Functions](functions.md#how-callers-are-classified)). Native local mode shares the host network.
 
 JSON property names below preserve the server's casing. In particular, generated data IDs are JSON strings for sets/hashsets, plain text for files, and `{"Id":"..."}` for jobs/schedules. A `202` means acceptance, not completion. CPU load shedding can produce `429` with `Retry-After`; storage capacity or availability can also produce `429`, `413` or `503` on data/queue paths.
 
@@ -45,9 +51,9 @@ See [synchronous calls](guided-tour.md#3-call-functions-synchronously) and [asyn
 
 | Methods | Route | Contract / response |
 |---|---|---|
-| GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS | `/function/{functionName}/{**functionPath}` | Proxy path, query, body and response to a function; wait for readiness. Unknown or inaccessible function: `404`. Application response otherwise. |
+| GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS | `/function/{functionName}/{**functionPath}` | Proxy path, query, body and response to a function; wait for readiness. Unknown function or legacy visibility denial: `404`. Private path on the public listener: `403`. Application response otherwise. |
 | GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS | `/function/{functionName}` | Same behavior, with an empty forwarded path. |
-| GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS | `/async-function/{functionName}/{**functionPath}` | Persist request for later dispatch; `202`. Unknown or inaccessible function: `404`. |
+| GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS | `/async-function/{functionName}/{**functionPath}` | Persist request for later dispatch; `202`. Unknown function or legacy visibility denial: `404`. Private path on the public listener: `403`. |
 | GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS | `/async-function/{functionName}` | Same behavior, with an empty forwarded path. |
 | POST | `/async-function-callback/{functionName}/{elementId}/{status}` | Worker completion callback: `200`; invalid input `400`, unknown/inaccessible function `404`. |
 
@@ -170,14 +176,14 @@ These routes are documented for architecture and operations. They are not introd
 | SlimData health | GET `/health` on the SlimData listener | Internal liveness; distinct from public Raft readiness. |
 | SlimData protocol | GET `/SlimData/protocol` | Protocol compatibility information. |
 | SlimData writes | POST `/SlimData/CommandBatch` | Serialized internal command batches; not a JSON application API. |
-| Membership | POST `/SlimData/members/announce` | Node announcement and membership handling. |
-| Peer file transfer | GET `/cluster/files/{id}` | Internal file retrieval, including range reads. |
+| Membership | POST `/SlimData/members/announce` | Node announcement and membership handling over HTTP/1.1. |
+| Peer file transfer | HEAD, GET `/cluster/files/{id}` | Internal file retrieval, including range reads. |
 | Local supervisor topology | GET `/v1/topology` | Optional `namespace` query; process topology snapshot. |
 | Local supervisor scaling | PUT `/v1/functions/{name}/scale` | Process replica command. |
 | Local supervisor configuration | GET `/v1/jobs/configuration` | Native job configuration. |
 | Local supervisor jobs | GET, POST `/v1/jobs`; DELETE `/v1/jobs/{name}` | Inspect/create/delete managed native executions. |
 
-Raft consensus additionally uses DotNext's protocol handler on the internal listener. `/SlimData/ListLength` appears in redirect configuration but is not registered as an application handler; do not treat it as a supported public command. Keep SlimData listeners private to the cluster. The native supervisor binds loopback and requires its per-session token header; let `slimfaas local` manage it.
+SlimData batches, protocol checks and file transfers prefer HTTP/2 on the internal listener. DotNext's Raft protocol handler accepts only HTTP/1.1 on that same port. `/SlimData/ListLength` appears in redirect configuration but is not registered as an application handler; do not treat it as a supported public command. The Kubernetes demo reserves TCP 3262 for SlimFaas peers in the same namespace. [SlimData network access](security.md#restrict-the-slimdata-api-to-slimfaas-peers). The native supervisor binds loopback and requires its per-session token header; let `slimfaas local` manage it.
 
 ## Application routes versus SlimFaas routes
 

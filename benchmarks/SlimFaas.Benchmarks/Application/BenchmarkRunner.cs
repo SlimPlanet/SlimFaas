@@ -57,6 +57,13 @@ internal static class BenchmarkRunner
             Timeout = TimeSpan.FromMinutes(5)
         };
 
+        if (options.Profile == "transport")
+        {
+            client.DefaultRequestVersion = arguments.HttpVersion();
+            client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+            await EnsureReadyAsync(client, options);
+            return await RunTransportAsync(client, options, startedAt);
+        }
         await EnsureReadyAsync(client, options);
 
         var latencyRuns = new List<LatencyRunResult>();
@@ -155,6 +162,41 @@ internal static class BenchmarkRunner
             : 0;
     }
 
+    private static async Task<int> RunTransportAsync(HttpClient client, RunnerOptions options, DateTimeOffset started)
+    {
+        var runs = new List<LatencyRunResult>();
+        var report = new StringBuilder();
+        string protocol = client.DefaultRequestVersion.Major == 2 ? "HTTP/2" : "HTTP/1.1";
+        report.AppendLine(CultureInfo.InvariantCulture, $"# {protocol} proxy with {options.DelayMilliseconds} ms target delay");
+        report.AppendLine();
+        report.AppendLine("| Bytes | Concurrency | Run | Req/s | p50 ms | p99 ms | CPU ms/success | Peak RSS MiB | Peak upstream sockets | Failures |");
+        report.AppendLine("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        await using var stream = CreateSamplesStream(Path.Combine(options.OutputDirectory, "latency-samples." + options.SamplesFormat), options.SamplesFormat);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+        await writer.WriteLineAsync("mode,payload_bytes,concurrency,repetition,success,latency_ms,error,request_id");
+        bool incomplete = false;
+        foreach (int bytes in options.PayloadBytes)
+        foreach (int concurrency in options.Concurrency)
+        for (int repeat = 1; repeat <= options.Repetitions; repeat++)
+        {
+            var data = await RunLatencyCaseAsync(client, options, "transport", CreatePayload(bytes), concurrency, repeat);
+            var run = data.Result;
+            runs.Add(run);
+            await AppendSamplesCsvAsync(writer, data.Samples);
+            var samples = run.Resources?.Evidence?.Samples;
+            int? peak = samples?.Max(sample => sample.Nodes.Sum(node =>
+                protocol == "HTTP/2" ? node.Http2Connections : node.Http11Connections));
+            incomplete |= peak is null or 0 || run.Failed > 0;
+            report.AppendLine(FormattableString.Invariant(
+                $"| {bytes} | {concurrency} | {repeat} | {run.RatePerSecond:F1} | {run.P50Milliseconds:F3} | {run.P99Milliseconds:F3} | {run.Resources?.CpuMillisecondsPerRequest:F3} | {run.Resources?.PeakWorkingSetBytes / 1048576:F2} | {peak} | {run.Failed} |"));
+        }
+        await File.WriteAllTextAsync(Path.Combine(options.OutputDirectory, "transport.json"),
+            JsonSerializer.Serialize(new { started, finished = DateTimeOffset.UtcNow, protocol, options, runs }, JsonOptions));
+        await File.WriteAllTextAsync(Path.Combine(options.OutputDirectory, "summary.md"), report.ToString());
+        Console.WriteLine(report);
+        return incomplete ? 1 : 0;
+    }
+
     private static async Task EnsureReadyAsync(HttpClient client, RunnerOptions options)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(180));
@@ -196,6 +238,7 @@ internal static class BenchmarkRunner
     {
         Uri uri = mode switch
         {
+            "transport" => new Uri(options.SlimFaasUrl, $"function/{options.Function}/echo?delayMs={options.DelayMilliseconds}"),
             "direct" => new Uri(options.DirectUrl, "echo"),
             "sync" => new Uri(options.SlimFaasUrl, $"function/{options.Function}/echo"),
             "async" => new Uri(options.SlimFaasUrl, $"async-function/{options.Function}/echo"),
@@ -326,6 +369,12 @@ internal static class BenchmarkRunner
                         {
                             Content = new ByteArrayContent(payload)
                         };
+                        if (mode == "transport")
+                        {
+                            request.Version = client.DefaultRequestVersion;
+                            request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
+                            request.Headers.Add(BenchmarkTarget.ProtocolHeader, "observe");
+                        }
                         request.Content.Headers.ContentType =
                             new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
                         if (runId is not null)
@@ -342,6 +391,10 @@ internal static class BenchmarkRunner
                             request,
                             HttpCompletionOption.ResponseHeadersRead);
                         await response.Content.CopyToAsync(Stream.Null);
+                        if (mode == "transport" && (response.Version != client.DefaultRequestVersion ||
+                            !response.Headers.TryGetValues(BenchmarkTarget.ProtocolHeader, out var observed) ||
+                            observed.Single() != (client.DefaultRequestVersion.Major == 2 ? "HTTP/2" : "HTTP/1.1")))
+                            throw new HttpRequestException("The observed HTTP versions do not match the transport profile.");
                         if (!response.IsSuccessStatusCode)
                         {
                             throw new HttpRequestException(
@@ -1279,7 +1332,8 @@ internal static class BenchmarkRunner
         int AsyncBurstMessages,
         int AsyncBurstConcurrency,
         string OutputDirectory,
-        string SamplesFormat)
+        string SamplesFormat,
+        int DelayMilliseconds)
     {
         public static RunnerOptions Parse(CommandArguments arguments)
         {
@@ -1291,8 +1345,10 @@ internal static class BenchmarkRunner
             int asyncDrainSeconds = arguments.GetInt("async-drain-timeout", 180, 1, 3600);
             int scaleTimeoutSeconds = arguments.GetInt("scale-timeout", 120, 1, 3600);
             string profile = arguments.Get("profile", "standard").ToLowerInvariant();
-            if (profile is not ("standard" or "async-queue"))
-                throw new ArgumentException("--profile must be 'standard' or 'async-queue'.");
+            if (profile is not ("standard" or "async-queue" or "transport"))
+                throw new ArgumentException("--profile must be 'standard', 'async-queue' or 'transport'.");
+            if (profile != "transport" && (arguments.GetOptional("http-version") != null || arguments.GetOptional("delay-ms") != null))
+                throw new ArgumentException("--http-version and --delay-ms require --profile transport.");
             string samplesFormat = arguments.Get("samples-format", "csv");
             if (samplesFormat is not ("csv" or "csv.gz"))
                 throw new ArgumentException("--samples-format must be 'csv' or 'csv.gz'.");
@@ -1320,7 +1376,8 @@ internal static class BenchmarkRunner
                 Path.GetFullPath(arguments.Get(
                     "output",
                     Path.Combine("artifacts", "slimfaas-local-benchmark", "manual"))),
-                samplesFormat);
+                samplesFormat,
+                arguments.GetInt("delay-ms", 10, 0, 60_000));
         }
 
         private static Uri ParseBaseUri(string value) =>

@@ -48,4 +48,4 @@ pnpm build
 
 For new public routes, verify that the static HTML contains the content and
 that the sitemap and local link checks pass. The main workflow deploys the
-generated site after a merge to `main`.
+generated site from the release commit after stable release finalization.

@@ -1,6 +1,6 @@
 # GitHub supports concurrency.queue, but actionlint v1.7.12 does not yet parse
-# this key: https://github.com/rhysd/actionlint/issues/657. Values are deliberately
-# literal `max` with cancel-in-progress=false; GitHub also validates this syntax.
+# this key: https://github.com/rhysd/actionlint/issues/657. Only releases use
+# `max`. PR runs use `single` with cancellation enabled.
 paths:
   .github/workflows/main.yml:
     ignore:

@@ -44,6 +44,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: slimdata-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   quick:
     name: Three-node Local (${{ matrix.os }})
@@ -61,9 +65,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.13.9'
+          version: '0.13.15'
       - name: Verify campaign failure and accounting invariants
         run: python .bin/test-local-chaos-harness.py
       - name: Verify retained campaign evidence
@@ -82,17 +86,17 @@ jobs:
         run: >-
           dotnet publish benchmarks/SlimFaas.Benchmarks -c Release
           -p:PublishAot=false -p:SelfContained=false -p:SkipClientAppBuild=true
-          -o artifacts/local-chaos/benchmark-driver
+          -o artifacts/benchmark-driver
       - name: Discover microbenchmarks and check published command dependencies
         run: |
-          dotnet artifacts/local-chaos/benchmark-driver/SlimFaas.Benchmarks.dll help
-          dotnet artifacts/local-chaos/benchmark-driver/SlimFaas.Benchmarks.dll micro --list flat
-          dotnet artifacts/local-chaos/benchmark-driver/SlimFaas.Benchmarks.dll micro --extended --filter '*RoutingQuery*' --list flat
+          dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll help
+          dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll micro --list flat
+          dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll micro --extended --filter '*RoutingQuery*' --list flat
       - name: Reject accumulated kernel socket memory after cancelled Raft uploads
         if: runner.os == 'Linux'
         run: |
-          dotnet publish docs/reliability/2026-11-12/socket-memory-probe/SocketMemoryProbe.csproj -c Release -r linux-x64 --self-contained true -p:PublishAot=false -p:SkipClientAppBuild=true -o artifacts/local-chaos/socket-publication
-          python .bin/test-raft-socket-memory.py --publication artifacts/local-chaos/socket-publication --output artifacts/local-chaos/socket-memory
+          dotnet publish docs/reliability/2026-11-12/socket-memory-probe/SocketMemoryProbe.csproj -c Release -r linux-x64 --self-contained true -p:PublishAot=false -p:SkipClientAppBuild=true -o artifacts/socket-publication
+          python .bin/test-raft-socket-memory.py --publication artifacts/socket-publication --output artifacts/local-chaos/socket-memory
       - name: Exercise real APIs, payload checksums, retries, DLQ and faults
         run: python .bin/test-slimdata-local-chaos.py --output artifacts/local-chaos/quick --durations 1,5,10
       - name: Bootstrap job configuration before admitting requests after node restarts
@@ -111,7 +115,7 @@ jobs:
         run: >-
           uv run --locked --no-sync --no-build --project client/python/slimfaas-client
           python .bin/test-slimdata-local-chaos.py --output artifacts/local-chaos/websocket
-          --scenarios websocket --delivery-diagnostics --request-timeout 120 --recovery-timeout 300
+          --scenarios broadcast,websocket --delivery-diagnostics --request-timeout 120 --recovery-timeout 300
       - name: Recover Async delivery after a WebSocket owner timeout
         env:
           PYTHONPATH: client/python/slimfaas-client/src
@@ -196,11 +200,11 @@ jobs:
         run: >-
           dotnet publish src/SlimFaas/SlimFaas.csproj -c Release -r win-x64
           -p:SkipClientAppBuild=true -p:IlcGenerateDgmlFile=false
-          -o artifacts/local-chaos/native
+          -o artifacts/chaos-runtime
       - name: Keep original volumes through the Native hour-long absence matrix
         run: >-
           python .bin/test-slimdata-local-chaos.py
-          --runtime artifacts/local-chaos/native/SlimFaas.exe
+          --runtime artifacts/chaos-runtime/SlimFaas.exe
           --output artifacts/local-chaos/endurance-windows-native
           --scenarios job-environments,job-recovery,payloads,api,files,retries,chaos,restarts
           --roles ${{ matrix.role }}

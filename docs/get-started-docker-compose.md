@@ -1,6 +1,6 @@
 # Get Started with Docker Compose
 
-Use the Docker orchestrator to explore four functions, events, jobs and data in the SlimFaas dashboard. This demonstration uses one SlimFaas node and persistent Docker volumes.
+Use the Docker orchestrator to explore four functions, events, jobs and data in the SlimFaas dashboard. This demonstration uses one SlimFaas node and named Docker volumes. On each startup, the Docker orchestrator clears the node’s SlimData directory. Restarting SlimFaas resets the tour’s stored keys and stream history. Complete the tour in one session.
 
 ## Before you start
 
@@ -13,8 +13,7 @@ git clone https://github.com/SlimPlanet/SlimFaas.git
 cd SlimFaas
 ```
 
-Keep ports `30021` and `5000` free. The latter is the optional direct host access
-to `fibonacci1`; SlimFaas always uses the container's internal port `5000`.
+Keep ports `30021` (HTTP/1.1), `30031` (cleartext HTTP/2) and `5000` (optional direct access to `fibonacci1`) free.
 If host port `5000` is already occupied, choose another before running Compose:
 
 ```bash
@@ -39,10 +38,11 @@ The explicit service list leaves Kafka, its connector and Jaeger for their own g
 
 Keep the configured default job resource requests and limits when adapting the demo.
 
-The Fibonacci image declares its internal HTTP port with `EXPOSE 5000`, allowing
-SlimFaas to discover the port for every function and managed replica. This does
-not publish a host port. Its bundled health probe checks HTTP 200 from `/health`
-using Bash already present in the runtime image.
+Compose exposes port `5002` inside the network for all four Fibonacci functions. SlimFaas discovers the highest exposed port and uses HTTP/2 (h2c) by default. Port `5000` remains available for HTTP/1.1 health checks, metrics and direct host access. With an HTTP/2-enabled curl, use the h2c listener to try HTTP/2 on both hops.
+
+```bash
+curl -i --http2-prior-knowledge http://127.0.0.1:30031/function/fibonacci1/hello/compose
+```
 
 Prometheus labels configure scraping for both functions and SlimFaas itself.
 The runtime is scraped on its internal port `30021`, where the queue metrics
@@ -127,4 +127,4 @@ With Podman, use the same helper for cleanup:
 
 SlimFaas-created replicas and templates can survive Compose cleanup. Before removing any remaining containers, inspect only the demonstrated function labels and names with `docker ps -a`; remove the specific demo containers you identify. Do not use a global container prune.
 
-Named data and backup volumes are retained. To reset this dedicated demo, use the same `down` command with `--volumes` after removing its remaining managed containers. This deletes the demo's stored data.
+Compose retains the named volumes after `down`. SlimFaas clears the node’s data directory on its next startup. To remove the volumes themselves, use `down --volumes` after removing this demo’s remaining managed containers.

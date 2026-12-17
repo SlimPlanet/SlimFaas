@@ -2,6 +2,24 @@
 
 SlimFaasMcp exposes OpenAPI operations as MCP tools and forwards tool calls to the HTTP API.
 
+## HTTPS and browser access
+
+SlimFaasMcp uses the same HTTP client for OpenAPI downloads and tool calls. To verify the upstream certificate and hostname, set `UpstreamTls__ValidateServerCertificate=true` or configure the typed section in `appsettings.json`. Install any private issuing CA in the MCP host or container trust store. The compatibility default is `false`; MCP logs a warning at startup when verification is disabled.
+
+For a browser dashboard that needs credentials, configure its exact origin, including its scheme and port. For example:
+
+```json
+{
+  "UpstreamTls": { "ValidateServerCertificate": true },
+  "Cors": {
+    "Origins": [ "https://dashboard.example.com" ],
+    "Credentials": true
+  }
+}
+```
+
+The existing `CORS_ORIGINS` and `CORS_CREDENTIALS` environment variables override the corresponding typed CORS settings. With the shipped production defaults, an empty origins list allows every origin with credentials. Set an explicit list before exposing MCP to browsers. CORS controls browser access; configure authentication at the service or ingress separately.
+
 ## JSON request bodies
 
 An OpenAPI `application/json` request body is represented by the tool's `body` argument. The body's object structure is retained, whether its schema is defined inline or through a `$ref`. An object with one property remains an object.
@@ -28,7 +46,7 @@ accepts these MCP tool arguments:
 
 The example assumes your API listens on `http://127.0.0.1:8000`, exposes `POST /ask` with the schema above, and serves its OpenAPI document at `/openapi.json`. SlimFaasMcp must be able to reach that API.
 
-With .NET SDK 11.0.100 and Node.js 26 LTS installed, start SlimFaasMcp from the repository root:
+With .NET SDK 11.0.101 and Node.js 26 LTS installed, start SlimFaasMcp from the repository root:
 
 ```bash
 dotnet run --project src/SlimFaasMcp --no-launch-profile -- --urls http://127.0.0.1:5269

@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging;
 
+namespace FibonacciSample;
+
 internal static partial class TourEndpointsLog
 {
     [LoggerMessage(Level = LogLevel.Warning, Message = "Invalid guided-tour request.")]

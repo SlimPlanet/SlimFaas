@@ -169,18 +169,30 @@ public class WebSocketConnectionRegistry
 
     internal static void ParseConfiguration(string name, WebSocketFunctionConfiguration configuration)
     {
+            foreach (var item in configuration.SubscribeStreams)
+            {
+                if (!SlimData.DurableStreamStore.IsSafeName(item.Name) || item.Visibility?.IndexOfAny([',', ':']) >= 0 ||
+                    item.DeliveryMode?.IndexOfAny([',', ':']) >= 0)
+                    throw new FormatException("Invalid Stream registration.");
+            }
             var metadata = SlimFaas.Kubernetes.FunctionMetadataParser.Parse(
                 new Dictionary<string, string>
                 {
                     [FunctionAnnotationNames.Configuration] = configuration.Configuration,
                     [FunctionAnnotationNames.DefaultVisibility] = configuration.DefaultVisibility,
                     [FunctionAnnotationNames.SubscribeStream] = string.Join(',', configuration.SubscribeStreams.Select(item =>
-                        (item.Visibility ?? configuration.DefaultVisibility) + ":" + item.Name)),
+                        (item.Visibility ?? configuration.DefaultVisibility) + ":" + item.Name +
+                        (item.DeliveryMode is null ? "" : ":" + item.DeliveryMode))),
                     [FunctionAnnotationNames.StreamMaxAge] = configuration.StreamMaxAgeSeconds.ToString(CultureInfo.InvariantCulture),
                     [FunctionAnnotationNames.StreamMaxLength] = configuration.StreamMaxLength.ToString(CultureInfo.InvariantCulture)
                 }, name);
             configuration.ParsedConfiguration = metadata.Configuration;
             configuration.ParsedStreams = metadata.SubscribeStreams ?? [];
+            for (int i = 0; i < configuration.ParsedStreams.Count; i++)
+            {
+                var mode = configuration.ParsedStreams[i].DeliveryMode;
+                configuration.SubscribeStreams[i].DeliveryMode = mode == SlimData.StreamDeliveryMode.Single ? null : mode.ToString();
+            }
     }
 
     private (bool Success, string? Error) RegisterValidated(WebSocketClientConnection connection, IReplicasService replicasService)
@@ -336,7 +348,8 @@ public class WebSocketConnectionRegistry
                && a.StreamMaxLength == b.StreamMaxLength
                && a.SubscribeStreams.Count == b.SubscribeStreams.Count
                && a.SubscribeStreams.OrderBy(x => x.Name).Zip(b.SubscribeStreams.OrderBy(x => x.Name))
-                   .All(pair => pair.First.Name == pair.Second.Name && pair.First.Visibility == pair.Second.Visibility)
+                   .All(pair => pair.First.Name == pair.Second.Name && pair.First.Visibility == pair.Second.Visibility &&
+                                pair.First.DeliveryMode == pair.Second.DeliveryMode)
                && a.SubscribeEvents.Count == b.SubscribeEvents.Count
                && a.SubscribeEvents.OrderBy(x => x.Name).Zip(b.SubscribeEvents.OrderBy(x => x.Name))
                    .All(pair => pair.First.Name == pair.Second.Name && pair.First.Visibility == pair.Second.Visibility)

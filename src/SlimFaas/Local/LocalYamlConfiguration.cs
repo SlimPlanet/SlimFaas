@@ -330,8 +330,11 @@ internal static partial class LocalYamlConfiguration
         {
             case YamlScalarNode scalar when scalar.Value is not null:
             {
-                bool replaced = false;
-                string expanded = EnvironmentVariablePattern().Replace(scalar.Value, match =>
+                var pattern = EnvironmentVariablePattern();
+                if (!pattern.IsMatch(scalar.Value))
+                    break;
+
+                scalar.Value = pattern.Replace(scalar.Value, match =>
                 {
                     string variableName = match.Groups[1].Value;
                     string? value = Environment.GetEnvironmentVariable(variableName);
@@ -342,16 +345,10 @@ internal static partial class LocalYamlConfiguration
                             "local configuration is not defined.");
                     }
 
-                    replaced = true;
                     interpolatedValues.Add(value);
                     return value;
                 });
-                if (replaced)
-                {
-                    scalar.Value = expanded;
-                    scalar.Style = ScalarStyle.DoubleQuoted;
-                }
-
+                scalar.Style = ScalarStyle.DoubleQuoted;
                 break;
             }
             case YamlMappingNode mapping:

@@ -70,7 +70,9 @@ The [analysis script](analyze-micro-abba-189.py) can independently reconstruct
 these results from the retained originals; use a fresh destination for its
 `net11-156` output files.
 
-The [driver build proof](managed-micro-driver-144.json) preserves the initial
+The [driver build proof](managed-micro-driver-144.json) and its
+[original build logs](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/managed-micro-driver-144-raw.tar.gz)
+preserve the initial
 `NETSDK1151` failure and the corrected framework-dependent build. Its reference
 and candidate DLL SHA-256 values are respectively
 `4f5e38ffe19f9f319325e4897eff69f04451272f71609202903c675d4b0c55a3`

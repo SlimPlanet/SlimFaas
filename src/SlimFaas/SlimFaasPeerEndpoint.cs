@@ -11,7 +11,8 @@ internal static class SlimFaasPeerEndpoint
         if (options.BaseFunctionPodUrl.Contains("{pod_port}", StringComparison.Ordinal))
         {
             if (!Uri.TryCreate(SlimDataEndpoint.Get(pod, options.BaseSlimDataUrl, ns), UriKind.Absolute, out var raft)) return null;
-            var ports = pod.Ports?.Where(port => port != raft.Port).Distinct().ToList();
+            var ports = pod.Ports?.Where(port => port != raft.Port &&
+                (options.PrivatePort is null || port == options.PrivatePort)).Distinct().ToList();
             if (ports is not { Count: > 0 }) return null;
             applicationPod = applicationPod with { Ports = ports };
         }

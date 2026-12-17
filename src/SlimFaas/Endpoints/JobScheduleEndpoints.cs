@@ -80,7 +80,7 @@ public static partial class JobScheduleEndpoints
         }
 
         ScheduleCreateJob? scheduleCreateJob = await context.Request.ReadFromJsonAsync(
-            ScheduleCreateJobSerializerContext.Default.ScheduleCreateJob);
+            ScheduleCreateJobSerializerContext.Default.ScheduleCreateJob, context.RequestAborted);
 
         if (scheduleCreateJob == null)
         {

@@ -92,7 +92,8 @@ public sealed class DurableWriteAheadLogTests
     public async Task Appending_committing_and_flushing_a_busy_log_can_overlap(WriteAheadLog.MemoryManagementStrategy strategy)
     {
         string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var stallTimeout = TimeSpan.FromSeconds(20);
+        using var deadline = new CancellationTokenSource(stallTimeout);
         try
         {
             await using SlimPersistentState state = new(root);
@@ -104,6 +105,7 @@ public sealed class DurableWriteAheadLogTests
             }, state);
             IPersistentState raftLog = wal;
             var payload = new byte[1024];
+            deadline.CancelAfter(stallTimeout);
             Task[] producers = Enumerable.Range(0, 4).Select(async _ =>
             {
                 for (int i = 0; i < 32; i++)
@@ -115,9 +117,20 @@ public sealed class DurableWriteAheadLogTests
                     }, deadline.Token);
                     await raftLog.CommitAsync(raftLog.LastEntryIndex, deadline.Token);
                     await wal.FlushAsync(deadline.Token);
+                    // A completed cycle on any producer restarts the shared stall timer.
+                    deadline.CancelAfter(stallTimeout);
                 }
             }).ToArray();
-            await Task.WhenAll(producers);
+            try
+            {
+                await Task.WhenAll(producers);
+            }
+            catch (OperationCanceledException error) when (deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"No append/commit/flush cycle completed for {stallTimeout}. Last entry {wal.LastEntryIndex}, last committed {wal.LastCommittedEntryIndex}.",
+                    error);
+            }
             Assert.Equal(128, wal.LastCommittedEntryIndex);
             await wal.WaitForApplyAsync(128, deadline.Token);
         }

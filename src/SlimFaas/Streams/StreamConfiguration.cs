@@ -44,6 +44,7 @@ internal static class StreamConfiguration
             {
                 Action = DurableStreamAction.Subscribe, Stream = subscription.Name, Function = function.Deployment,
                 FunctionVisibility = function.Visibility.ToString(), ConfigurationFingerprint = fingerprint,
+                DeliveryMode = subscription.DeliveryMode,
                 MaximumParallel = function.NumberParallelRequest, MaximumPerReplica = function.NumberParallelRequestPerPod
             }, cancellationToken);
             if (accepted.Status >= 400) return accepted.Error;
@@ -67,6 +68,8 @@ internal static class StreamConfiguration
         var normalized = JsonSerializer.Deserialize(JsonSerializer.SerializeToUtf8Bytes(configuration, type), type)
             ?? throw new InvalidDataException("Missing WebSocket configuration.");
         normalized.SubscribeStreams = normalized.SubscribeStreams.OrderBy(item => item.Name, StringComparer.Ordinal).ToList();
+        foreach (var item in normalized.SubscribeStreams)
+            if (string.Equals(item.DeliveryMode, "Single", StringComparison.OrdinalIgnoreCase)) item.DeliveryMode = null;
         normalized.SubscribeEvents = normalized.SubscribeEvents.OrderBy(item => item.Name, StringComparer.Ordinal).ToList();
         normalized.DependsOn = normalized.DependsOn.Order(StringComparer.Ordinal).ToList();
         normalized.PathsStartWithVisibility = normalized.PathsStartWithVisibility.OrderBy(item => item.Path, StringComparer.Ordinal).ToList();

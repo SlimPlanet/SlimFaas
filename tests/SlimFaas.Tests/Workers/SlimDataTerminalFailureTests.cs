@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using DotNext.Net.Cluster.Consensus.Raft;
 using DotNext.Net.Cluster.Consensus.Raft.StateMachine;
+using DotNext.Threading;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -42,15 +43,17 @@ public sealed class SlimDataTerminalFailureTests
             cluster.SetupGet(value => value.AuditTrail).Returns(wal);
             await using var coordinator = new SlimDataCommandBatchCoordinator(cluster.Object,
                 NullLogger<SlimDataCommandBatchCoordinator>.Instance);
+            var logger = new FailureLogger();
             using var worker = new SlimFaas.Workers.SlimDataDiagnosticsWorker(state, cluster.Object, coordinator,
                 new RaftAppendEntriesCommitIndexGuard(NullLogger<RaftAppendEntriesCommitIndexGuard>.Instance),
                 Mock.Of<ISlimDataProtocolCompatibility>(), Mock.Of<IDatabaseService>(),
-                new DynamicGaugeService(Metrics.WithCustomRegistry(Metrics.NewCustomRegistry())), new FailureLogger());
+                new DynamicGaugeService(Metrics.WithCustomRegistry(Metrics.NewCustomRegistry())), logger);
             try
             {
                 await worker.StartAsync(CancellationToken.None);
-                await Assert.ThrowsAsync<WriteAheadLog.InternalException>(() =>
+                var surfaced = await Assert.ThrowsAsync<WriteAheadLog.InternalException>(() =>
                     worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(3)));
+                Assert.Same(surfaced, await logger.Observed.Task.WaitAsync(TimeSpan.FromSeconds(3)));
             }
             finally
             {
@@ -64,9 +67,11 @@ public sealed class SlimDataTerminalFailureTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Diagnostics_surfaces_terminal_WAL_failure_but_keeps_transient_failures_observable(bool terminal)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Diagnostics_surfaces_terminal_WAL_failure_but_keeps_transient_failures_observable(
+        bool terminal, bool interrupted)
     {
         string directory = Path.Combine(Path.GetTempPath(), "SlimDataTerminalFailureTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -77,6 +82,8 @@ public sealed class SlimDataTerminalFailureTests
             Exception failure = terminal
                 ? new UnreachableException("WAL entered a terminal state", new IOException("disk full"))
                 : new IOException("temporary diagnostics failure");
+            if (interrupted)
+                failure = new PendingTaskInterruptedException(innerException: failure);
             var cluster = new Mock<IRaftCluster>();
             cluster.SetupGet(value => value.AuditTrail).Throws(failure);
             await using var coordinator = new SlimDataCommandBatchCoordinator(cluster.Object,
@@ -94,6 +101,7 @@ public sealed class SlimDataTerminalFailureTests
                     UnreachableException surfaced = await Assert.ThrowsAsync<UnreachableException>(() =>
                         worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(3)));
                     Assert.Same(failure, surfaced);
+                    Assert.Same(surfaced, await logger.Observed.Task.WaitAsync(TimeSpan.FromSeconds(3)));
                 }
                 else
                 {

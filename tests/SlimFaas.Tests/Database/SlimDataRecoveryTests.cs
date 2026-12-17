@@ -30,6 +30,8 @@ public sealed partial class SlimDataRecoveryTests
         var requests = new ConcurrentQueue<byte[]>();
         using var handler = new Handler(async (request, token) =>
         {
+            Assert.Equal(HttpVersion.Version20, request.Version);
+            Assert.Equal(HttpVersionPolicy.RequestVersionOrLower, request.VersionPolicy);
             byte[] bytes = await request.Content!.ReadAsByteArrayAsync(token);
             requests.Enqueue(bytes);
             if (requests.Count == 1)
@@ -383,7 +385,8 @@ public sealed partial class SlimDataRecoveryTests
             Cluster.Setup(c => c.ApplyReadBarrierAsync(ReadBarrierType.Weak, It.IsAny<CancellationToken>()))
                 .Returns(ValueTask.CompletedTask);
             // Follower reads do not need a leader lease after local application.
-            Cluster.SetupGet(c => c.LeadershipToken).Returns(new CancellationToken(true));
+            var leadershipToken = new CancellationToken(canceled: true);
+            Cluster.Setup(c => c.GetLeadershipTicket(out leadershipToken)).Returns((LeadershipTicket?)null);
             var compatibility = new Mock<ISlimDataProtocolCompatibility>();
             compatibility.SetupGet(c => c.IsCompatible).Returns(true);
             _client = new HttpClient(handler, disposeHandler: false) { Timeout = timeout ?? TimeSpan.FromSeconds(10) };

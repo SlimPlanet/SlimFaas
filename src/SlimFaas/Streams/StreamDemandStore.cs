@@ -7,6 +7,7 @@ namespace SlimFaas.Streams;
 
 public sealed class StreamDemandStore
 {
+    internal SlimDataQueueSignal Changed { get; } = new();
     private Func<SlimDataPayload>? _read;
     internal void SetReader(Func<SlimDataPayload> reader) => Volatile.Write(ref _read, reader);
     internal IReadOnlyDictionary<string, long> Capture()
@@ -15,12 +16,18 @@ public sealed class StreamDemandStore
         if (reader is null) return ImmutableDictionary<string, long>.Empty;
         var payload = reader();
         var result = new Dictionary<string, long>(StringComparer.Ordinal);
+        // Count physical leases once, including callbacks that outlive a BroadcastAny ACK.
+        var leases = new Dictionary<(string Stream, string Function), long>();
+        foreach (var attempt in DurableStreamStore.ActiveAttempts(payload))
+        {
+            var key = (attempt.Stream, attempt.Function);
+            leases[key] = leases.GetValueOrDefault(key) + 1;
+        }
         foreach (var definition in DurableStreamStore.Definitions(payload))
             foreach (var subscription in DurableStreamStore.Subscriptions(payload, definition.Name))
             {
-                long work = subscription.Active ? DurableStreamStore.Counters(payload, definition, subscription).RunnableCount :
-                        DurableStreamStore.Deliveries(payload, definition.Name, subscription.Function)
-                            .Count(item => item.State is "Running" or "WaitingForCallback");
+                long work = subscription.Active ? DurableStreamStore.Counters(payload, definition, subscription).RunnableCount : 0;
+                work = Math.Max(work, leases.GetValueOrDefault((definition.Name, subscription.Function)));
                 if (subscription.Active || work > 0)
                     result[subscription.Function] = result.GetValueOrDefault(subscription.Function) + work;
             }

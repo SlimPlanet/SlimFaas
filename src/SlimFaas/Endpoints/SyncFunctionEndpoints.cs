@@ -1,9 +1,10 @@
-using System.Diagnostics;
+using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
 using SlimFaas.Jobs;
 using SlimFaas.Kubernetes;
 using SlimFaas.Local;
+using SlimFaas.Security;
 using SlimFaas.WebSocket;
 
 using ZLinq;
@@ -85,11 +86,12 @@ public static class SyncFunctionEndpoints
         }
 
         var visibility = FunctionEndpointsHelpers.GetFunctionVisibility(logger, function, functionPath);
-        if (visibility == FunctionVisibility.Private &&
-            !FunctionEndpointsHelpers.MessageComeFromNamespaceInternal(logger, context, replicasService, jobService))
+        if (visibility != FunctionVisibility.Public &&
+            !(FunctionListeners.AllowsPrivateInvocation(context) ??
+              FunctionEndpointsHelpers.MessageComeFromNamespaceInternal(logger, context, replicasService, jobService)))
         {
-            logger.LogNotFound404BecauseIsPrivate(functionName);
-            return Results.NotFound();
+            logger.LogPrivateInvocationDenied(functionName);
+            return FunctionListeners.Denied(context);
         }
 
         var activityCaller = FunctionEndpointsHelpers.ResolveNetworkActivityCaller(
@@ -117,7 +119,10 @@ public static class SyncFunctionEndpoints
 
             // ── Fonction HTTP classique ──
             historyHttpService.BeginActiveCall(functionName);
-            SlimFaasSyncConfiguration syncConfiguration = function.Configuration.DefaultSync;
+            SlimFaasSyncConfiguration syncConfiguration = function.Configuration.DefaultSync with
+            {
+                Transport = function.Configuration.HttpTransport
+            };
 
             // Signal that SlimFaas is waiting for a pod to start (for UI visualization)
             bool functionWasReady = IsFunctionReady(function);
@@ -164,6 +169,7 @@ public static class SyncFunctionEndpoints
             context.Response.StatusCode = (int)responseMessage.StatusCode;
             CopyFromTargetResponseHeaders(context, responseMessage);
 
+            await context.Response.StartAsync(ct).ConfigureAwait(false);
             var stream = await responseMessage.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await stream.CopyToAsync(context.Response.Body, ct).ConfigureAwait(false);
 
@@ -172,12 +178,12 @@ public static class SyncFunctionEndpoints
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             logger.LogRequestAbortedByClientFor(functionName);
-            return Results.StatusCode(499); // Client Closed Request
+            return EndFailedResponse(context, 499);
         }
         catch (Exception ex)
         {
             logger.LogUnhandledSyncErrorFor(ex, functionName);
-            return Results.StatusCode(503);
+            return EndFailedResponse(context, 503);
         }
         finally
         {
@@ -193,6 +199,20 @@ public static class SyncFunctionEndpoints
                 sourcePod: activityCaller.SourcePod,
                 correlationId: requestInId);
         }
+    }
+
+    private static IResult EndFailedResponse(HttpContext context, int statusCode)
+    {
+        if (!context.Response.HasStarted)
+        {
+            context.Response.Clear();
+            return Results.StatusCode(statusCode);
+        }
+
+        // Kestrel aborts just this request stream on HTTP/2. A new status or a clean EOF
+        // would misrepresent a truncated response as a complete one.
+        context.Abort();
+        return Results.Empty;
     }
 
     private static bool IsFunctionReady(DeploymentInformation f) =>
@@ -303,7 +323,8 @@ public static class SyncFunctionEndpoints
         var function = initialFunction;
 
         var timeout = TimeSpan.FromSeconds(function.Configuration.DefaultSync.HttpTimeout);
-        var sw = Stopwatch.StartNew();
+        var clock = context.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
+        var started = clock.GetTimestamp();
 
         var basePoll = TimeSpan.FromMilliseconds(100);
 
@@ -325,7 +346,7 @@ public static class SyncFunctionEndpoints
                     logger.LogPodReadyIP(pod.Name, pod.Ready, pod.Ip);
                 }
 
-                var remaining = timeout - sw.Elapsed;
+                var remaining = timeout - clock.GetElapsedTime(started);
                 if (remaining <= TimeSpan.Zero)
                 {
                     logger.LogWaitForAnyPodStartedAsyncTimeoutAtteintPour(timeout.TotalSeconds, functionName);
@@ -335,7 +356,7 @@ public static class SyncFunctionEndpoints
                 if (context.RequestAborted.IsCancellationRequested) return function;
 
                 var delay = remaining <= basePoll ? remaining : basePoll;
-                await Task.Delay(delay, context.RequestAborted);
+                await Task.Delay(delay, clock, context.RequestAborted);
             }
         }
         catch (OperationCanceledException)
@@ -347,17 +368,18 @@ public static class SyncFunctionEndpoints
 
     private static void CopyFromTargetResponseHeaders(HttpContext context, HttpResponseMessage responseMessage)
     {
-        foreach (KeyValuePair<string, IEnumerable<string>> header in responseMessage.Headers)
-        {
-            context.Response.Headers[header.Key] = ToStringValues(header.Value);
-        }
+        HashSet<string>? connection = ProxyHeaders.ConnectionTokens(responseMessage.Headers.Connection);
+        CopyHeaders(responseMessage.Headers);
+        CopyHeaders(responseMessage.Content.Headers);
 
-        foreach (KeyValuePair<string, IEnumerable<string>> header in responseMessage.Content.Headers)
+        void CopyHeaders(HttpHeaders source)
         {
-            context.Response.Headers[header.Key] = ToStringValues(header.Value);
+            foreach ((string name, IEnumerable<string> values) in source)
+            {
+                if (!ProxyHeaders.Forward(name, connection)) continue;
+                context.Response.Headers[name] = ToStringValues(values);
+            }
         }
-
-        context.Response.Headers.Remove("transfer-encoding");
     }
 
     private static StringValues ToStringValues(IEnumerable<string> values)

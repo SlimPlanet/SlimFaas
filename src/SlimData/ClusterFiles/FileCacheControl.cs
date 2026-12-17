@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace SlimData.ClusterFiles;
 
@@ -19,12 +20,9 @@ internal sealed class LinuxFileCacheControl(
         if (!enabled || !OperatingSystem.IsLinux())
             return;
 
-        var addedReference = false;
         try
         {
-            stream.SafeFileHandle.DangerousAddRef(ref addedReference);
-            var fileDescriptor = checked((int)stream.SafeFileHandle.DangerousGetHandle());
-            var result = LinuxFileCacheNative.PosixFadvise(fileDescriptor, 0, 0, PosixFadvDontNeed);
+            var result = LinuxFileCacheNative.PosixFadvise(stream.SafeFileHandle, 0, 0, PosixFadvDontNeed);
             if (result != 0)
             {
                 logger.LogUnableToAdviseLinuxToRelease(result);
@@ -34,20 +32,17 @@ internal sealed class LinuxFileCacheControl(
         {
             logger.LogUnableToAdviseLinuxToRelease2(ex);
         }
-        finally
-        {
-            if (addedReference)
-                stream.SafeFileHandle.DangerousRelease();
-        }
     }
 }
 
 internal static partial class LinuxFileCacheNative
 {
+    // The marshaller holds the descriptor open. Linux x64 and arm64 read the
+    // C int descriptor from the low 32 bits of the same argument register.
     [LibraryImport("libc", EntryPoint = "posix_fadvise")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     internal static partial int PosixFadvise(
-        int fileDescriptor,
+        SafeFileHandle fileDescriptor,
         long offset,
         long length,
         int advice);

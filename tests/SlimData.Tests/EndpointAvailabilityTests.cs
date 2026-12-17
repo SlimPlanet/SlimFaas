@@ -46,7 +46,8 @@ public sealed class EndpointAvailabilityTests
             using var leadership = new CancellationTokenSource();
             using var client = new CancellationTokenSource();
             var cluster = new Mock<IRaftCluster>(MockBehavior.Strict);
-            cluster.SetupGet(value => value.LeadershipToken).Returns(leadership.Token);
+            var leadershipToken = leadership.Token;
+            cluster.Setup(value => value.GetLeadershipTicket(out leadershipToken)).Returns(new LeadershipTicket(1, 2));
             var protocol = new Mock<ISlimDataProtocolCompatibility>(MockBehavior.Strict);
             protocol.SetupGet(value => value.IsCompatible).Returns(true);
             var logger = new Mock<ILogger>();

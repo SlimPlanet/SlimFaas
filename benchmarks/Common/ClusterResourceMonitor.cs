@@ -126,6 +126,7 @@ internal sealed class ClusterResourceMonitor : IAsyncDisposable
         ClusterNodeResourceSnapshot[] nodes = await Task.WhenAll(nodeUrls.Select(async node =>
         {
             string metrics = await client.GetStringAsync(new Uri(node, "metrics"), token).ConfigureAwait(false);
+            var connections = ReadApplicationConnections(metrics);
             return new ClusterNodeResourceSnapshot(
                 node.AbsoluteUri,
                 DateTimeOffset.UtcNow,
@@ -133,13 +134,28 @@ internal sealed class ClusterResourceMonitor : IAsyncDisposable
                 diagnostics ? ReadRequiredMetric(metrics, "slimdata_process_cpu_seconds_total") : 0,
                 diagnostics ? ReadRequiredMetric(metrics, "slimdata_command_batch_raft_total") : 0,
                 ReadRequiredMetric(metrics, "process_working_set_bytes"),
-                ReadRequiredMetric(metrics, "process_start_time_seconds"));
+                ReadRequiredMetric(metrics, "process_start_time_seconds"), connections.Http11, connections.Http2);
         })).ConfigureAwait(false);
         if (nodes.Any(node => node.CpuSeconds < 0 || node.DiagnosticsCpuSeconds < 0 ||
                 node.RaftEntries < 0 || node.WorkingSetBytes <= 0))
             throw new InvalidOperationException("Required resource counters are negative or working set is empty.");
         return new ClusterResourceSnapshot(nodes.Sum(node => node.CpuSeconds),
             nodes.Sum(node => node.RaftEntries), nodes.Sum(node => node.WorkingSetBytes), nodes);
+    }
+
+    internal static (int Http11, int Http2) ReadApplicationConnections(string metrics)
+    {
+        int http11 = 0, http2 = 0;
+        foreach (var line in metrics.AsSpan().EnumerateLines())
+        {
+            if (!line.StartsWith("slimfaas_application_http_connections{", StringComparison.Ordinal) ||
+                !line.Contains("direction=\"outgoing\"", StringComparison.Ordinal)) continue;
+            if (!int.TryParse(line[(line.LastIndexOf('}') + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int count) || count < 0)
+                throw new InvalidOperationException("Invalid application connection count.");
+            if (line.Contains("protocol=\"HTTP/2\"", StringComparison.Ordinal)) http2 += count;
+            if (line.Contains("protocol=\"HTTP/1.1\"", StringComparison.Ordinal)) http11 += count;
+        }
+        return (http11, http2);
     }
 
     internal static double ReadRequiredMetric(string metrics, string name)
@@ -172,7 +188,7 @@ internal sealed class ClusterResourceMonitor : IAsyncDisposable
 
 internal sealed record ClusterNodeResourceSnapshot(string Node, DateTimeOffset CapturedAtUtc,
     double CpuSeconds, double DiagnosticsCpuSeconds, double RaftEntries, double WorkingSetBytes,
-    double? ProcessStartTimeSeconds = null);
+    double? ProcessStartTimeSeconds = null, int Http11Connections = 0, int Http2Connections = 0);
 
 internal sealed record ClusterResourceSnapshot(double CpuSeconds, double RaftEntries,
     double WorkingSetBytes, IReadOnlyList<ClusterNodeResourceSnapshot> Nodes);

@@ -63,10 +63,10 @@ client acceptance. One additional deliberately truncated upload remains
 intent-only and is checked absent after a write barrier by the harness. All
 **22,880 client intents** are accounted for, including that negative control.
 
-The [structured evidence and complete original-tree index](kind-follower-189.json.gz)
+The [structured evidence and complete original-tree index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-follower-189.json.gz)
 has SHA-256 `a4b6e218677dc7c58946d1f2b09c5ebbc5485c2898216581b8b6930990a1ab4d`.
 It covers **9,562 original files**, including retained state, WALs, snapshots and
-journals, hashed after campaign writers stop. The [raw archive](kind-follower-189-raw.tar.gz)
+journals, hashed after campaign writers stop. The [raw archive](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-follower-189-raw.tar.gz)
 has SHA-256 `eb61c60c73d419536c31d74f8ff623e8226b0f5ae03ce712ddb329e514f3ab4a`:
 184 files containing the campaign reports, configuration, captured logs/metrics
 and two receipt journals plus the retained repair sentinel. Every archive member is verified against the
@@ -74,7 +74,7 @@ original index after copying to the Mac. The original WAL/state remains in the
 VM; the archive does not duplicate that tree.
 
 The separate [runtime resource summary](kind-follower-runtime-resources-189.json)
-and [717 raw cgroup observations](kind-follower-runtime-resources-189.jsonl.gz)
+and [717 raw cgroup observations](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kind-follower-runtime-resources-189.jsonl.gz)
 cover nine observed container lifetimes and six pod UIDs. The maximum observed
 kernel `memory.peak` is 691.36 MiB under a 1 GiB limit; observed per-lifetime
 `max`, `oom`, `oom_kill` and `sock_throttled` counters remain zero. These are

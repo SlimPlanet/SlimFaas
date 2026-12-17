@@ -15,7 +15,7 @@ namespace SlimData;
 public sealed class RaftAppendEntriesCommitIndexGuard(
     ILogger<RaftAppendEntriesCommitIndexGuard> logger) : IMiddleware
 {
-    private const string MessageTypeHeader = "X-Raft-Message-Type";
+    internal const string MessageTypeHeader = "X-Raft-Message-Type";
     private const string AppendEntriesMessageType = "AppendEntries";
     private const string PrecedingRecordIndexHeader = "X-Raft-Preceding-Record-Index";
     private const string EntriesCountHeader = "X-Raft-Entries-Count";

@@ -9,6 +9,7 @@ import { renderMarkdownWithHighlight } from '../src/lib/markdown.ts';
 import { searchDocumentation } from '../src/lib/search.ts';
 import { DOCUMENTATION_CATALOG, DOCUMENTATION_ORDER, legacyDeadLetterTarget } from '../src/lib/documentation-catalog.ts';
 import { createZip } from './zip.mts';
+import { renderAgentMarkdown } from './agent-markdown.mts';
 
 test('headings have unique stable anchors and links stay on the current site', async () => {
     const raw = await remark().use(html).process('# Guide\n## Hello, World!\n## Hello, World!\n## Hello World-1\n[Tour](guided-tour.md#1-read-the-cluster-state)\n[Source](../README.md)\n![Diagram](example.png)');
@@ -17,6 +18,23 @@ test('headings have unique stable anchors and links stay on the current site', a
     assert.match(result.contentHtml, /href="\/guided-tour#1-read-the-cluster-state"/);
     assert.match(result.contentHtml, /href="https:\/\/github.com\/SlimPlanet\/SlimFaas\/blob\/main\/README.md"/);
     assert.match(result.contentHtml, /src="\/documentation-assets\/docs\/example.png"/);
+});
+
+test('Markdown preserves examples and resolves links from nested public routes', () => {
+    const source = [
+        '# Sample', '[Local](get-started-local.md#install)', '[Home](home.md)',
+        '[DLQ](dead-letter-queues.md#management-api)', '[Policy](../SECURITY.md)',
+        '![Preview](media/live-stream/preview.gif)', '[Same page](#sample)',
+        '```sh', 'echo "[literal](functions.md)"', '```',
+    ].join('\n\n');
+    const markdown = renderAgentMarkdown(source, 'docs/get-started-kubernetes.md');
+    for (const url of [
+        'https://slimfaas.dev/llms.txt', 'https://slimfaas.dev/get-started/local.md#install',
+        'https://slimfaas.dev/index.md', 'https://slimfaas.dev/async-functions.md#management-api',
+        'https://github.com/SlimPlanet/SlimFaas/blob/main/SECURITY.md',
+        'https://slimfaas.dev/documentation-assets/docs/media/live-stream/preview.gif', '#sample',
+    ]) assert.ok(markdown.includes(`(${url})`), url);
+    assert.ok(markdown.includes('echo "[literal](functions.md)"'));
 });
 
 test('Mermaid source remains readable and escaped before client rendering', async () => {
@@ -89,18 +107,32 @@ test('website footer includes the Linux Foundation trademark disclaimer', async 
     assert.match(footer, /Copyright .+ a Series of LF Projects, LLC/);
 });
 
-test('relative Markdown links and images resolve in the checked-out repository', async () => {
-    for (const entry of Object.values(DOCUMENTATION_CATALOG)) {
-        const source = path.resolve('../..', entry.sourcePath);
+test('relative Markdown links resolve and every dashboard capture is in use', async () => {
+    const captures = path.resolve('../../docs/images/dashboard');
+    const unused = new Set(await filesUnder(captures));
+    const sources = Object.values(DOCUMENTATION_CATALOG).map(entry => entry.sourcePath);
+    for (const sourcePath of [...sources, 'docs/dashboard-validation.md']) {
+        const source = path.resolve('../..', sourcePath);
         const parsed = await remark().use(html).process(await readFile(source, 'utf8'));
         const $ = load(String(parsed));
         for (const element of $('a[href], img[src]').toArray()) {
             const value = $(element).attr(element.tagName === 'img' ? 'src' : 'href')!;
             if (/^(?:[a-z][a-z\d+.-]*:|\/\/|#|\/)/i.test(value)) continue;
             const target = path.resolve(path.dirname(source), decodeURIComponent(value.split(/[?#]/)[0]));
-            await access(target).catch(() => assert.fail(`${entry.sourcePath}: missing ${value}`));
+            await access(target).catch(() => assert.fail(`${sourcePath}: missing ${value}`));
+            unused.delete(target);
         }
     }
+    assert.deepEqual([...unused].map(file => path.relative(captures, file)), [], 'Unreferenced dashboard captures');
+});
+
+test('linked screenshots and animations use the same local assets as inline images', async () => {
+    const source = '<a href="images/dashboard/view.png">View</a><a href="images/dashboard/queue.gif">Play</a>';
+    const { contentHtml } = await renderMarkdownWithHighlight(source, 'docs/user-interface.md');
+    const $ = load(contentHtml);
+    assert.deepEqual($('a').map((_, link) => $(link).attr('href')).get(), [
+        '/documentation-assets/docs/images/dashboard/view.png', '/documentation-assets/docs/images/dashboard/queue.gif',
+    ]);
 });
 
 test('ZIP entries have predictable contents and offsets', () => {

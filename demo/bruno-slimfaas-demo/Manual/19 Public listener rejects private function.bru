@@ -1,0 +1,23 @@
+meta {
+  name: Public listener rejects private function
+  type: http
+  seq: 19
+}
+
+get {
+  url: {{publicBaseUrl}}/function/fibonacci4/hello/tour
+  body: none
+  auth: none
+}
+
+tests {
+  test("Public listener denies a private function", function () {
+    expect(res.getStatus()).to.equal(403);
+  });
+}
+
+docs {
+  Select the Kubernetes environment and keep this port-forward running:
+  kubectl -n slimfaas-demo port-forward svc/slimfaas-public 30024:5001
+  Manual / 01 invokes the same function on the private listener.
+}

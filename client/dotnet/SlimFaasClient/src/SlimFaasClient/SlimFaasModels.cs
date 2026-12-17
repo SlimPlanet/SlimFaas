@@ -89,9 +89,18 @@ public class SubscribeEventConfig
     public FunctionVisibility? Visibility { get; set; }
 }
 
+public enum StreamDeliveryMode
+{
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Naming", "CA1720", Justification = "Public Stream mode name.")]
+    Single,
+    BroadcastAny,
+    BroadcastAll
+}
+
 /// <summary>A durable Stream subscription; visibility inherits the function default.</summary>
 public sealed class SubscribeStreamConfig
 {
+    public StreamDeliveryMode DeliveryMode { get; set; }
     public string Name { get; set; } = string.Empty;
     public FunctionVisibility? Visibility { get; set; }
 }
@@ -195,6 +204,7 @@ public class SlimFaasAsyncRequest
 /// <summary>A retained Stream message reserved for this function and attempt.</summary>
 public sealed class SlimFaasStreamMessage : SlimFaasAsyncRequest
 {
+    public StreamDeliveryMode DeliveryMode { get; set; }
     public string StreamName { get; set; } = string.Empty;
     public string MessageId { get; set; } = string.Empty;
 }
@@ -262,6 +272,10 @@ internal class RegisterConfigDto
 
 internal class SubscribeEventConfigDto
 {
+    [JsonPropertyName("deliveryMode")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeliveryMode { get; set; }
+
     [JsonPropertyName("name")]
     public string Name { get; set; } = string.Empty;
 
@@ -294,6 +308,9 @@ internal class RegisterResponseDto
 
 internal class AsyncRequestDto
 {
+    [JsonPropertyName("deliveryMode")]
+    public string? DeliveryMode { get; set; }
+
     [JsonPropertyName("streamName")]
     public string? StreamName { get; set; }
     [JsonPropertyName("messageId")]

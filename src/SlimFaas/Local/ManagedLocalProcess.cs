@@ -178,10 +178,14 @@ public sealed class ManagedLocalProcess : IAsyncDisposable
         return null;
     }
 
-    public async Task StopAsync(
+    public Task StopAsync(
         Uri? shutdownUri,
         TimeSpan timeout,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        StopAsync(shutdownUri, timeout, null, cancellationToken);
+
+    internal async Task StopAsync(Uri? shutdownUri, TimeSpan timeout,
+        (FunctionHttpTransport Transport, string Name, HttpClient Client)? function, CancellationToken cancellationToken)
     {
         if (_process.HasExited)
             return;
@@ -205,33 +209,7 @@ public sealed class ManagedLocalProcess : IAsyncDisposable
         using ProcessTreeSnapshot? descendants = snapshot;
 
         if (shutdownUri is not null)
-        {
-            try
-            {
-                using var client = new HttpClient { Timeout = timeout };
-                using HttpResponseMessage _ = await client.PostAsync(shutdownUri, null, cancellationToken);
-            }
-            catch (Exception exception) when (
-                exception is HttpRequestException or TaskCanceledException or OperationCanceledException)
-            {
-                // The shutdown hook is advisory. The process tree is terminated below.
-            }
-
-            if (!_process.HasExited)
-            {
-                try
-                {
-                    using var gracefulTimeout =
-                        CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    gracefulTimeout.CancelAfter(timeout);
-                    await _process.WaitForExitAsync(gracefulTimeout.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Fall through to process-tree termination.
-                }
-            }
-        }
+            await RequestShutdownAsync(shutdownUri, timeout, function, cancellationToken);
 
         Exception? terminationFailure = null;
         if (!_process.HasExited)
@@ -269,6 +247,38 @@ public sealed class ManagedLocalProcess : IAsyncDisposable
         }
 
         await _process.WaitForExitAsync(cancellationToken);
+    }
+
+    private async Task RequestShutdownAsync(Uri shutdownUri, TimeSpan timeout,
+        (FunctionHttpTransport Transport, string Name, HttpClient Client)? function, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using HttpClient? client = function is null ? new HttpClient() : null;
+            using CancellationTokenSource hookTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            hookTimeout.CancelAfter(timeout);
+            using var request = new HttpRequestMessage(HttpMethod.Post, shutdownUri);
+            if (function is { } target) target.Transport.Apply(request, target.Name);
+            using HttpResponseMessage _ = await (function?.Client ?? client!).SendAsync(request, hookTimeout.Token);
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException or OperationCanceledException)
+        {
+            // The shutdown hook is advisory. The process tree is terminated below.
+        }
+
+        if (_process.HasExited) return;
+
+        using CancellationTokenSource gracefulTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        gracefulTimeout.CancelAfter(timeout);
+        try
+        {
+            await _process.WaitForExitAsync(gracefulTimeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Fall through to process-tree termination.
+        }
     }
 
     private static readonly TimeSpan TreeExitPollInterval = TimeSpan.FromMilliseconds(50);

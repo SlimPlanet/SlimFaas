@@ -16,6 +16,8 @@ delete, queue push and pop, callbacks, and TTL cleanup mutations. Reads stay
 outside the batch and continue to wait for local application/leader lease where
 required.
 
+The POST to the leader prefers HTTP/2 and falls back to HTTP/1.1 for older peers before sending a batch. Replication of the resulting Raft entry stays on HTTP/1.1. Transport negotiation adds no retry. A producer retry preserves the same batch identity.
+
 ## Ordering model
 
 Each SlimFaas process is a producer identified by its host name and SlimData

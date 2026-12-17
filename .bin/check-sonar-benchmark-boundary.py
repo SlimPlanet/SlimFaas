@@ -33,6 +33,10 @@ SENTINELS = (
     "client/dotnet/SlimFaasClient/src/SlimFaasClient/SlimFaasClient.cs",
     "client/python/slimfaas-client/src/slimfaas_client/_client.py",
 )
+MANAGED_LOCAL_SOURCES = (
+    "src/SlimFaas/Program.cs",
+    "src/SlimFaas/Local/LocalSupervisor.cs",
+)
 
 
 def patterns():
@@ -91,6 +95,27 @@ def check_projects(scan_directory):
     return observed
 
 
+def check_managed_local_coverage(report_path):
+    report = ET.parse(report_path).getroot()
+    covered_lines = {path: set() for path in MANAGED_LOCAL_SOURCES}
+    for module in report.findall("./modules/module[@name='SlimFaas.dll']"):
+        sources = {}
+        for source in module.findall("./source_files/source_file"):
+            path = "/" + source.get("path", "").replace("\\", "/")
+            for expected in MANAGED_LOCAL_SOURCES:
+                if path.endswith("/" + expected):
+                    sources[source.get("id")] = expected
+        for item in module.iter("range"):
+            path = sources.get(item.get("source_id"))
+            if path and item.get("covered") in {"yes", "partial"}:
+                covered_lines[path].add(int(item.attrib["start_line"]))
+
+    missing = [path for path, lines in covered_lines.items() if not lines]
+    if missing:
+        raise ValueError(f"Managed local smoke report has no covered lines for {', '.join(missing)}")
+    return {path: len(lines) for path, lines in covered_lines.items()}
+
+
 def api(resource, parameters):
     headers = {}
     if os.environ.get("SONAR_TOKEN"):
@@ -140,7 +165,7 @@ def verify_scan(scan_directory):
     if misclassified:
         raise ValueError("Production code classified as tests: " + repr(misclassified))
     coverage = {}
-    for path in (SENTINELS[1], SENTINELS[4], SENTINELS[5]):
+    for path in (SENTINELS[1], SENTINELS[4], SENTINELS[5], *MANAGED_LOCAL_SOURCES):
         if path not in paths:
             coverage[path] = {"scope": "Unchanged file omitted by the PR API; project submission checked separately"}
             continue
@@ -155,8 +180,12 @@ def verify_scan(scan_directory):
     log = raw_log.decode("utf-16" if raw_log.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
     if not re.search(r"Coverage Report Statistics:.*\b[1-9]\d* main files with coverage", log):
         raise ValueError("Scanner did not confirm imported C# production coverage")
+    if not re.search(r"Parsing the Visual Studio coverage XML report .*managed-local-coverage\.xml\b", log):
+        raise ValueError("Scanner did not parse the managed local smoke coverage report")
     if "python-client-coverage.xml" not in log or "Imported coverage data for" not in log:
         raise ValueError("Scanner did not confirm the Python SDK coverage report")
+    if "linux-file-cache-coverage.xml" not in log:
+        raise ValueError("Scanner did not parse the Linux file cache coverage report")
     return {"task": result, "scope": scope, "submitted_projects": projects, "analyzed_files": sorted(paths),
             "main_files": sorted(main_paths), "coverage": coverage}
 
@@ -168,6 +197,7 @@ def main():
     output.add_argument("--print-tsconfigs", action="store_true")
     parser.add_argument("--scan-directory", type=Path)
     parser.add_argument("--project-directory", type=Path)
+    parser.add_argument("--local-coverage-report", type=Path)
     parser.add_argument("--report", type=Path)
     options = parser.parse_args()
     exclusions = patterns()
@@ -192,6 +222,8 @@ def main():
         report["scan"] = verify_scan(options.scan_directory)
     if options.project_directory:
         report["submitted_projects"] = check_projects(options.project_directory)
+    if options.local_coverage_report:
+        report["managed_local_coverage"] = check_managed_local_coverage(options.local_coverage_report)
     report["passed"] = True
     if options.report:
         options.report.parent.mkdir(parents=True, exist_ok=True)

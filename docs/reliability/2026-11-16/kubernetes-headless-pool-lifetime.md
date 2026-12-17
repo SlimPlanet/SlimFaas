@@ -51,4 +51,4 @@ Reproduce with `.bin/run-kubernetes-routing.py --route headless --concurrency 1
 images and a fresh owned namespace. The full source/command/resource identities,
 original and additional audit windows, measurements and
 [raw hashes](kubernetes-headless-pool-lifetime.json) remain available alongside the
-[complete file index](kubernetes-headless-pool-raw-index.jsonl.gz).
+[complete file index](https://github.com/SlimPlanet/SlimFaas/blob/a57ae96c1132832f6d58691ea02f1e9dbf9d2cb4/docs/reliability/2026-11-16/kubernetes-headless-pool-raw-index.jsonl.gz).

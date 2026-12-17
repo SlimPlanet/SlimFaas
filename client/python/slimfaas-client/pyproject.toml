@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "slimfaas-client"
-version = "0.89.2" # x-release-please-version
+version = "0.92.0" # x-release-please-version
 description = "WebSocket client for SlimFaas — lets Jobs and virtual functions receive async requests and publish/subscribe events without exposing an HTTP port."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,7 +13,8 @@ keywords = ["slimfaas", "websocket", "faas", "jobs"]
 authors = [{ name = "SlimFaas Contributors" }]
 
 dependencies = [
-    "websockets>=16.1.1,<17",
+    "websockets>=16.1.1,<17; python_version < '3.11'",
+    "websockets>=17.4,<18; python_version >= '3.11'",
 ]
 
 [project.urls]
@@ -25,7 +26,7 @@ Documentation = "https://slimfaas.dev/"
 [project.optional-dependencies]
 dev = [
     "pytest>=9.2.0",
-    "pytest-asyncio>=1.4.1.post1",
+    "pytest-asyncio>=1.5.0",
     "anyio>=4.16.0",
     # Pygments 2.21.0 is rejected by the CNCF FOSSA policy (GPL findings).
     # Keep the last version validated by FOSSA until a newer release is approved.
