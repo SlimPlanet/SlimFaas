@@ -10,6 +10,8 @@ bru run Tour -r --env Local
 
 **Tour / 02 Functions / 11–14** exercises [per-pod admission](https://slimfaas.dev/guided-tour#share-seven-worker-slots) on `fibonacci2` in all three environments. The SSE and simulated chat responses close automatically. Request 13 expects the worker's 429. Request 14 uses the test script to open seven finite streams and enqueue one task, then verifies that it waits and drains as a slot opens. It also reads the quarantine page for unresolved deliveries. The tour never replays an ambiguous request. Allow about ten seconds and keep other `fibonacci2` traffic idle during this step.
 
+**Tour / 02 Functions / 15** demonstrates [streaming inference under KV cache pressure](https://slimfaas.dev/guided-tour#route-streaming-inference-by-kv-cache-pressure). Watch `fibonacci2` in **Views → Scaling**. A simulated 90-block prompt triggers a second worker. The test compares `X-Demo-Worker` headers on three shorter SSE calls, checks that the first stream stays open and waits for scale-down. Allow about 40 seconds with no other `fibonacci2` traffic. This step runs automatically in all three environments and requires no GPU or API key.
+
 **Tour / 03 Async** includes DLQ repair and runs by default with the rest of the tour.
 The standard demo already includes DLQ capture and both Stream subscribers.
 To run only that folder:

@@ -1,0 +1,86 @@
+meta {
+  name: Route inference streams by KV cache
+  type: http
+  seq: 15
+}
+
+get {
+  url: {{baseUrl}}/function/fibonacci2/hello/inference
+  body: none
+  auth: none
+}
+
+tests {
+  test("KV pressure starts another worker and diverts new chat streams", async function () {
+    expect(res.getStatus()).to.equal(200);
+    const base = bru.getEnvVar("baseUrl").replace(/\/$/, "");
+    const headers = { "Content-Type": "application/json" };
+    async function waitFor(description, matches, timeout) {
+      const deadline = Date.now() + timeout;
+      do {
+        const response = await bru.sendRequest({
+          method: "POST", url: base + "/debug/scaling/simulate", headers,
+          data: { Function: "fibonacci2" }, timeout: 5000
+        });
+        expect(response.status).to.equal(200);
+        const decision = response.data.Current;
+        const cache = decision.Triggers.find(t => t.Metric === "demo_kv_cache_blocks");
+        if (cache && cache.State === "Valid" && matches(decision, cache)) return;
+        await bru.sleep(400);
+      } while (Date.now() < deadline);
+      throw new Error("Timed out waiting for " + description);
+    }
+    function chat(blocks, delay) {
+      return bru.sendRequest({
+        method: "POST", headers, timeout: 45000,
+        url: base + "/function/fibonacci2/v1/chat/completions?kvBlocks=" + blocks + "&delay=" + delay,
+        data: { model: "demo", stream: true, messages: [{ role: "user", content: "Hello" }] }
+      });
+    }
+    function worker(response) {
+      expect(response.status).to.equal(200);
+      expect(response.headers["content-type"]).to.include("text/event-stream");
+      expect(response.data).to.include("chat.completion.chunk");
+      expect(response.data).to.include(" from SlimFaas");
+      expect(response.data).to.match(/data: \[DONE\]\n\n$/);
+      const id = response.headers["x-demo-worker"];
+      expect(id).to.be.a("string").and.not.empty;
+      return id;
+    }
+
+    await waitFor("one idle worker", (d, cache) =>
+      d.CurrentReplicas === 1 && d.ReadyReplicas === 1 && cache.Value === 0, 15000);
+    let finished = false;
+    const large = chat(90, 30000).finally(() => { finished = true; });
+    const batch = async () => {
+      await waitFor("90 KV blocks and two ready workers", (d, cache) =>
+        cache.Value === 90 && cache.RawTarget === 2 && d.CurrentReplicas === 2 && d.ReadyReplicas === 2, 26000);
+      console.log("90 KV blocks on one worker. Two replicas ready. Sending three smaller prompts.");
+      const streams = await Promise.all([chat(5, 1500), chat(5, 1500), chat(5, 1500)]);
+      expect(finished, "The original stream should still be open").to.equal(false);
+      return streams.map(worker);
+    };
+    const [original, others] = await Promise.all([large, batch()]);
+    const first = worker(original);
+    expect(others[0]).not.to.equal(first);
+    expect(others).to.deep.equal([others[0], others[0], others[0]]);
+    console.log("Large prompt served by", first, "and three overlapping streams by", others[0]);
+    await waitFor("cache release", (d, cache) => cache.Value === 0, 10000);
+    // The requested count drops before the old replica leaves discovery.
+    const deadline = Date.now() + 20000;
+    let status;
+    do {
+      await bru.sleep(400);
+      status = await bru.sendRequest({ method: "GET", url: base + "/status-function/fibonacci2" });
+      expect(status.status).to.equal(200);
+    } while ((status.data.NumberRequested > 1 || status.data.NumberReady > 1) && Date.now() < deadline);
+    expect(status.data.NumberRequested).to.be.at.most(1);
+    expect(status.data.NumberReady).to.be.at.most(1);
+  });
+}
+
+docs {
+  Run alone or after step 14. Watch fibonacci2 in Views → Scaling for about 40 seconds.
+  The worker simulates KV cache use. SlimFaas reads its gauge, starts a second replica
+  and routes all three short SSE requests there while the original stream finishes.
+}
