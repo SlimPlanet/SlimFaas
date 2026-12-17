@@ -1919,6 +1919,44 @@ public sealed class HttpAdmissionGatewayTests
     }
 
     [Fact]
+    public async Task Queue_drain_yields_to_dispatch_when_more_responses_arrive_during_persistence()
+    {
+        var gateway = new Gateway(AdmissionMode.Default);
+        gateway.Replicas.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations([], new(1, []), []));
+        using var worker = gateway.Worker();
+        var commit = new TaskCompletionSource<SlimDataBatchOperationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var submitted = new List<string>();
+        gateway.Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.IsAny<HttpAdmissionMutation>()))
+            .Returns((HttpAdmissionMutation command) =>
+            {
+                submitted.Add(command.Id);
+                return commit.Task;
+            });
+        Dictionary<string, Dictionary<string, TrackedHttpRequest>> active = new() { ["worker"] = [] };
+        async Task CompleteAsync(string id)
+        {
+            var request = new TrackedHttpRequest(0, "worker", new CustomRequest(), id, 0, Pod.Ip,
+                "activity", null, new CancellationTokenSource(), new HashSet<int>(), "proof", DispatchKind.Ordinary);
+            active["worker"].Add(id, request);
+            await worker.ObserveCompletionAsync(Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)), request);
+        }
+
+        await CompleteAsync("first");
+        await CompleteAsync("second");
+        var pass = worker.DoOneCycleAsync([], active, [], CancellationToken.None);
+        Assert.Equal(["first", "second"], submitted);
+        await CompleteAsync("late");
+        commit.SetResult(new() { Applied = true });
+        await pass.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(["first", "second"], submitted);
+        Assert.Equal("late", Assert.Single(active["worker"]).Key);
+
+        await worker.DoOneCycleAsync([], active, [], CancellationToken.None);
+        Assert.Equal(["first", "second", "late"], submitted);
+        Assert.Empty(active["worker"]);
+    }
+
+    [Fact]
     public async Task Stop_bounds_an_already_submitted_response_without_resubmitting()
     {
         var gateway = new Gateway(AdmissionMode.Strict);

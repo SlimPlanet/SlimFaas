@@ -665,6 +665,10 @@ public class SlimQueuesWorker(
         Dictionary<string, List<Awaiting202Request>> awaiting202Requests,
         CancellationToken stoppingToken, CancellationToken shutdown = default)
     {
+        // Bound this pass to the initial prefix so that released slots can refill.
+        // Completions arriving during persistence already signal the next cycle.
+        int remaining = _completedRequests.Count;
+        if (remaining == 0) return;
         long generation = Volatile.Read(ref _trackingGeneration);
         var callbacks = new Dictionary<string, List<QueueItemStatus>>(StringComparer.Ordinal);
         var completedBatches = new Dictionary<string, List<CompletedHttpRequest>>(StringComparer.Ordinal);
@@ -672,7 +676,7 @@ public class SlimQueuesWorker(
         List<CompletedHttpRequest>? unavailableRetries = null;
         try
         {
-            while (_completedRequests.TryPeek(out CompletedHttpRequest completed))
+            while (remaining-- > 0 && _completedRequests.TryPeek(out CompletedHttpRequest completed))
             {
                 TrackedHttpRequest request = completed.Request;
                 if (completed.Error is HttpPreparationException { Expired: true } && request.DispatchToken is { } token)
@@ -694,7 +698,7 @@ public class SlimQueuesWorker(
                     foreach (var next in _completedRequests)
                     {
                         var owner = next.Request;
-                        if (pending.Count == 128 || owner.DispatchToken is null ||
+                        if (pending.Count > remaining || pending.Count == 128 || owner.DispatchToken is null ||
                             owner.FunctionName != request.FunctionName ||
                             _supersedingReservations.GetValueOrDefault(owner.FunctionName)?.ContainsKey(owner.Id) == true ||
                             next.Error is HttpPreparationException { Expired: true })
@@ -702,6 +706,7 @@ public class SlimQueuesWorker(
                         pending.Add(admission!.CompleteAsync(owner.FunctionName, owner.Id, next.StatusCode,
                             owner.DispatchToken, next.Source, worker: owner.Kind != DispatchKind.Strict, shutdown: shutdown));
                     }
+                    remaining -= pending.Count - 1; // The loop already counted the head.
                     foreach (var result in await Task.WhenAll(pending).WaitAsync(shutdown))
                     {
                         if (!_completedRequests.TryDequeue(out var settled)) break;
