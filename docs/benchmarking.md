@@ -69,6 +69,11 @@ counter resets, failures and journal before interpreting throughput.
 
 ## Per-pod admission
 
+See the [three-gateway Native AOT comparison](reliability/2026-12-17/admission-final.md)
+for the unannotated HTTP and mixed baselines, the peak memory regression,
+the fixed versus adaptive scrape measurements and the StrictBatched results
+at 16 to 256 clients.
+
 Start the [standard local demo](get-started-local.md) with its built-in [admission scenario](guided-tour.md#share-seven-worker-slots) on `fibonacci2`. Warm each gateway with a call to `/function/fibonacci2/hello/admission`. Run each scenario separately from the repository root. Build the Release driver before measuring.
 
 ```bash
