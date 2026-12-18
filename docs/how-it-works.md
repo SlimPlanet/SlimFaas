@@ -292,12 +292,29 @@ through the existing SlimData batcher. Each key keeps its 30-day TTL. Wake-up
 writes, the PromQL recovery checkpoint, queue acceptance and strict claims keep
 their existing durability rules.
 
-The leader can reduce a function only after a successful pass for that function
-under its current leadership and consensus tokens. An interrupted read leaves
-the previous timestamps intact. After a failed pass the worker retries on the
-next cycle. This check also applies without per-pod admission. The
-[activity counters](opentelemetry.md#function-activity) describe the work on
-each node.
+The leader must have read every timestamp used by a reduction under the
+current leadership and consensus tokens. This includes direct dependents
+and, for functions listening to all requests, the entire inventory. A failed
+pass invalidates the view. A stalled pass lets the last view expire after
+three seconds or three configured history delays, whichever is longer.
+Age starts at the beginning of the pass and uses a monotonic clock.
+
+An active local call prevents reduction even when its checkpoint is late.
+For a pass proposing at least one reduction, the leader also checks each
+other serving gateway once via the private scaling client. The read-only
+`GET /internal/scaling/activity` response lists functions with active calls
+or calls that finished since the start of the last completed checkpoint
+pass. This protects a stream whose gateway lost Raft connectivity while
+its HTTP connections stayed open. No call bodies or per-event reports are
+sent. All reductions share a single one-second deadline for this check.
+
+Keep application peer access available on the configured private listener.
+An unreachable or older gateway without the endpoint holds reductions
+until contact resumes, the upgrade completes or discovery removes that
+gateway. An unready or draining pod may still be serving a stream. The
+leader rechecks activity and view validity before dispatch. A check cannot
+revoke an already submitted replica write. See the
+[activity counters](opentelemetry.md#function-activity).
 
 ### Coordinating HTTP capacity
 

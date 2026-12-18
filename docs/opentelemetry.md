@@ -176,7 +176,7 @@ Scrape `/metrics` for the two Prometheus series below. Both use `direction` (`in
 
 ## Function activity
 
-The `SlimFaas.Activity` meter has three instruments. Each gateway exports
+The `SlimFaas.Activity` meter has four instruments. Each gateway exports
 these cumulative values through `/metrics` without function or node labels.
 
 | Instrument | Prometheus series | What it measures |
@@ -184,6 +184,7 @@ these cumulative values through `/metrics` without function or node labels.
 | `read_barrier` | `slimfaas_activity_read_barrier_count` and `_sum` | Successful activity barriers and their total elapsed milliseconds, including leader discovery, local application and lease checks |
 | `keys` | `slimfaas_activity_keys` | Requested keys examined in completed snapshot reads, including absent and expired keys |
 | `checkpoints` | `slimfaas_activity_checkpoints` | Completed writes of individual last-call timestamps |
+| `peer_checks` | `slimfaas_activity_peer_checks` | Outbound activity checks attempted before reducing replicas, shared by all candidates in the pass |
 
 For a stable inventory, divide the increase in keys by the increase in barrier
 count over complete passes. A gateway tracking 100 functions should report a

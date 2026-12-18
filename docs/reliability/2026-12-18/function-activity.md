@@ -7,6 +7,12 @@ already groups reads in `833be314`. The control below restores one read and
 one awaited write per changed function on otherwise identical code. It isolates
 the algorithm from the other changes in #614.
 
+The [review follow-up](activity-review.md) combines the partition and SSE
+tests, compares production B before and after the fixes, and checks for
+duplex failures and POST fallbacks explicitly. The tables here retain the
+original measurements and instrumentation at `836f9975`. The current probe
+patch and controller include the additional checks.
+
 ## Decision
 
 Keep B. The production binary has one consistent activity read per nonempty
@@ -148,6 +154,9 @@ and 60 queue receipts succeeded. It is excluded from the duplex comparison.
 The measured build waits for consensus before the first exchange and shortens
 the retry interval. The Local controller requires two followers with advancing
 duplex page counts and no reconnect during either measurement window.
+These original checks could miss a fallback just before the last scrape.
+The [updated validator](activity-review.md#benchmark-controls) also checks
+the new counters on both followers.
 
 ## Workload and counters
 

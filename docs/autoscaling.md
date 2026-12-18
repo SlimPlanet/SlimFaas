@@ -53,10 +53,11 @@ SlimFaas combines **two complementary autoscaling systems**:
 
 After an election or loss of consensus, SlimFaas defers reductions until the
 leader has [synchronized activity](how-it-works.md#synchronizing-function-activity)
-for the function again. A failed synchronization also suspends reductions.
-The next successful pass restores normal evaluation. Wake-up and dependency
-ordering continue during recovery. The scaling preview uses the same check and
-reports `MissingGateway` when an incomplete view blocks a reduction.
+for all functions influencing that decision. A failed or overdue pass also
+suspends reductions. Wake-up and dependency ordering continue during recovery.
+The preview reports `MissingGateway` for incomplete local coverage. Only
+live reductions trigger the final check of other gateways for active HTTP
+calls, so a preview can recommend a reduction that the leader then holds.
 
 When the Prometheus-based AutoScaler is enabled for a function (`SlimFaas/Scale` has at least one trigger), **scale-to-zero is allowed only if both systems agree**: the HTTP/schedule logic must decide that the function can go down to `MinIdleReplicas = 0`, *and* the metrics-based AutoScaler must also compute a desired replica count of `0`. If metrics still indicate that capacity is needed (`desired > 0`), SlimFaas keeps at least one replica running even if HTTP activity is idle. An empty `Triggers` list disables this metric veto.
 

@@ -10,6 +10,11 @@ The [three-gateway experiment](reliability/2026-12-18/function-activity.md)
 compares per-function reads, grouped reads, duplex peer updates and a longer
 checkpoint interval. Its patch applies only to a disposable source export.
 The normal runtime always groups activity reads.
+Use a fresh gateway set with a fixed inventory for each run. The controller
+retries a scrape that splits one pass and rejects persistent discrepancies.
+For C and D, rebuild the experimental binary with the updated patch to
+record failed exchanges and POST fallbacks. See the [review results and
+validation limits](reliability/2026-12-18/activity-review.md).
 
 For a paced mix, add `--requests-per-second 80 --stream-delay-ms 3000` to the
 [admission driver](#per-pod-admission). The rate schedules starts relative to
