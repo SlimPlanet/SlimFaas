@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metadata, check_published_file, download,
                          emit, export_signature, gh, gh_items, make_inventory, next_version, python_version, run, sha256,
@@ -18,6 +20,9 @@ from release_lib import (NPM_PACKAGE, REPOSITORY, ROOT, SHA, TITLE, check_metada
 COSIGN_IMAGE_WITHOUT_SIGNATURE = 10
 REGISTRY_INDEXING_TIMEOUT_SECONDS = 900
 REGISTRY_INDEXING_RETRY_INTERVAL_SECONDS = 10
+NPM_TAG_TIMEOUT_SECONDS = 120
+NPM_TAG_RETRY_INTERVAL_SECONDS = 5
+NPM_TAG_REQUEST_TIMEOUT_SECONDS = 10
 
 
 def find_release(version):
@@ -319,6 +324,49 @@ def parse_npm_dist_tags(output):
     return tags
 
 
+def wait_for_npm_dist_tag(destination, version):
+    """Poll the public endpoint used by npm dist-tag ls without repeating the write."""
+    package = urllib.parse.quote(NPM_PACKAGE, safe="@")
+    url = f"https://registry.npmjs.org/-/package/{package}/dist-tags"
+    expected = f"{NPM_PACKAGE}@{destination} to point to {version}"
+    start = time.monotonic()
+    deadline = start + NPM_TAG_TIMEOUT_SECONDS
+    observation = "no response"
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with urllib.request.urlopen(url, timeout=min(NPM_TAG_REQUEST_TIMEOUT_SECONDS, remaining)) as response:
+                tags = parse_npm_dist_tags(response.read())
+            actual = tags.get(destination)
+            if actual == version:
+                if time.monotonic() <= deadline:
+                    return
+                observation = "matching response arrived after the deadline"
+                break
+            observation = "tag missing" if actual is None else f"observed {actual!r}"
+        except urllib.error.HTTPError as error:
+            if error.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            error.close()
+            observation = f"HTTP {error.code}"
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, TimeoutError):
+                raise
+            observation = "connection timed out"
+        except TimeoutError:
+            observation = "read timed out"
+
+        now = time.monotonic()
+        # Reserve one second for a final read instead of sleeping through the deadline.
+        delay = min(NPM_TAG_RETRY_INTERVAL_SECONDS, deadline - now - 1)
+        if delay <= 0:
+            break
+        print(f"Waiting for {expected} ({now - start:.1f}s / {NPM_TAG_TIMEOUT_SECONDS}s), "
+              f"{observation}. Next check in {delay:.1f}s.", flush=True)
+        time.sleep(delay)
+    raise ValueError(f"npm dist-tag verification timed out ({NPM_TAG_TIMEOUT_SECONDS}s limit). "
+                     f"Expected {expected}, {observation}.")
+
+
 def finalize(directory, manifest):
     wait_for_registry_indexing(directory, manifest["version"])
     for image in manifest["images"]:
@@ -337,10 +385,7 @@ def finalize(directory, manifest):
             raise ValueError("Refusing to move latest backwards; this release has been superseded")
     # npm >=11.21 supports OIDC for dist-tag operations as well as publish.
     run("npm", "dist-tag", "add", f"{NPM_PACKAGE}@{manifest['version']}", destination)
-    tags = parse_npm_dist_tags(run("npm", "view", NPM_PACKAGE, "dist-tags", "--json", capture=True))
-    if tags.get(destination) != manifest["version"]:
-        raise ValueError(f"npm channel promotion failed. Expected {NPM_PACKAGE}@{destination} "
-                         f"to point to {manifest['version']}")
+    wait_for_npm_dist_tag(destination, manifest["version"])
     for image in manifest["images"]:
         run("regctl", "image", "copy", f"{image['name']}@{image['digest']}", f"{image['name']}:{destination}")
         if image_digest(f"{image['name']}:{destination}") != image["digest"]:
