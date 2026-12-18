@@ -99,8 +99,7 @@ public sealed class ScalingSimulationService(IReplicasService replicas, AutoScal
         (context, evaluation) = environment.Include(context, evaluation);
         function = context.Function;
         var calculation = ScalingDecisionCalculator.NeedsMetrics(context, evaluation)
-            ? MetricsScalingCalculator.Calculate(function.Scale, function.Replicas, function.ReplicasMin,
-                function.Scale?.ReplicaMax, context.NowSeconds, evaluation!, history) : null;
+            ? ScalingDecisionCalculator.PreviewMetrics(context, evaluation!, history) : null;
         var sourceDiagnostics = (function.Scale?.Sources ?? []).Where(s => s is not null).Select(s =>
         {
             var resolved = ExternalMetricsSource.Resolve(function.Namespace, function.Deployment, function.Scale!, s.Name);

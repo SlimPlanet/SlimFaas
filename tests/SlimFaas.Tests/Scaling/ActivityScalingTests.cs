@@ -18,6 +18,22 @@ namespace SlimFaas.Tests.Scaling;
 public sealed class ActivityScalingTests
 {
     [Fact]
+    public async Task Starting_a_call_during_dispatch_revokes_the_next_reduction()
+    {
+        var fixture = new ScalingTestFixture();
+        await fixture.SetFunctions(functions: [
+            new("first", "default", [], new(), 1),
+            new("second", "default", [], new(), 1)
+        ]);
+        fixture.Http.ConfirmView(["first", "second"], default, default);
+        fixture.Kubernetes.Setup(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "first")))
+            .Callback(() => fixture.Http.BeginActiveCall("second")).ReturnsAsync((ReplicaRequest request) => request);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "first")), Times.Once);
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "second")), Times.Never);
+    }
+
+    [Fact]
     public async Task Invalidating_after_wake_revokes_the_remaining_reductions()
     {
         var fixture = new ScalingTestFixture();

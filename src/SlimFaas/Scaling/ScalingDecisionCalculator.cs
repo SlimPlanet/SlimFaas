@@ -12,6 +12,14 @@ internal static class ScalingDecisionCalculator
         evaluation is not null && (context.Function.Replicas > 0 ||
             ((ExternalWake(context, evaluation) || context.StreamDemand > 0 || context.HttpDemand > 0) && context.DependenciesReady));
 
+    internal static MetricsScalingDecision PreviewMetrics(ScalingFunctionContext context, ScalerEvaluation evaluation,
+        ScalingHistory history)
+    {
+        var function = context.Function;
+        return MetricsScalingCalculator.Calculate(function.Scale, function.Replicas, function.ReplicasMin,
+            function.Scale?.ReplicaMax, context.NowSeconds, evaluation, history);
+    }
+
     internal static ScalingDecision Calculate(ScalingFunctionContext context, ScalerEvaluation? evaluation,
         MetricsScalingDecision? metrics, IReadOnlyList<ScalingSourceDiagnostic>? sources = null)
     {

@@ -255,16 +255,19 @@ public class ReplicasService(
             {
                 if (reductions is not null)
                 {
+                    var checkedInputs = environment;
                     if (clients is not null && tracker is not null && currentDeployments.SlimFaas.Pods.Count > 1)
                     {
                         var remote = await ScalingLeaderClient.PendingCallsAsync(clients, tracker.NodeId,
                             currentDeployments, slimFaasOptions.Value, kubeNamespace, leadership);
-                        RecheckReductions(reductions, environment, evaluations, remote, diagnosticSession);
+                        checkedInputs = RecheckReductions(reductions, environment, evaluations, remote, diagnosticSession);
                     }
                     foreach (var (function, decision, scale) in reductions)
                     {
-                        if (leadership.IsCancellationRequested || !ReferenceEquals(historyHttpService.View, environment.Activity))
-                            break;
+                        // A preceding ScaleAsync may itself publish a new inventory or start work.
+                        if (leadership.IsCancellationRequested || !ReferenceEquals(Deployments, checkedInputs.Deployments) ||
+                            !ReferenceEquals(historyHttpService.View, environment.Activity)) break;
+                        if (HasNewActivity(function, checkedInputs)) continue;
                         tasks.Add(ApplyScaleAsync(decision, scale, diagnosticSession, false, kubeNamespace, function, leadership));
                     }
                 }
@@ -311,7 +314,7 @@ public class ReplicasService(
 
     // Peer I/O is the last await before reductions. Capture demand once afterwards,
     // reusing provider results only while their source and expiry still match.
-    private void RecheckReductions(
+    private ScalingEnvironment RecheckReductions(
         List<(DeploymentInformation Function, ScalingDecision Decision, ScaleConfig? Scale)> reductions,
         ScalingEnvironment original, Dictionary<string, ScalerEvaluation> evaluations, HashSet<string>? remote, string? session)
     {
@@ -321,8 +324,9 @@ public class ReplicasService(
             current.SlimFaas.Pods.Any(p => !peers.Any(old => old.Name == p.Name && old.Uid == p.Uid &&
                 old.Started == p.Started && old.IsTerminating == p.IsTerminating)))
         {
+            foreach (var (_, decision, scale) in reductions) Hold(decision, scale);
             reductions.Clear();
-            return;
+            return original;
         }
 
         var now = _nowProvider();
@@ -354,18 +358,32 @@ public class ReplicasService(
                 evaluations.TryGetValue(name, out var evaluation);
                 (context, evaluation) = fresh.Include(context, evaluation);
                 // Reuse the preview calculation. No second recommendation or policy debit.
-                var config = context.Function.Scale;
                 var metrics = ScalingDecisionCalculator.NeedsMetrics(context, evaluation)
-                    ? MetricsScalingCalculator.Calculate(config, function.Replicas, context.Function.ReplicasMin,
-                        config?.ReplicaMax, seconds, evaluation!, autoScaler.CaptureHistory(name)) : null;
+                    ? ScalingDecisionCalculator.PreviewMetrics(context, evaluation!, autoScaler.CaptureHistory(name)) : null;
                 if (ScalingDecisionCalculator.Calculate(context, evaluation, metrics).Target == decision.Target)
                     return false;
             }
+            Hold(decision, scale);
+            return true;
+        });
+        return fresh;
+
+        void Hold(ScalingDecision decision, ScaleConfig? scale) =>
             diagnostics?.Record(decision with { Application = "NotRequired", Target = decision.CurrentReplicas,
                 Action = "Hold", Reasons = [.. decision.Reasons, new("MissingGateway", "Demand changed or is incomplete.")] },
                 scale, session);
-            return true;
-        });
+    }
+
+    private bool HasNewActivity(DeploymentInformation target, ScalingEnvironment snapshot)
+    {
+        foreach (var source in snapshot.Deployments.Functions)
+        {
+            if (!target.ReplicasStartAsSoonAsOneFunctionRetrieveARequest &&
+                source.Deployment != target.Deployment && source.DependsOn?.Contains(target.Deployment) != true) continue;
+            if (historyHttpService.HasActiveCalls(source.Deployment) ||
+                historyHttpService.GetTicksLastCall(source.Deployment) > snapshot.HttpTicks[source.Deployment]) return true;
+        }
+        return false;
     }
 
     internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc) => CaptureEnvironment(Deployments, nowUtc);
