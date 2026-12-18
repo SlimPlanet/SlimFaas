@@ -201,7 +201,7 @@ public class ReplicasService(
             .Select(static f => f.Deployment).ToHashSet(StringComparer.Ordinal));
 
         List<Task<ReplicaRequest?>> tasks = new();
-        List<(DeploymentInformation Function, ScalingDecision Decision, ScaleConfig? Scale)>? reductions = null;
+        List<(DeploymentInformation Function, ScalingDecision Decision)>? reductions = null;
 
         foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
         {
@@ -213,8 +213,6 @@ public class ReplicasService(
             int currentScale = deploymentInformation.Replicas;
             evaluations.TryGetValue(deploymentInformation.Deployment, out var evaluation);
             (context, evaluation) = environment.Include(context, evaluation);
-            var appliedScale = environment.Http?.ContainsKey(deploymentInformation.Deployment) == true
-                ? context.Function.Scale : deploymentInformation.Scale;
             MetricsScalingDecision? metrics = null;
             if (ScalingDecisionCalculator.NeedsMetrics(context, evaluation))
                 metrics = autoScaler.ComputeDecision(context.Function, nowUnixSeconds, evaluation!, recordDecision: false);
@@ -243,9 +241,9 @@ public class ReplicasService(
             // are never flagged.
             bool wakeUp = desiredReplicas > currentScale && (metrics is null || desiredReplicas != metrics.Target);
             if (desiredReplicas < currentScale)
-                (reductions ??= []).Add((deploymentInformation, decision, appliedScale));
+                (reductions ??= []).Add((deploymentInformation, decision));
             else
-                tasks.Add(ApplyScaleAsync(decision, appliedScale, diagnosticSession, wakeUp, kubeNamespace,
+                tasks.Add(ApplyScaleAsync(decision, diagnosticSession, wakeUp, kubeNamespace,
                     deploymentInformation, leadership));
         }
 
@@ -262,13 +260,13 @@ public class ReplicasService(
                             currentDeployments, slimFaasOptions.Value, kubeNamespace, leadership);
                         checkedInputs = RecheckReductions(reductions, environment, evaluations, remote, diagnosticSession);
                     }
-                    foreach (var (function, decision, scale) in reductions)
+                    foreach (var (function, decision) in reductions)
                     {
                         // A preceding ScaleAsync may itself publish a new inventory or start work.
                         if (leadership.IsCancellationRequested || !ReferenceEquals(Deployments, checkedInputs.Deployments) ||
                             !ReferenceEquals(historyHttpService.View, environment.Activity)) break;
                         if (HasNewActivity(function, checkedInputs)) continue;
-                        tasks.Add(ApplyScaleAsync(decision, scale, diagnosticSession, false, kubeNamespace, function, leadership));
+                        tasks.Add(ApplyScaleAsync(decision, diagnosticSession, false, kubeNamespace, function, leadership));
                     }
                 }
                 await Task.WhenAll(tasks);
@@ -287,7 +285,7 @@ public class ReplicasService(
         }
     }
 
-    private async Task<ReplicaRequest?> ApplyScaleAsync(ScalingDecision decision, ScaleConfig? configuration, string? session,
+    private async Task<ReplicaRequest?> ApplyScaleAsync(ScalingDecision decision, string? session,
         bool wakeUp, string kubeNamespace, DeploymentInformation function, CancellationToken leadership)
     {
         try
@@ -295,19 +293,20 @@ public class ReplicasService(
             var request = new ReplicaRequest(Replicas: decision.Target, Deployment: function.Deployment,
                 Namespace: kubeNamespace, PodType: function.PodType);
             logger.LogScaleFromTo(request.Deployment, decision.CurrentReplicas, request.Replicas);
-            diagnostics?.Record(decision with { Application = "Sent" }, configuration, session);
+            diagnostics?.Record(decision with { Application = "Sent" }, function.Scale, session);
             if (leadership.IsCancellationRequested) return null;
             var result = await kubernetesService.ScaleAsync(request);
-            if (result is not null && configuration?.Triggers.Count > 0)
+            // Native stream and HTTP triggers also spend the policy budget, even with no configured triggers.
+            if (result is not null && decision.Triggers.Count > 0)
                 autoScaler.RecordAppliedDecision(decision.Function, new DateTimeOffset(_nowProvider()).ToUnixTimeSeconds(),
                     decision.CurrentReplicas, result.Replicas, wakeUp);
             diagnostics?.Record(decision with { Application = result is null ? "Failed" : "Accepted",
-                AcceptedReplicas = result?.Replicas }, configuration, session);
+                AcceptedReplicas = result?.Replicas }, function.Scale, session);
             return result;
         }
         catch
         {
-            diagnostics?.Record(decision with { Application = "Failed" }, configuration, session);
+            diagnostics?.Record(decision with { Application = "Failed" }, function.Scale, session);
             throw;
         }
     }
@@ -315,7 +314,7 @@ public class ReplicasService(
     // Peer I/O is the last await before reductions. Capture demand once afterwards,
     // reusing provider results only while their source and expiry still match.
     private ScalingEnvironment RecheckReductions(
-        List<(DeploymentInformation Function, ScalingDecision Decision, ScaleConfig? Scale)> reductions,
+        List<(DeploymentInformation Function, ScalingDecision Decision)> reductions,
         ScalingEnvironment original, Dictionary<string, ScalerEvaluation> evaluations, HashSet<string>? remote, string? session)
     {
         var current = Deployments;
@@ -324,7 +323,7 @@ public class ReplicasService(
             current.SlimFaas.Pods.Any(p => !peers.Any(old => old.Name == p.Name && old.Uid == p.Uid &&
                 old.Started == p.Started && old.IsTerminating == p.IsTerminating)))
         {
-            foreach (var (_, decision, scale) in reductions) Hold(decision, scale);
+            foreach (var (function, decision) in reductions) Hold(decision, function.Scale);
             reductions.Clear();
             return original;
         }
@@ -349,7 +348,7 @@ public class ReplicasService(
         long max = fresh.HttpTicks.Values.DefaultIfEmpty().Max();
         reductions.RemoveAll(candidate =>
         {
-            var (prior, decision, scale) = candidate;
+            var (prior, decision) = candidate;
             string name = prior.Deployment;
             var function = previous is null ? prior : current.FindFunction(name);
             if (function is not null && stale?.Contains(name) != true)
@@ -363,7 +362,7 @@ public class ReplicasService(
                 if (ScalingDecisionCalculator.Calculate(context, evaluation, metrics).Target == decision.Target)
                     return false;
             }
-            Hold(decision, scale);
+            Hold(decision, prior.Scale);
             return true;
         });
         return fresh;

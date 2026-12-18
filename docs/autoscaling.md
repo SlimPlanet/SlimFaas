@@ -1,9 +1,11 @@
 # SlimFaas Autoscaling Guide
 
-[Durable Streams](streams.md) provide a native per-function work signal without
-an exporter. Runnable retained lag includes callback waits once and excludes
-terminal failures; it respects dependency readiness, concurrency, scaling
-policies and replica bounds. Passive history/dashboard reads create no demand.
+[Durable Streams](streams.md#counters-and-scaling) provide a native per-function
+`stream_work` signal without an exporter. Its `AverageValue` target is
+`ceil(work / NumberParallelRequestPerPod)`. For example, two outstanding
+messages with one slot per replica request two replicas, regardless of how
+many are running. Scaling policies apply even with an empty `Triggers` list.
+Passive history and dashboard reads create no demand.
 
 > End-to-end autoscaling for SlimFaas functions:
 > **HTTP activity & schedules + PromQL metrics, with opt-in external-metric wake-up**

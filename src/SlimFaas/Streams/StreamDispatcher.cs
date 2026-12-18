@@ -129,7 +129,7 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
         }
     }
 
-    private async Task DispatchAsync(DurableStreamDefinition definition, DeploymentInformation function, CancellationToken cancellationToken)
+    internal async Task DispatchAsync(DurableStreamDefinition definition, DeploymentInformation function, CancellationToken cancellationToken)
     {
         var payload = state.Invoke();
         var subscription = DurableStreamStore.Subscription(payload, definition.Name, function.Deployment);
@@ -150,8 +150,16 @@ public sealed class StreamDispatcher(IStreamService service, ISupplier<SlimDataP
         var ready = function.Pods.Where(pod => pod.Ready == true && !pod.IsTerminating && !string.IsNullOrEmpty(pod.Ip))
             .DistinctBy(Identity, StringComparer.Ordinal).ToArray();
         var targetIds = ready.Select(Identity).ToArray();
-        var candidates = ready.AsValueEnumerable().Where(pod => localConnections is null || localConnections.Contains(pod.Ip))
-            .OrderBy(pod => runningByReplica.GetValueOrDefault(Proxy.RoutingTarget(pod))).ToArray();
+        var eligible = localConnections is null ? ready : ready.Where(pod => localConnections.Contains(pod.Ip)).ToArray();
+        if (eligible.Length == 0) return;
+        // The committed cursor advances with new messages, even when each delivery finishes before the next append.
+        // Rotate ties only. A less busy replica still takes precedence.
+        int start = subscription.DeliveryMode == StreamDeliveryMode.Single
+            ? (int)((subscription.NextSequence - 1) % eligible.Length) : 0;
+        var candidates = ValueEnumerable.Range(0, eligible.Length)
+            .OrderBy(i => runningByReplica.GetValueOrDefault(Proxy.RoutingTarget(eligible[i])))
+            .ThenBy(i => i < start ? i + eligible.Length : i)
+            .Select(i => eligible[i]).ToArray();
         foreach (var pod in candidates)
         {
             var latest = state.Invoke();

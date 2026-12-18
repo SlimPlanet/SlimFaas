@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using SlimData;
 using SlimData.Commands;
+using SlimFaas.Database;
 using SlimFaas.Endpoints;
 using SlimFaas.Kubernetes;
 using SlimFaas.Options;
@@ -25,6 +26,52 @@ namespace SlimFaas.Tests.Endpoints;
 
 public sealed class StreamEndpointTests
 {
+    [Fact]
+    public async Task Single_orders_rotate_across_idle_replicas_and_prefer_lower_occupancy()
+    {
+        var fixture = new Fixture(true);
+        await fixture.Configure("orders");
+        await fixture.Service.MutateAsync(new()
+            { Action = DurableStreamAction.Subscribe, Stream = "orders", Function = "worker" }, default);
+        var supplier = new Mock<ISupplier<SlimDataPayload>>();
+        supplier.Setup(item => item.Invoke()).Returns(() => fixture.Payload);
+        var sender = new Mock<ISendClient>();
+        sender.Setup(item => item.SendStreamHttpRequestAsync(It.IsAny<CustomRequest>(),
+                It.IsAny<SlimFaasDefaultConfiguration>(), It.IsAny<string>(), It.IsAny<CancellationTokenSource>(), "127.0.0.1"))
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK));
+        using var dispatcher = new StreamDispatcher(fixture.Service, supplier.Object, new MemoryReplicasService(),
+            Mock.Of<IMasterService>(), new SlimDataMock(), sender.Object, new(NullLogger<WebSocketConnectionRegistry>.Instance),
+            Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions()), Mock.Of<INamespaceProvider>(),
+            NullLogger<StreamDispatcher>.Instance, new());
+        static PodInformation Pod(string name) =>
+            new(name, true, true, "127.0.0.1", "worker") { RoutingKey = name };
+        var worker = new DeploymentInformation("worker", "default",
+            [Pod("a"), Pod("starting") with { Ready = false }, Pod("b"), Pod("stopping") with { IsTerminating = true },
+                Pod("c"), Pod("d")], new(), 4, NumberParallelRequestPerPod: 2);
+        byte[] body = MemoryPack.MemoryPackSerializer.Serialize(new CustomRequest([], [], "worker", "/compute", "POST", ""));
+        Task<DurableStreamMutationResult> Append() => fixture.Service.MutateAsync(new()
+            { Action = DurableStreamAction.Append, Stream = "orders", Value = body }, default);
+        Task Dispatch() => dispatcher.DispatchAsync(DurableStreamStore.Definition(fixture.Payload, "orders")!, worker, default);
+        for (int i = 0; i < 8; i++)
+        {
+            await Append();
+            await Dispatch();
+        }
+        Assert.Equal(["a", "b", "c", "d", "a", "b", "c", "d"], fixture.Activity.GetRecent()
+            .Where(item => item.Type == "stream_delivery").Select(item => item.TargetPod));
+
+        await Append();
+        await fixture.Service.MutateAsync(new()
+        {
+            Action = DurableStreamAction.Reserve, Stream = "orders", Function = "worker", Owner = "leader", Replica = "b"
+        }, default);
+        var appended = await Append();
+        await Dispatch();
+        var last = DurableStreamStore.Delivery(fixture.Payload, "orders", "worker", appended.MessageId!);
+        Assert.Equal("Acknowledged", last!.State);
+        Assert.NotEqual("b", last.Replica);
+    }
+
     [Fact]
     public async Task Catalog_pages_preserve_ordinal_cursors_lookahead_revision_and_single_stream_projection()
     {
