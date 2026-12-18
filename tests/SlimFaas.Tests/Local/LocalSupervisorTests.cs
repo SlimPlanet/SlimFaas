@@ -7,6 +7,18 @@ namespace SlimFaas.Tests.Local;
 public sealed class LocalSupervisorTests
 {
     [Fact]
+    public void NodePortProbe_DetectsAnIPv4WildcardListenerAndAllowsReuseAfterShutdown()
+    {
+        using var listener = new TcpListener(IPAddress.Any, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        Assert.False(LocalManifestLoader.IsTcpPortAvailable(port, checkAllInterfaces: true));
+        listener.Stop();
+        Assert.True(LocalManifestLoader.IsTcpPortAvailable(port, checkAllInterfaces: true));
+    }
+
+    [Fact]
     public void NodePortProbe_DetectsAnIPv6OnlyListenerAndAllowsReuseAfterShutdown()
     {
         if (!Socket.OSSupportsIPv6)

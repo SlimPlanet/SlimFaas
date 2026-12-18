@@ -177,10 +177,23 @@ jobs:
           $metadataExitCode = $LASTEXITCODE
           .\.sonar\scanner\dotnet-sonarscanner end /d:sonar.token="$env:SONAR_TOKEN" 2>&1 | Tee-Object -FilePath artifacts/sonar-boundary/scanner-end.log
           $scanExitCode = $LASTEXITCODE
-          if ($testExitCode -ne 0) { exit $testExitCode }
-          if ($localExitCode -ne 0) { exit $localExitCode }
-          if ($metadataExitCode -ne 0) { exit $metadataExitCode }
-          if ($scanExitCode -ne 0) { exit $scanExitCode }
+
+          # A passing quality gate can follow a failed test run. Surface each
+          # failure in the Actions summary and preserve the first failing code.
+          $checks = [ordered]@{
+            'Windows .NET tests' = $testExitCode
+            'Managed local smoke test and coverage' = $localExitCode
+            'Sonar project metadata validation' = $metadataExitCode
+            'SonarCloud scanner and quality gate' = $scanExitCode
+          }
+          $exitCode = 0
+          foreach ($check in $checks.GetEnumerator()) {
+            if ($check.Value -ne 0) {
+              Write-Output "::error::$($check.Key) failed with exit code $($check.Value). See the Build and analyze log."
+              if ($exitCode -eq 0) { $exitCode = $check.Value }
+            }
+          }
+          exit $exitCode
 
       - name: Verify completed scan scope and production coverage import
         # A failing test must still fail this job, but must not hide the scope

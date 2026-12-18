@@ -592,8 +592,9 @@ by SlimFaas, and are never stopped by it.
   listening on the configured address and that its health endpoint succeeds.
 - Run `slimfaas local validate` with the same `-f` and `--env-file` options as
   `local up` to check the manifest, interpolation and overlapping port ranges.
-  At startup, `local up` also checks the entrypoint on loopback and the node
-  HTTP, h2c and Raft ports on loopback and all interfaces before opening state.
+  Before opening state, `local up` checks the entrypoint on IPv4 loopback.
+  For node HTTP, h2c and Raft ports, it also checks all IPv4 interfaces and,
+  when IPv6 is available, both IPv6-only and dual-stack bindings.
 - If a cluster port is already in use, wait for the previous supervisor to
   exit. On macOS, use `lsof -nP -iTCP:30021 -sTCP:LISTEN` with the reported
   port to identify the listener. If an earlier run left a node behind, verify
