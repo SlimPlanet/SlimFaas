@@ -151,6 +151,41 @@ public sealed class HttpAdmissionGatewayTests
     }
 
     [Theory]
+    [InlineData(AdmissionMode.Local, false)]
+    [InlineData(AdmissionMode.Local, true)]
+    [InlineData(AdmissionMode.Strict, false)]
+    [InlineData(AdmissionMode.Strict, true)]
+    public async Task Sync_activity_identifies_the_admitted_replica_on_both_hops(AdmissionMode mode, bool fail)
+    {
+        var gateway = new Gateway(mode);
+        if (mode == AdmissionMode.Local)
+            gateway.Function = gateway.Function with { Pods = [Pod with { RoutingKey = Pod.Name }] };
+        var tracker = new NetworkActivityTracker();
+        using var client = new HttpClient(new HttpMessageHandlerStub((_, _) =>
+            fail ? throw new HttpRequestException("Response lost") : Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))));
+        var sender = new SendClient(client, NullLogger<SendClient>.Instance,
+            Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions()), Mock.Of<INamespaceProvider>(), tracker);
+        await using var services = new ServiceCollection().AddSingleton(gateway.Service).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Request.Method = "POST";
+
+        var result = await SyncFunctionEndpoints.HandleSyncFunction("worker", "/work", context,
+            NullLogger<SyncFunction>.Instance, new(), sender, gateway.Replicas.Object, Mock.Of<IJobService>(),
+            Mock.Of<IWebSocketSendClient>(), Mock.Of<IWebSocketFunctionRepository>(), tracker);
+
+        if (fail) Assert.Equal(503, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
+        else Assert.Same(Results.Empty, result);
+        var events = tracker.GetRecent().Where(e => e.Target == "worker").Select(StatusStreamPrivacy.ForBrowser).ToArray();
+        var pod = Assert.Single(StatusStreamPrivacy.ForBrowser(FunctionEndpointsHelpers.MapToFunctionStatusDetailed(gateway.Function)).Pods);
+        string target = mode == AdmissionMode.Local ? pod.Name : pod.Identity;
+        Assert.Collection(events,
+            sent => Assert.Equal(NetworkActivityTracker.EventTypes.RequestOut, sent.Type),
+            ended => Assert.Equal(NetworkActivityTracker.EventTypes.RequestEnd, ended.Type));
+        Assert.All(events, e => Assert.Equal(target, e.TargetPod));
+        Assert.Equal(events[0].Id, events[1].CorrelationId);
+    }
+
+    [Theory]
     [InlineData(AdmissionMode.Local)]
     [InlineData(AdmissionMode.Strict)]
     public async Task Releasing_a_slot_wakes_one_waiter_and_cancellation_removes_it(AdmissionMode mode)
