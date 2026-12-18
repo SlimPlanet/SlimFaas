@@ -51,6 +51,19 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
                 runpy.run_path(str(path), run_name="__main__")
             self.assertIs(json.loads((output / "status.json").read_text())["passed"], False)
 
+    def test_activity_cycles_require_a_long_production_run_and_two_idle_workers(self):
+        required = ["--runtime", "gateway", "--worker", "worker", "--output"]
+        for invalid in (["--sequence", "B", "--functions", "3"],
+                        ["--sequence", "C", "--functions", "100", "--messages", "1200"],
+                        ["--sequence", "B", "--functions", "2", "--messages", "1200"]):
+            self.reject("run-activity-comparison.py", ["--cycle-idle", *invalid, *required], "Cycling requires")
+        self.reject("run-activity-comparison.py", ["--driver-image=--privileged", *required], "image name")
+        controller = runpy.run_path(str(Path(__file__).with_name("run-activity-comparison.py")))
+        manifest = controller["manifest"]
+        timeout = "SlimFaas/TimeoutSecondBeforeSetReplicasMin"
+        self.assertNotIn(timeout, manifest(Path("worker"), Path("test"), 100))
+        self.assertEqual(2, manifest(Path("worker"), Path("test"), 100, cycle=True).count(timeout))
+
     def test_activity_variants_require_the_expected_barriers_and_live_followers(self):
         comparison = runpy.run_path(str(Path(__file__).with_name("run-activity-comparison.py")))
         verify = comparison["validate"]

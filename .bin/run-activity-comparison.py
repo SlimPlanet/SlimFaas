@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the isolated activity experiment with the standard Local supervisor and admission driver."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ CHAOS = runpy.run_path(str(ROOT / ".bin/test-slimdata-local-chaos.py"))
 PORTS = (30121, 30122, 30123)
 
 
-def manifest(worker, run, functions):
+def manifest(worker, run, functions, cycle=False):
     def function(active):
         return {"command": ["dotnet", str(worker)], "workingDirectory": str(worker.parent),
                 "environment": {"SlimFaas__BaseUrl": "http://127.0.0.1:30120", "AdmissionTour": "true",
@@ -26,13 +27,17 @@ def manifest(worker, run, functions):
                 "annotations": {"SlimFaas/Function": "true", "SlimFaas/MinIdleReplicas": "1" if active else "0",
                                 "SlimFaas/NumberParallelRequest": "2", "SlimFaas/NumberParallelRequestPerPod": "2"}}
 
+    inventory = {"fibonacci2": function(True), **{f"idle-{i}": function(False) for i in range(1, functions)}}
+    if cycle:
+        for name in ("idle-1", "idle-2"):
+            inventory[name]["annotations"]["SlimFaas/TimeoutSecondBeforeSetReplicasMin"] = "2"
     return CHAOS["manifest_yaml"]({
         "schemaVersion": 1, "name": "activity",
         "cluster": {"nodes": 3, "entrypointPort": 30120, "nodeHttpPortBase": PORTS[0],
                     "nodeH2cPortBase": 30131, "raftPortBase": 3362, "nodeLogLevel": "Warning"},
         "processPorts": {"from": 6100, "to": 7100},
         "state": {"mode": "persistent", "directory": str(run / "state")},
-        "functions": {"fibonacci2": function(True), **{f"idle-{i}": function(False) for i in range(1, functions)}}})
+        "functions": inventory})
 
 
 def counters(data):
@@ -82,6 +87,45 @@ def validate(before, after, variant, functions):
         raise RuntimeError(f"Unexpected number of duplex followers: {followers}")
 
 
+def cycle_functions(run, port):
+    # The first receipt proves that the mixed workload has started. Keep
+    # these additional wake requests out of the driver's latency samples.
+    CHAOS["wait_until"]("first receipt", lambda: any((run / "receipts").glob("compute-*.jsonl")), 25)
+    origin = time.monotonic()
+
+    def cycle(name, offset):
+        def status():
+            code, _, data = CHAOS["request"](port, "/status-function/" + name)
+            if code != 200:
+                raise RuntimeError(f"Missing status for {name}")
+            return json.loads(data)
+
+        def idle():
+            state = status()
+            return state["NumberRequested"] == state["NumberReady"] == 0
+
+        for index in range(2):
+            time.sleep(max(0, origin + offset + 8 * index - time.monotonic()))
+            if not idle():
+                raise RuntimeError(f"{name} did not start at zero")
+            start = time.monotonic()
+            utc = time.time()
+            code, _, data = CHAOS["request"](port, f"/function/{name}/hello/review", timeout=20)
+            awake = time.monotonic()
+            if code != 200 or b"Hello" not in data:
+                raise RuntimeError(f"Wake failed for {name}")
+            CHAOS["wait_until"]("ready " + name, lambda: status()["NumberReady"] > 0, 5)
+            CHAOS["wait_until"]("zero " + name, idle, 20)
+            with (run / f"{name}.jsonl").open("a") as out:
+                print(json.dumps(dict(utc=utc, wake=awake-start, idle=time.monotonic()-awake)), file=out)
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(cycle, "idle-1", 0)
+        second = pool.submit(cycle, "idle-2", 3)
+        first.result()
+        second.result()
+
+
 def execute(args, run, variant, functions, repetition):
     run.mkdir()
     (run / ".keep").touch()
@@ -96,15 +140,23 @@ def execute(args, run, variant, functions, repetition):
 
     check("startup")
     spec = run / "activity.yaml"
-    spec.write_text(manifest(args.worker, run, functions))
+    spec.write_text(manifest(args.worker, run, functions, args.cycle_idle))
     env = {"ACTIVITY_PROBE": variant, "SlimData__SnapshotIntervalEntries": "1000000",
            "SlimData__SnapshotIntervalBytes": "1073741824"}
     runtime = [str(args.runtime), "local", "up", "-f", str(spec)]
-    load = ["dotnet", str(args.driver), "admission", "--scenario", "mixed", "--mode", "Default",
+    command = ["dotnet", str(args.driver)]
+    address = "127.0.0.1"
+    if args.driver_image:
+        address = "host.containers.internal"
+        command = ["podman", "run", "--rm", "--pull=never", "--cpus=2",
+                   "-v", f"{args.driver.parent}:/driver:ro", "-v", f"{run}:/output",
+                   args.driver_image, "dotnet", "/driver/" + args.driver.name]
+    output_root = Path("/output") if args.driver_image else run
+    load = [*command, "admission", "--scenario", "mixed", "--mode", "Default",
             "--build", f"{variant}-{functions}", "--repetition", str(repetition),
-            "--node-urls", ",".join(f"http://127.0.0.1:{port}" for port in PORTS),
-            "--concurrency", "256", "--messages", "240", "--requests-per-second", "80",
-            "--stream-delay-ms", "3000", "--receipts", str(run / "receipts"), "--output", str(run)]
+            "--node-urls", ",".join(f"http://{address}:{port}" for port in PORTS),
+            "--concurrency", "256", "--messages", str(args.messages), "--requests-per-second", "80",
+            "--stream-delay-ms", "3000", "--receipts", str(output_root / "receipts"), "--output", str(output_root)]
     (run / "inputs.json").write_text(json.dumps(dict(runtime=runtime, load=load, env=env, hashes={
         str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.runtime, args.driver, args.worker, spec, Path(__file__))})))
     (run / "status.json").write_text('{"passed":false}')
@@ -139,6 +191,10 @@ def execute(args, run, variant, functions, repetition):
                     continue
                 with subprocess.Popen(load, stdout=output, stderr=subprocess.STDOUT) as driver:
                     try:
+                        if args.cycle_idle:
+                            leader, = [port for port in PORTS if b"slimdata_raft_has_leader_lease 1\n" in
+                                       (run / f"before-{port}.prom").read_bytes()]
+                            cycle_functions(run, leader)
                         while driver.poll() is None:
                             check("load and drain")
                             time.sleep(1)
@@ -157,6 +213,10 @@ def execute(args, run, variant, functions, repetition):
 
     validate(read("idle"), read("before"), variant, functions)
     validate(read("before"), read("after"), variant, functions)
+    if args.cycle_idle:
+        key = "slimfaas_activity_peer_checks"
+        if not any(b.get(key, 0) > a.get(key, 0) for a, b in zip(read("before"), read("after"), strict=True)):
+            raise RuntimeError("No activity check observed during reductions")
     result = json.loads((run / "admission.json").read_text())
     if result["Failures"] or result["Integrity"] is not True:
         raise RuntimeError(f"Unverified delivery in {run}")
@@ -173,7 +233,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sequence", default="ABCDDCBA")
     parser.add_argument("--functions", type=int, nargs="+", default=[1, 100])
+    parser.add_argument("--cycle-idle", action="store_true", help="wake and drain two idle functions twice during load")
+    parser.add_argument("--messages", type=int, default=240)
+    parser.add_argument("--driver-image", help="run the Linux driver in a local Podman image")
     args = parser.parse_args()
+    if args.driver_image is not None and not args.driver_image[:1].isalnum():
+        parser.error("Use a local Podman image name")
+    if args.messages % 4 or not 4 <= args.messages <= 10000:
+        parser.error("Use a multiple of four between 4 and 10000 messages")
+    if args.cycle_idle and (min(args.functions) < 3 or args.messages < 1200 or set(args.sequence) != {"B"}):
+        parser.error("Cycling requires production B, at least three functions and 1200 messages")
     if not args.sequence or set(args.sequence) - set("ABCD") or any(n < 1 or n > 1000 for n in args.functions):
         parser.error("Expected variants A–D and 1–1000 functions")
     args.runtime, args.worker, args.driver = (p.resolve(strict=True) for p in (args.runtime, args.worker, args.driver))

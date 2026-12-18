@@ -28,9 +28,11 @@ def main():
     parser.add_argument("config")
     parser.add_argument("cluster")
     parser.add_argument("namespace")
-    parser.add_argument("fault", choices=("partition", "slow", "election"))
+    parser.add_argument("fault", choices=("partition", "slow", "election", "publication", "during-check"))
     args = parser.parse_args()
     ns = args.namespace
+    publication = args.fault == "publication"
+    function = "idle-2" if publication else "idle-1"
     require(args.cluster.startswith("activity611-") and ns.startswith("activity-"), "Wrong test scope")
 
     def kube(*command):
@@ -53,10 +55,10 @@ def main():
                    m["slimdata_raft_local_apply_lag"] == 0 for m in map(metrics, range(3)))
 
     def replicas():
-        return get("deployment", "idle-1")["spec"]["replicas"]
+        return get("deployment", function)["spec"]["replicas"]
 
     require(get("namespace", ns)["metadata"]["labels"]["slimfaas-campaign"] == ns, "Unknown campaign")
-    template = get("deployment", "idle-1")["spec"]["template"]
+    template = get("deployment", function)["spec"]["template"]
     require(template["metadata"]["annotations"]["SlimFaas/TimeoutSecondBeforeSetReplicasMin"] == "5", "Wrong idle timeout")
     wait("consensus", converged)
     wait("initial zero", lambda: replicas() == 0)
@@ -86,12 +88,66 @@ def main():
         inside("nsenter", "-t", verified_pid(), "-n", "iptables", action, chain, "-p", "tcp", "--dport", "3262",
                "-m", "comment", "--comment", "activity611-" + uid, "-j", "DROP")
 
-    require("Hello" in request(follower, "function/idle-1/hello/activity"), "Wake failed")
-    worker = kube("get", "pod", "-l", "app=idle-1", "-o", "jsonpath={.items[0].metadata.name}")
+    if args.fault == "during-check":
+        require("Hello" in request(leader, "function/idle-1/hello/activity"), "Wake failed")
+        ip = get("pod", f"slimfaas-{leader}")["status"]["podIP"]
+        key = "slimfaas_activity_peer_checks"
+        before = metrics(leader).get(key, 0)
+        pid = verified_pid()
+
+        def firewall(action):
+            inside("nsenter", "-t", verified_pid(), "-n", "iptables", action, "INPUT", "-s", ip,
+                   "-p", "tcp", "--dport", "5000", "-m", "comment", "--comment", uid, "-j", "DROP")
+
+        with ThreadPoolExecutor(1) as pool, ExitStack() as cleanup:
+            firewall("-I")
+            cleanup.callback(firewall, "-D")
+            until = time.monotonic() + 15
+            while metrics(leader).get(key, 0) <= before:
+                require(time.monotonic() < until, "No peer check")
+                time.sleep(0.04)
+            start = time.monotonic()
+            stream = pool.submit(request, leader, "function/idle-1/tour/events?delay=12000")
+            rules = inside("nsenter", "-t", pid, "-n", "iptables", "-L", "INPUT", "-n", "-v", "-x")
+            require(any(int(line.split()[0]) for line in rules.splitlines() if uid in line),
+                    "No dropped packet")
+            worker = kube("get", "pod", "-l", "app=idle-1", "-o", "jsonpath={.items[0].metadata.name}")
+            wait("worker active", lambda: "worker_queue_depth 1" in kube(
+                "get", "--raw", f"/api/v1/namespaces/{ns}/pods/{worker}:5000/proxy/metrics"))
+            elapsed = time.monotonic() - start
+            print("seconds from detected check to active", elapsed, flush=True)
+            require(elapsed < 0.9, "Missed peer deadline")
+            cleanup.close()
+            while not stream.done():
+                require(replicas() == 1, "Reduced during SSE")
+                time.sleep(0.3)
+            require("data: done" in stream.result(), "Truncated SSE")
+            print("stream complete", time.time(), flush=True)
+
+        def minimum(value):
+            patch = {"spec": {"template": {"metadata": {"annotations": {"SlimFaas/MinIdleReplicas": value}}}}}
+            kube("patch", "deployment", function, "--type=merge", "-p", json.dumps(patch))
+
+        try:
+            minimum("1")
+            kube("rollout", "status", "deployment/" + function, "--timeout=45s")
+            time.sleep(8)
+            require(replicas() == 1, "Raised minimum was ignored")
+            print("raised minimum respected", time.time(), flush=True)
+        finally:
+            minimum(template["metadata"]["annotations"].get("SlimFaas/MinIdleReplicas"))
+        wait("final zero", lambda: replicas() == 0)
+        wait("rejoined", converged)
+        return
+
+    # A prior direct call on the publisher must not be required for tracking.
+    require("Hello" in request(leader if publication else follower, f"function/{function}/hello/activity"), "Wake failed")
+    worker = kube("get", "pod", "-l", f"app={function}", "-o", "jsonpath={.items[0].metadata.name}")
     print("leader", leader, "follower", follower, "fault", args.fault, "target", uid)
     samples = []
     with ThreadPoolExecutor(1) as pool:
-        stream = pool.submit(request, follower, "function/idle-1/tour/events?delay=12000")
+        route = "publish-event/review/tour/subscriber" if publication else "function/idle-1/tour/events?delay=12000"
+        stream = pool.submit(request, follower, route)
         wait("worker active", lambda: "worker_queue_depth 1" in kube(
             "get", "--raw", f"/api/v1/namespaces/{ns}/pods/{worker}:5000/proxy/metrics"))
         start = time.monotonic()
@@ -113,7 +169,11 @@ def main():
                 time.sleep(0.35)
         end = time.monotonic()
         result = stream.result()
-        require("data: done" in result and end - start >= 10, "Truncated SSE")
+        require(end - start >= 10, "Truncated delivery")
+        if publication:
+            require("subscriber completed" in kube("logs", worker), "Missing subscriber completion")
+        else:
+            require("data: done" in result, "Truncated SSE")
     require(samples and all(n > 0 for _, n, _, _ in samples), "Premature reduction")
     if args.fault == "election":
         require(any(new for _, _, _, new in samples), "No election")
