@@ -122,7 +122,7 @@ serviceCollectionStarter.AddSingleton<INamespaceProvider, NamespaceProvider>();
 serviceCollectionStarter.AddSingleton<FunctionProtocolDiscovery>();
 serviceCollectionStarter.AddSingleton<NetworkActivityTracker>();
 serviceCollectionStarter.AddHttpClient(ScalingLeaderClient.HttpClientName)
-    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
+    .ConfigurePrimaryHttpMessageHandler(ScalingLeaderClient.CreateHandler);
 serviceCollectionStarter.AddSingleton<IReplicasService, ReplicasService>();
 serviceCollectionStarter.AddSingleton<StreamDemandStore>();
 serviceCollectionStarter.AddSingleton<AdmissionState>();

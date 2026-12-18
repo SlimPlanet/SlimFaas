@@ -1,3 +1,9 @@
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Logging;
+using SlimFaas.Scaling;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using SlimData.Commands;
@@ -139,6 +145,41 @@ public sealed class ActivityScalingTests
         Assert.Equal(["api"], history.PendingCalls());
         history.CheckpointedThrough(started + 1);
         Assert.Empty(history.PendingCalls());
+    }
+
+    [Fact]
+    public async Task Gateway_activity_uses_the_advertised_protocol_and_respects_the_private_port()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(server =>
+        {
+            server.Listen(System.Net.IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http2);
+            server.Listen(System.Net.IPAddress.Loopback, 0, listen => listen.Protocols = HttpProtocols.Http1);
+        });
+        await using var app = builder.Build();
+        var protocols = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        app.MapGet("/internal/scaling/activity", (HttpContext context) =>
+        {
+            protocols.Enqueue(context.Request.Protocol);
+            return "[]";
+        });
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await app.StartAsync(limit.Token);
+        var ports = app.Urls.Select(url => new Uri(url).Port).ToArray();
+        var peer = new PodInformation("peer", true, true, "127.0.0.1", "slimfaas", [3262, .. ports]);
+        var inventory = new DeploymentsInformations([], new(1, [peer]), []);
+        var options = new SlimFaasOptions { H2cPorts = [ports[0]], BaseSlimDataUrl = "http://{pod_ip}:3262" };
+        using var handler = ScalingLeaderClient.CreateHandler();
+        var clients = new Mock<IHttpClientFactory>();
+        clients.Setup(f => f.CreateClient(ScalingLeaderClient.HttpClientName)).Returns(() => new HttpClient(handler, false));
+        foreach (int? port in new int?[] { null, ports[1], ports[0] })
+        {
+            options.PrivatePort = port;
+            Assert.NotNull(await ScalingLeaderClient.PendingCallsAsync(clients.Object, "self", inventory,
+                options, "default", limit.Token));
+        }
+        Assert.Equal(["HTTP/2", "HTTP/1.1", "HTTP/2"], protocols);
     }
 
     private sealed class Peer : HttpMessageHandler

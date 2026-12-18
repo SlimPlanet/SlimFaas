@@ -19,6 +19,7 @@ public sealed class ScalingLeaderClient(IMasterService master, IReplicasService 
     ScalingDiagnosticsStore diagnostics, ScalingSimulationService simulator, IHttpClientFactory clients,
     IOptions<SlimFaasOptions> options, INamespaceProvider namespaceProvider) : IScalingLeaderClient, IDisposable
 {
+    internal static HttpMessageHandler CreateHandler() => AdmissionWorker.CreateHandler();
     public const string HttpClientName = "ScalingDiagnostics";
     private readonly SemaphoreSlim _gate = new(1, 1);
 
@@ -100,7 +101,11 @@ public sealed class ScalingLeaderClient(IMasterService master, IReplicasService 
                 var endpoint = SlimFaasPeerEndpoint.Resolve(pod, settings, ns)
                     ?? throw new ScalingSimulationException(503, "Gateway address unavailable.");
                 using var request = new HttpRequestMessage(HttpMethod.Get,
-                    new Uri(endpoint, "/internal/scaling/activity?node=" + Uri.EscapeDataString(pod.Name)));
+                    new Uri(endpoint, "/internal/scaling/activity?node=" + Uri.EscapeDataString(pod.Name)))
+                {
+                    Version = System.Net.HttpVersion.Version20,
+                    VersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+                };
                 ActivityTelemetry.PeerChecks.Add(1);
                 return await SendAsync(factory, request, ScalingJsonContext.Default.StringArray, timeout.Token);
             }));

@@ -49,6 +49,30 @@ public sealed class KubernetesRuntimePortsTests
         Assert.Contains("exactly one container", error.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Gateway_started_uses_the_container_owning_the_raft_port(bool runtimeStarted, bool sidecarStarted)
+    {
+        var pod = new V1Pod
+        {
+            Metadata = new() { Name = "slimfaas-1", OwnerReferences = [new() { Name = "slimfaas" }] },
+            Spec = new() { Containers = [Container("sidecar", 9000), Container("gateway", 5010, 3262)] },
+            Status = new()
+            {
+                ContainerStatuses = [new() { Name = "sidecar", Started = sidecarStarted },
+                                     new() { Name = "gateway", Started = runtimeStarted }]
+            }
+        };
+        var gateways = KubernetesService.MapPodInformations(new() { Items = [pod] }, null,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<KubernetesService>.Instance,
+            "http://{pod_name}.slimfaas.default.svc:3262");
+        var mapped = Assert.Single(gateways);
+        Assert.Equal(runtimeStarted, mapped.Started);
+        Assert.False(mapped.Ready);
+        Assert.Equal([5010, 3262], mapped.Ports);
+    }
+
     private static V1Container Container(string name, params int[] ports) =>
         new() { Name = name, Ports = ports.Select(port => new V1ContainerPort { ContainerPort = port }).ToList() };
 }
