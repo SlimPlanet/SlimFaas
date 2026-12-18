@@ -24,6 +24,13 @@ Publication returns **202** with `Stream`, `MessageId` and `Location` after
 durable commit, independently of recipient readiness or ACK. Observe both
 consumers' progress in a separate read; ACK does not remove retained history.
 
+The `orders` subscriptions use `Single`. Each order goes to one replica of
+`fibonacci1` and one of `fibonacci2` per attempt. On the traffic map, repeated
+orders rotate among equally idle replicas. In the native demo, `fibonacci1`
+has one slot per replica. Two outstanding orders give a raw stream target of
+two, even if a previous burst left more replicas ready during scale-down
+stabilization.
+
 For the standalone two-consumer exercise, use
 the [Streams Guided Tour](../../docs/guided-tour.md#9-follow-durable-stream-fan-out)
 or Bruno's **Tour / 09 Streams**. Failure repair and replay are part of the

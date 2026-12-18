@@ -191,6 +191,11 @@ entry accepts `name`, `Visibility:name` or `Visibility:name:mode`.
 | `BroadcastAny` | Ready replicas, subject to available capacity | First success committed in Raft |
 | `BroadcastAll` | All replicas ready when dispatch starts | Every remaining target has succeeded, with at least one actual success |
 
+For `Single`, the dispatcher prefers ready replicas with fewer active stream
+attempts. When loads are equal, the next message sequence rotates the starting
+replica. This spreads even spaced-out messages across a stable set of idle
+replicas. Readiness, available capacity and retries can change the order.
+
 Each subscription uses one shared copy of the message body. Changing an active
 HTTP subscription's mode takes effect for appends committed after the change.
 Backlog, callbacks and retries keep their original mode. Broadcast requires
@@ -418,9 +423,13 @@ retained, unacknowledged messages within the subscription's range. `PendingCount
 is the already-delivered subset of lag; callback waits, scheduled retries and
 terminal failures overlap pending. **Do not add overlapping counters together.**
 `RunnableCount` is lag excluding terminal failures, including active/callback
-work only once. Scaling also accounts for remaining active reservations after a broadcast ACK. It respects dependency
-readiness, existing scaling policies and replica bounds, and permits idle
-scale-to-zero. `AcknowledgedThrough` is contiguous successful progress;
+work only once. Scaling also accounts for remaining active reservations after a broadcast ACK.
+The `stream_work` trigger divides total work across the function's subscriptions
+by `SlimFaas/NumberParallelRequestPerPod` and rounds up. The final replica count
+also depends on other triggers, dependency readiness, scaling policies and
+replica bounds. An idle function can scale to zero.
+
+`AcknowledgedThrough` is contiguous successful progress;
 `LastAcknowledged` alone does not prove earlier success. `RetentionGapCount`
 reports lost unacknowledged messages, never successful ACKs.
 
