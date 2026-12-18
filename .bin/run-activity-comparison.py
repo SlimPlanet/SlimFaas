@@ -70,11 +70,12 @@ def validate(before, after, variant, functions):
         keys = end["slimfaas_activity_keys"] - start["slimfaas_activity_keys"]
         if barriers <= 0 or keys != barriers * (1 if variant == "A" else functions):
             raise RuntimeError(f"Unexpected activity measurements: {keys} keys and {barriers} barriers")
-        if end.get("slimfaas_activity_duplex_pages", 0) > start.get("slimfaas_activity_duplex_pages", 0):
+        advancing = end.get("slimfaas_activity_duplex_pages", 0) > start.get("slimfaas_activity_duplex_pages", 0)
+        if advancing:
             followers += 1
-            for counter in ("slimfaas_activity_duplex_failures", "slimfaas_activity_post_fallbacks"):
-                if counter not in start or end.get(counter) != start[counter]:
-                    raise RuntimeError(f"Missing or changed {counter} during the measurement")
+        for counter in ("slimfaas_activity_duplex_failures", "slimfaas_activity_post_fallbacks"):
+            if (advancing and counter not in start) or end.get(counter) != start.get(counter):
+                raise RuntimeError(f"Missing or changed {counter} during the measurement")
         if end.get("slimfaas_activity_duplex_streams", 0) != start.get("slimfaas_activity_duplex_streams", 0):
             raise RuntimeError("The follower reconnected during the measurement")
     if followers != (2 if variant in "CD" else 0):

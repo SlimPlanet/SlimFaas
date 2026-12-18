@@ -89,6 +89,11 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
         for counter in ("slimfaas_activity_duplex_failures", "slimfaas_activity_post_fallbacks"):
             with self.subTest(counter=counter), self.assertRaises(RuntimeError):
                 verify(before, [after[0], after[1] | {counter: 1}, after[2]], "C", 100)
+            # A node can change roles and fall back without completing a page.
+            with self.subTest(no_page=counter), self.assertRaises(RuntimeError):
+                verify(before, [after[0] | {counter: 1}, *after[1:]], "D", 100)
+            with self.subTest(missing=counter), self.assertRaises(RuntimeError):
+                verify(before, [after[0], {k: v for k, v in after[1].items() if k != counter}, after[2]], "C", 100)
 
     def test_scrape_retries_a_split_observation_but_rejects_persistent_mismatch(self):
         controller = runpy.run_path(str(Path(__file__).with_name("run-activity-comparison.py")))
