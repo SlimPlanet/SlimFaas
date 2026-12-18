@@ -142,6 +142,30 @@ public class ScaleDownBudgetTests
         Assert.Equal(0, await Tick(fixture, 0));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScaleDownStabilizationCannotApplyAnIncreaseBlockedByScaleUpPolicy(bool local)
+    {
+        var fixture = await Create(1, local: local, stabilization: 20);
+        fixture.Config.Behavior.ScaleUp.Policies.Add(new(ScalePolicyType.Pods, 1, 10));
+
+        // Demand recommends ten replicas, but the scale-up policy only allows one addition.
+        Assert.Equal(2, await Tick(fixture, 0, 100));
+        Assert.Equal(2, await Tick(fixture, 8, 100));
+        Assert.Equal(2, await Tick(fixture, 9));
+        var decision = fixture.State().Decision!;
+        Assert.Equal(1, decision.PolicyTarget);
+        Assert.Equal(2, decision.StabilizedTarget);
+        Assert.Equal("Hold", decision.Action);
+        Assert.Single(fixture.Scaler.CaptureHistory(fixture.Name).Decisions);
+
+        Assert.Equal(2, await Tick(fixture, 28));
+        Assert.Equal(1, await Tick(fixture, 29));
+        Assert.Equal(1, await Tick(fixture, 38));
+        Assert.Equal(0, await Tick(fixture, 39));
+    }
+
     [Fact]
     public async Task LongHighDemandPlateauRefreshesStabilizationBeforeGradualReduction()
     {

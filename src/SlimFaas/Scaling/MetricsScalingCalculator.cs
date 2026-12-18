@@ -50,8 +50,9 @@ internal static class MetricsScalingCalculator
         else if (recommendation < current)
         {
             policy = ApplyScaleDownPolicies(history.Decisions, behavior.ScaleDown, current, recommendation, now);
-            stabilized = ApplyStabilizationWindow(history.Decisions, recommendations,
-                behavior.ScaleDown.StabilizationWindowSeconds, policy, false, now);
+            // A recent recommendation may exceed the increase allowed by the scale-up policy.
+            stabilized = Math.Min(current, ApplyStabilizationWindow(history.Decisions, recommendations,
+                behavior.ScaleDown.StabilizationWindowSeconds, policy, false, now));
         }
         return new(raw, recommendation, policy, stabilized, Clamp(stabilized, min, max), invalid, triggers);
     }
