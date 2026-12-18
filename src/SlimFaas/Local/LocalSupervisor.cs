@@ -233,7 +233,8 @@ public sealed class LocalSupervisor(LoadedLocalManifest loaded, bool clean)
 
         foreach ((int port, string setting) in ports)
         {
-            if (!LocalManifestLoader.IsTcpPortAvailable(port))
+            bool nodePort = port != loaded.Manifest.Cluster.EntrypointPort;
+            if (!LocalManifestLoader.IsTcpPortAvailable(port, checkAllInterfaces: nodePort))
                 throw new LocalManifestException($"{setting} port {port} is already in use.");
         }
     }

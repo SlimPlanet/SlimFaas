@@ -241,12 +241,22 @@ public sealed class LocalNodeManager : IAsyncDisposable
         // spin while holding its global Process lock. Keep the managed direct
         // child running when a runtime node is suspended; /bin/sh reaps that
         // node with the system wait implementation. Arguments are never shell code.
-        const string launcher = "\"$@\" &\n" +
-            "runtime_pid=$!\n" +
-            "printf 'runtime pid=%s\\n' \"$runtime_pid\"\n" +
-            "trap 'kill -TERM \"$runtime_pid\" 2>/dev/null; wait \"$runtime_pid\"; exit $?' TERM\n" +
-            "trap 'kill -INT \"$runtime_pid\" 2>/dev/null' INT\n" +
-            "wait \"$runtime_pid\"";
+        // A background child can ignore SIGINT. Keep the launcher alive during
+        // startup and re-enter wait after Ctrl+C interrupts the original wait.
+        const string launcher = """
+            trap '' INT
+            "$@" &
+            runtime_pid=$!
+            stop_runtime() {
+                trap '' INT TERM
+                kill -TERM "$runtime_pid" 2>/dev/null
+                wait "$runtime_pid"
+                exit $?
+            }
+            trap stop_runtime INT TERM
+            printf 'runtime pid=%s\n' "$runtime_pid"
+            wait "$runtime_pid"
+            """;
         return new[] { "/bin/sh", "-c", launcher, "slimfaas-node" }.Concat(command).ToArray();
     }
 

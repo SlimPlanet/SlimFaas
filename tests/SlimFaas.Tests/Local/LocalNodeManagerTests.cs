@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Globalization;
 using SlimFaas.Kubernetes;
 using SlimFaas.Local;
 
@@ -52,6 +54,44 @@ public sealed class LocalNodeManagerTests
         finally
         {
             directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("-INT")]
+    [InlineData("-TERM")]
+    public async Task NodeCommand_WaitsForTheBackgroundRuntimeOnShutdown(string signal)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        IReadOnlyList<string> command = LocalNodeManager.BuildNodeCommand(
+            ["/bin/sh", "-c", "trap '' INT; exec sleep 30"], isMacOS: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using Process launcher = Process.Start(ManagedLocalProcess.CreateStartInfo(
+            command, Directory.GetCurrentDirectory()))!;
+        Process? runtime = null;
+        try
+        {
+            string? line = await launcher.StandardOutput.ReadLineAsync(timeout.Token);
+            const string Prefix = "runtime pid=";
+            Assert.StartsWith(Prefix, line, StringComparison.Ordinal);
+            runtime = Process.GetProcessById(int.Parse(line.AsSpan(Prefix.Length), CultureInfo.InvariantCulture));
+
+            using Process interrupt = Process.Start("/bin/kill",
+                [signal, launcher.Id.ToString(CultureInfo.InvariantCulture)])!;
+            await interrupt.WaitForExitAsync(timeout.Token);
+            Assert.Equal(0, interrupt.ExitCode);
+            await launcher.WaitForExitAsync(timeout.Token);
+            Assert.True(runtime.HasExited, "The launcher exited while the runtime was still running.");
+        }
+        finally
+        {
+            if (!launcher.HasExited)
+                launcher.Kill(entireProcessTree: true);
+            if (runtime is { HasExited: false })
+                runtime.Kill();
+            runtime?.Dispose();
         }
     }
 
