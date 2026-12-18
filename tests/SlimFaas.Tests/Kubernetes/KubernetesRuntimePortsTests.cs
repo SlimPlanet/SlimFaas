@@ -49,6 +49,28 @@ public sealed class KubernetesRuntimePortsTests
         Assert.Contains("exactly one container", error.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Gateway_with_a_fixed_endpoint_and_no_declared_ports_keeps_its_startup_status()
+    {
+        var pod = new V1Pod
+        {
+            Metadata = new() { Name = "slimfaas-1", OwnerReferences = [new() { Name = "slimfaas" }] },
+            Spec = new() { Containers = [new() { Name = "gateway" }] },
+            Status = new()
+            {
+                ContainerStatuses = [new() { Name = "gateway", Started = true }],
+                Conditions = [new() { Type = "ContainersReady", Status = "True" }, new() { Type = "Ready", Status = "True" }]
+            }
+        };
+        var gateways = KubernetesService.MapPodInformations(new() { Items = [pod] }, null,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<KubernetesService>.Instance,
+            "http://{pod_name}.slimfaas.default.svc:3262");
+        var mapped = Assert.Single(gateways);
+        Assert.True(mapped.Started);
+        Assert.True(mapped.Ready);
+        Assert.Empty(mapped.Ports!);
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]

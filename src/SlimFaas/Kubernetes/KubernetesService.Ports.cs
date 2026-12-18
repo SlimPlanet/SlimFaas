@@ -9,11 +9,13 @@ public partial class KubernetesService
         => RuntimePorts(ResolveRuntimeContainer(containers, pod, baseSlimDataUrl, kubeNamespace));
 
     private static int[] RuntimePorts(V1Container? runtime) =>
-        runtime?.Ports.Where(IsTcpPort).Select(port => port.ContainerPort).Distinct().ToArray() ?? [];
+        runtime?.Ports?.Where(IsTcpPort).Select(port => port.ContainerPort).Distinct().ToArray() ?? [];
 
     private static V1Container? ResolveRuntimeContainer(
         IList<V1Container>? containers, PodInformation pod, string? baseSlimDataUrl, string? kubeNamespace)
     {
+        // A fixed endpoint needs no declared ports. Membership still needs Started.
+        if (containers is { Count: 1 }) return containers[0];
         V1Container[] declared = containers?.Where(container => container.Ports?.Any(IsTcpPort) == true).ToArray() ?? [];
         if (declared.Length == 0)
             return null;
