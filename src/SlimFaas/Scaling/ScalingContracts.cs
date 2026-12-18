@@ -42,7 +42,8 @@ internal sealed record ScalingHistory(IReadOnlyList<AutoScaleSample> Decisions,
     IReadOnlyList<AutoScaleSample> Recommendations);
 internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, IReadOnlyDictionary<string, long> HttpTicks,
     bool TurnOnByDefault, DateTime NowUtc, IReadOnlyDictionary<string, long>? StreamDemand = null,
-    IReadOnlyDictionary<string, HttpDemand>? Http = null, bool Incomplete = false)
+    IReadOnlyDictionary<string, HttpDemand>? Http = null, bool Incomplete = false,
+    HistoryHttpMemoryService.ActivityView? Activity = null)
 {
     internal IReadOnlyDictionary<string, long>? Work()
     {
@@ -58,7 +59,11 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
     {
         var (function, combined) = StreamScaling.Include(context.Function, evaluation, StreamDemand);
         string name = function.Deployment;
-        context = context with { Function = function, StreamDemand = StreamDemand?.GetValueOrDefault(name) ?? 0 };
+        context = context with
+        {
+            Function = function, StreamDemand = StreamDemand?.GetValueOrDefault(name) ?? 0,
+            IncompleteHttpView = Activity?.Covers(name) == false
+        };
         if (Http is null || !Http.TryGetValue(name, out var demand)) return (context, combined);
 
         var trigger = ReplicasService.HttpTrigger(function.NumberParallelRequestPerPod);
@@ -67,7 +72,7 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
         return (context with
         {
             Function = function with { Scale = config with { Triggers = [.. config.Triggers, trigger] } },
-            HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = Incomplete
+            HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = Incomplete || context.IncompleteHttpView
         }, new ScalerEvaluation([.. combined?.Triggers ?? [], signal]));
     }
 }

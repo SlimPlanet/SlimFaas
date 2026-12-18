@@ -7,6 +7,32 @@ public class HistoryHttpMemoryService
     private readonly ConcurrentDictionary<string, long> _local = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _activeCalls = new(StringComparer.Ordinal);
 
+    // A follower's last pass cannot authorize a reduction after election.
+    // Standalone users without a synchronization worker have no such gate.
+    internal sealed record ActivityView(HashSet<string> Functions, CancellationToken Leadership, CancellationToken Consensus)
+    {
+        internal static readonly ActivityView Pending = new([], new(true), default);
+        internal bool Covers(string name) =>
+            !Leadership.IsCancellationRequested && !Consensus.IsCancellationRequested && Functions.Contains(name);
+    }
+
+    private volatile ActivityView? _view;
+    internal ActivityView? View => _view;
+    internal void InvalidateView() => _view = ActivityView.Pending;
+
+    internal void ConfirmView(string[] names, CancellationToken leadership, CancellationToken consensus)
+    {
+        if (leadership.IsCancellationRequested || consensus.IsCancellationRequested)
+        {
+            InvalidateView();
+            return;
+        }
+
+        if (_view is { } view && view.Leadership == leadership && view.Consensus == consensus &&
+            view.Functions.Count == names.Length && Array.TrueForAll(names, view.Functions.Contains)) return;
+        _view = new(new(names, StringComparer.Ordinal), leadership, consensus);
+    }
+
     public long GetTicksLastCall(string functionName) =>
         _local.TryGetValue(functionName, out long value) ? value : 0L;
 
@@ -39,9 +65,8 @@ public class HistoryHttpMemoryService
 
     public void RefreshActiveCall(string functionName, long ticks)
     {
-        if (HasActiveCalls(functionName))
-        {
-            SetTickLastCall(functionName, ticks);
-        }
+        long observed = GetTicksLastCall(functionName);
+        if (observed < ticks && HasActiveCalls(functionName))
+            MergeObservation(functionName, observed, ticks);
     }
 }

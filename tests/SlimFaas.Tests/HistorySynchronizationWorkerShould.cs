@@ -40,6 +40,50 @@ public class HistorySynchronizationWorkerShould
     }
 
     [Fact]
+    public async Task Pass_preserves_requests_during_the_read_and_clamps_both_skewed_clocks()
+    {
+        var memory = new HistoryHttpMemoryService();
+        var db = new Mock<IDatabaseService>();
+        var replicas = new Mock<IReplicasService>();
+        string[] names = ["request", "local", "remote", "unchanged"];
+        replicas.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations(
+            names.Select(name => new DeploymentInformation(name, "default", [], new(), 1)).ToList(), new(1, []), []));
+        memory.SetTickLastCall("local", DateTime.MaxValue.Ticks);
+        memory.SetTickLastCall("unchanged", 12);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var read = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        db.Setup(d => d.GetAsync("TicksLastCall:request")).Returns(() =>
+        {
+            started.SetResult();
+            return read.Task;
+        });
+        db.Setup(d => d.GetAsync("TicksLastCall:local")).ReturnsAsync((byte[]?)null);
+        db.Setup(d => d.GetAsync("TicksLastCall:remote")).ReturnsAsync(MemoryPackSerializer.Serialize(DateTime.MaxValue.Ticks));
+        db.Setup(d => d.GetAsync("TicksLastCall:unchanged")).ReturnsAsync(MemoryPackSerializer.Serialize(12L));
+        var stored = new Dictionary<string, long>(StringComparer.Ordinal);
+        db.Setup(d => d.SetAsync(It.IsAny<string>(), It.IsAny<byte[]?>(), 2592000000,
+                KeyValueOperation.Set, 0, 0))
+            .Callback<string, byte[]?, long?, KeyValueOperation, long, decimal>((key, value, _, _, _, _) =>
+                stored.Add(key, MemoryPackSerializer.Deserialize<long>(value)));
+        using var worker = new HistorySynchronizationWorker(replicas.Object, memory, new(db.Object),
+            Mock.Of<ILogger<HistorySynchronizationWorker>>(), Mock.Of<ISlimDataStatus>(),
+            Microsoft.Extensions.Options.Options.Create(new WorkersOptions()));
+
+        long before = DateTime.UtcNow.Ticks;
+        var pass = worker.SynchronizeAsync(CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        memory.SetTickLastCall("request", before);
+        read.SetResult(MemoryPackSerializer.Serialize(1L));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(before, memory.GetTicksLastCall("request"));
+        Assert.Equal(before, stored["TicksLastCall:request"]);
+        Assert.InRange(memory.GetTicksLastCall("remote"), before, DateTime.UtcNow.Ticks);
+        Assert.InRange(memory.GetTicksLastCall("local"), before, DateTime.UtcNow.Ticks);
+        Assert.Equal(memory.GetTicksLastCall("local"), stored["TicksLastCall:local"]);
+        Assert.Equal(2, stored.Count);
+    }
+
+    [Fact]
     public async Task SyncLastTicksBetweenDatabaseAndMemory()
     {
         var logger = new Mock<ILogger<HistorySynchronizationWorker>>();

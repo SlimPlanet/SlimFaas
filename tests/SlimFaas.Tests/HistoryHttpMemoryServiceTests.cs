@@ -33,10 +33,12 @@ public class HistoryHttpMemoryServiceTests
 
         history.BeginActiveCall("test");
         history.BeginActiveCall("test");
-        history.RefreshActiveCall("test", 1234L);
+        long refreshed = history.GetTicksLastCall("test") + 1;
+        history.RefreshActiveCall("test", refreshed);
+        history.RefreshActiveCall("test", refreshed - 1);
 
         Assert.True(history.HasActiveCalls("test"));
-        Assert.Equal(1234L, history.GetTicksLastCall("test"));
+        Assert.Equal(refreshed, history.GetTicksLastCall("test"));
 
         history.EndActiveCall("test");
         Assert.True(history.HasActiveCalls("test"));

@@ -290,6 +290,7 @@ public class ReplicasService(
 
     private ScalingEnvironment CaptureEnvironment(DeploymentsInformations deployments, DateTime nowUtc)
     {
+        var activity = historyHttpService.View;
         var peers = deployments.Functions.Any(f => f.Admission?.SelectPod == true)
             ? admission?.CapturePeers(deployments) : null;
         var http = peers is null ? null : deployments.Functions.Where(f => f.Admission?.SelectPod == true)
@@ -302,7 +303,7 @@ public class ReplicasService(
                 last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.RecentTicks));
             ticks.Add(f.Deployment, last);
         }
-        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true);
+        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true, activity);
     }
 
     internal IReadOnlyList<ScalingSourceDiagnostic> SourceDiagnostics(DeploymentInformation function, long now)

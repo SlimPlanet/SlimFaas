@@ -621,7 +621,9 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
     async Task<long[]> IActivityReader.ReadActivityAsync(IReadOnlyList<string> functions, CancellationToken token)
     {
         if (functions.Count == 0) return [];
+        long started = Stopwatch.GetTimestamp();
         await WaitForReadBarrierAsync(token).ConfigureAwait(false);
+        ActivityTelemetry.Barrier.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         var data = SimplePersistentState.Invoke();
         long now = DateTime.UtcNow.Ticks;
         var ticks = new long[functions.Count];
@@ -633,6 +635,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
                 (!TryReadExpireAtFromKeyValues(data, key, out long expiry) || expiry > now))
                 ticks[i] = MemoryPackSerializer.Deserialize<long>(value.Span);
         }
+        ActivityTelemetry.Keys.Add(ticks.Length);
         return ticks;
     }
 
