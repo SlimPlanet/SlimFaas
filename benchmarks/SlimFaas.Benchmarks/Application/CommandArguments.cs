@@ -102,6 +102,7 @@ internal static class BenchmarkCli
           queue-drain --mode Default|Strict [--messages 1000] [--concurrency 32]
                       [--dlq false] [--deferred false] [--timeout 60] [--grants false]
           admission --scenario warm|sse|chat|mixed [--node-urls <urls>] [--function fibonacci2]
+                    [--stream-delay-ms 50] [--requests-per-second 0]
                     [--messages 200] [--concurrency 16] [--output artifacts/admission]
                     [--warmup-messages 0] [--distribution balanced|skewed] [--direct-url <worker-url>]
                     [--repetition 1] [--build <commit>] [--mode Default|Local|Strict] [--receipts <directory>]
