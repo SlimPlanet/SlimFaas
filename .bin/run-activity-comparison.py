@@ -42,15 +42,17 @@ def counters(data):
 
 
 def validate(before, after, variant, functions):
+    if len(before) != len(PORTS) or len(after) != len(PORTS):
+        raise RuntimeError("Activity comparison requires all three gateways")
     followers = 0
     for start, end in zip(before, after, strict=True):
         barriers = end["slimfaas_activity_read_barrier_count"] - start["slimfaas_activity_read_barrier_count"]
         keys = end["slimfaas_activity_keys"] - start["slimfaas_activity_keys"]
-        if not barriers or keys != barriers * (1 if variant == "A" else functions):
+        if barriers <= 0 or keys != barriers * (1 if variant == "A" else functions):
             raise RuntimeError(f"Unexpected activity measurements: {keys} keys and {barriers} barriers")
         if end.get("slimfaas_activity_duplex_pages", 0) > start.get("slimfaas_activity_duplex_pages", 0):
             followers += 1
-            if end["slimfaas_activity_duplex_streams"] != start["slimfaas_activity_duplex_streams"]:
+            if end.get("slimfaas_activity_duplex_streams", 0) != start.get("slimfaas_activity_duplex_streams", 0):
                 raise RuntimeError("The follower reconnected during the measurement")
     if followers != (2 if variant in "CD" else 0):
         raise RuntimeError(f"Unexpected number of duplex followers: {followers}")
@@ -95,6 +97,7 @@ def execute(args, run, variant, functions, repetition):
             for port in PORTS:
                 CHAOS["wait_until"]("worker", lambda: CHAOS["request"](
                     port, "/function/fibonacci2/hello/activity", timeout=10)[0] == 200, 30)
+
             def active():
                 nodes = [counters(CHAOS["request"](p, "/metrics")[2]) for p in PORTS]
                 return (all(n.get("slimfaas_activity_keys", 0) >= 5 * functions for n in nodes) and
