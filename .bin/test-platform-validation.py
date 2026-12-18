@@ -4,6 +4,7 @@
 import hashlib
 import calendar
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
@@ -44,6 +45,19 @@ StorageTests = load("kubernetes_storage_tests", ROOT / ".bin/test-kubernetes-sto
 KUBERNETES_BACKEND = load("kubernetes_backend", ROOT / ".bin/slimdata_kubernetes_backend.py")
 KUBERNETES_CAMPAIGN = load("kubernetes_campaign", ROOT / ".bin/run-kubernetes-campaign.py")
 JOURNALED_LOAD = load("journaled_load", ROOT / ".bin/run-journaled-load.py")
+
+
+class MemoryLabTarget(BaseHTTPRequestHandler):
+    def reply(self, status, body=b""):
+        self.send_response(status)
+        # This fixture serves one request per socket. HttpClient can reuse it before the FIN arrives.
+        self.send_header("Connection", "close")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
 
 
 class PlatformTests(unittest.TestCase):
@@ -948,6 +962,21 @@ class PlatformTests(unittest.TestCase):
             self.assertNotEqual(0, result.returncode)
             self.assertIn("node", result.stderr.lower())
 
+    def test_memorylab_target_announces_close_before_socket_teardown(self):
+        class Target(MemoryLabTarget):
+            def do_POST(self):
+                self.reply(200)
+
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.settimeout(2)
+            peer.settimeout(2)
+            client.sendall(b"POST /data/sets/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            Target(peer, ("127.0.0.1", 0), None)
+            with HTTPResponse(client) as response:
+                response.begin()
+                self.assertEqual("close", response.getheader("Connection"))
+
     def test_isolated_data_workloads_verify_preseed_counters_and_file_corruption(self):
         runtime = ROOT / "tools/SlimFaas.MemoryLab/bin/Release/net11.0/SlimFaas.MemoryLab.dll"
         if not runtime.exists():
@@ -955,13 +984,7 @@ class PlatformTests(unittest.TestCase):
         state = {}
         control = {"corrupt": False}
 
-        class Target(BaseHTTPRequestHandler):
-            def reply(self, status, body=b""):
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
+        class Target(MemoryLabTarget):
             def do_GET(self):
                 path = urlsplit(self.path).path
                 if path == "/metrics":
@@ -987,9 +1010,6 @@ class PlatformTests(unittest.TestCase):
             def do_DELETE(self):
                 state.pop(urlsplit(self.path).path, None)
                 self.reply(204)
-
-            def log_message(self, *_args):
-                pass
 
         with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Target) as server:
             running = threading.Thread(target=server.serve_forever)
@@ -1023,23 +1043,14 @@ class PlatformTests(unittest.TestCase):
             self.skipTest("Build MemoryLab Release before running endpoint integration checks")
         receipts = []
 
-        class Target(BaseHTTPRequestHandler):
+        class Target(MemoryLabTarget):
             def do_GET(self):
-                body = b"process_cpu_seconds_total 1\nprocess_working_set_bytes 1048576\nprocess_start_time_seconds 100\n"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.reply(200, b"process_cpu_seconds_total 1\nprocess_working_set_bytes 1048576\nprocess_start_time_seconds 100\n")
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 receipts.append((self.path, dict(self.headers), body))
-                self.send_response(202)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *_args):
-                pass
+                self.reply(202)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Target) as server:
             running = threading.Thread(target=server.serve_forever)

@@ -168,6 +168,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
             : activitySource;
 
         string? reservedSyncIp = null;
+        string? activityTargetPod = null;
         string? requestOutId = null;
         var releaseReservedSyncIpOnError = true;
 
@@ -252,8 +253,10 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
                     proxy);
             }
 
+            var lease = httpContext.Features.Get<DispatchLease>();
+            activityTargetPod = reservedSyncIp ?? lease?.RoutingTarget;
             requestOutId = activityTracker.Record(NetworkActivityTracker.EventTypes.RequestOut, source, functionName,
-                sourcePod: activitySourcePod, targetPod: reservedSyncIp, correlationId: activityCorrelationId);
+                sourcePod: activitySourcePod, targetPod: activityTargetPod, correlationId: activityCorrelationId);
 
             logger.LogSendingSyncRequestTo(targetUrl);
 
@@ -261,7 +264,6 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
 
             slimFaasSyncConfiguration.Transport.Apply(targetRequestMessage, functionName);
             finalToken.ThrowIfCancellationRequested();
-            var lease = httpContext.Features.Get<DispatchLease>();
             if (lease?.Deadline is { } deadline)
             {
                 deadline.Check();
@@ -303,7 +305,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
         {
             if (requestOutId is not null)
                 activityTracker.Record(NetworkActivityTracker.EventTypes.RequestEnd, source, functionName,
-                    sourcePod: activitySourcePod, targetPod: reservedSyncIp, correlationId: requestOutId);
+                    sourcePod: activitySourcePod, targetPod: activityTargetPod, correlationId: requestOutId);
         }
     }
 

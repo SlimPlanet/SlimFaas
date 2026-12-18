@@ -12,6 +12,7 @@ namespace SlimFaas;
 
 internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmissionMutation? Reservation, int Error = 0)
 {
+    internal string? RoutingTarget { get; init; }
     internal QueueDispatchDeadline? Deadline { get; set; }
     internal bool TransportStarted { get; set; }
     internal FunctionLoad? DefaultLoad { get; private set; }
@@ -196,6 +197,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             if (current is not null) AdmissionTelemetry.Age.Record(state.Now - current.TimestampMs);
             var lease = new DispatchLease(address, uid, claim)
             {
+                RoutingTarget = Proxy.RoutingTarget(pod),
                 Deadline = new(state.Clock, timeout.Ticks, started)
                 {
                     IsCurrent = () => CurrentSyncTarget(name, uid, address, claim, out _)

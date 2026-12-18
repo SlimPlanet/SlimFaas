@@ -199,8 +199,8 @@ At low request volume, each synchronous call follows these steps:
 
 1. The caller sends a message to the SlimFaas replica handling the request.
 2. If the function is sleeping, the marker waits on SlimFaas with **Waiting for a ready replica**. Readiness notifications do not create additional trips.
-3. An actual dispatch moves the message to the selected function replica. If its inventory snapshot is late, the map waits for its identifier instead of drawing to an empty function group.
-4. The reply travels back to SlimFaas, then back to the original caller, using grey outlined circles.
+3. At detail zoom, the message moves to the selected function replica. This includes replicas selected by `Local` or `Strict` HTTP admission, such as `fibonacci2` in the native demo. If the inventory snapshot is late, the map waits for the replica identifier.
+4. The reply travels from that same replica back to SlimFaas, then back to the original caller, using grey outlined circles.
 
 Steps stay ordered even when the server finishes faster than the animation or delivers several events in one SSE batch. A managed job or known function caller retains its identity on the first and last hops. Waiting reflects observed server activity; the movement duration remains a visual convention.
 
