@@ -91,6 +91,8 @@ public class EventEndpointsTests
         var replicasServiceMock = new Mock<IReplicasService>();
         replicasServiceMock.Setup(r => r.Deployments).Returns(deployments);
 
+        var history = new HistoryHttpMemoryService();
+        bool observedActive = false;
         var sendClientMock = new Mock<ISendClient>();
         sendClientMock
             .Setup(s => s.SendHttpRequestAsync(
@@ -102,6 +104,7 @@ public class EventEndpointsTests
                 It.IsAny<string?>(),
                 It.IsAny<string?>(),
                 It.IsAny<string?>(), It.IsAny<Stream?>(), It.IsAny<string?>(), activityCorrelationId: It.IsAny<string?>()))
+            .Callback(() => observedActive = history.HasActiveCalls("test-function"))
             .ReturnsAsync(new HttpResponseMessage(HttpStatusCode.OK));
 
         var jobServiceMock = new Mock<IJobService>();
@@ -123,7 +126,7 @@ public class EventEndpointsTests
                     .UseTestServer()
                     .ConfigureServices(s =>
                     {
-                        s.AddSingleton<HistoryHttpMemoryService>();
+                        s.AddSingleton(history);
                         s.AddSingleton(sendClientMock.Object);
                         s.AddSingleton(replicasServiceMock.Object);
                         s.AddSingleton(jobServiceMock.Object);
@@ -165,6 +168,9 @@ public class EventEndpointsTests
 
         // Assert
         Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.True(observedActive);
+        Assert.False(history.HasActiveCalls("test-function"));
+        Assert.Contains("test-function", history.PendingCalls());
         sendClientMock.Verify(s => s.SendHttpRequestAsync(
             It.IsAny<CustomRequest>(),
             It.IsAny<SlimFaasDefaultConfiguration>(),
