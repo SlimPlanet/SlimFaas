@@ -4,6 +4,22 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+## Function activity and Raft barriers
+
+The [three-gateway experiment](reliability/2026-12-18/function-activity.md)
+compares per-function reads, grouped reads, duplex peer updates and a longer
+checkpoint interval. Its patch applies only to a disposable source export.
+The normal runtime always groups activity reads.
+
+For a paced mix, add `--requests-per-second 80 --stream-delay-ms 3000` to the
+[admission driver](#per-pod-admission). The rate schedules starts relative to
+the beginning of each phase. Concurrency still bounds outstanding requests, so
+check the actual start times in `Samples`. The default rate of zero sends as
+fast as the configured concurrency allows. The stream delay controls both
+events and chat, defaults to 50 ms and ranges from 0 to 30,000 ms. The result
+includes `CountersBefore` and `CountersAfter` alongside the deltas. Read gauges
+such as local apply lag directly from the boundaries.
+
 ## Queue drain replay
 
 See the [16 December 2026 measurements](reliability/2026-12-16/admission-review.md)

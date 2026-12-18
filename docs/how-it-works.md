@@ -276,13 +276,36 @@ sequenceDiagram
 
 A synchronous call waits for a usable replica and the application's response, subject to configured timeouts. Visibility failures are represented as `404`. A wake endpoint only requests activity and returns `204`; it is not a readiness wait. Streaming responses do not require buffering the whole response in memory.
 
+### Synchronizing function activity
+
+Every gateway waits 500 ms by default between passes. For a nonempty inventory,
+it requests one weak Raft read barrier, waits for local application and checks
+consensus and the leader lease. It then reads all requested `TicksLastCall`
+keys from one immutable snapshot with one expiry cutoff. Missing or expired keys
+yield zero. An empty inventory costs no barrier.
+
+The worker samples local activity after the read. It refreshes active calls and
+clamps future timestamps to its own clock. Each memory update compares against
+the value it observed, so a newer request can win during reconciliation. The
+worker submits changed checkpoints in groups of up to 128 outstanding writes
+through the existing SlimData batcher. Each key keeps its 30-day TTL. Wake-up
+writes, the PromQL recovery checkpoint, queue acceptance and strict claims keep
+their existing durability rules.
+
+The leader can reduce a function only after a successful pass for that function
+under its current leadership and consensus tokens. An interrupted read leaves
+the previous timestamps intact. After a failed pass the worker retries on the
+next cycle. This check also applies without per-pod admission. The
+[activity counters](opentelemetry.md#function-activity) describe the work on
+each node.
+
 ### Coordinating HTTP capacity
 
 With [per-pod admission](functions.md#per-pod-admission), the leader shares compact samples tagged with pod identity, term, sequence and original collection time. Followers exchange demand and refresh their cursor using adaptive POSTs to `/internal/admission`. A dedicated pool uses ALPN for TLS or cleartext discovery per peer before sending. Gateways prefer a declared h2c application listener when available and respect the configured private port. Native Local advertises its optional h2c listener per node. HTTP/1.1 peers continue to work. A failed POST resets the reporter for a future exchange. After a connection failure or timeout, the next reports use the original eligible application port for 30 seconds before trying that preferred listener again. An explicit private port remains binding. The reporter never resends the failed POST. DotNext Raft stays on HTTP/1.1. Replaying a sample preserves its expiry. Only `Strict` persists capacity changes and claims. SlimData applies the budget and queue commands through its existing replicated batches and snapshots. Each strict claim checks the leader term, budget revision and selected incarnation. SlimData coalesces consecutive claims and releases while validating each operation in order. A lower limit stops new admissions until the outstanding work fits. Live streams keep their claim until completion without per-event coordination.
 
 The periodic leader check and waiters for the same function share a decoded view of the exact committed budget value. Replacing the value invalidates the view even when its policy revision stays unchanged. Each selection still checks timed claims, queue attempts and stream occupancy. SlimData rechecks the chosen pod at commit. The committed attempt proof protects outstanding unsent returns independently of backend capacity. Idle callback cleanup examines up to 32 expired entries per pass and resumes by deadline and queue order.
 
-The gateway reads all last-activity keys from one local snapshot after one successful Raft read barrier per synchronization cycle. The existing wake writes and metrics checkpoints remain durable. Counts, recent activity notifications and per-pod observations travel over the existing internal scaling client. Each follower has one exchange in flight. It sends changed absolute values, including transitions to zero, and polls at 100–500 ms intervals. It reconciles the complete view every ten seconds. Pages carry up to 128 changes each way. A slow peer cannot queue a history of per-request events.
+For functions using admission, counts, recent activity notifications and per-pod observations travel over the internal admission client. Each follower has one exchange in flight. It sends changed absolute values, including transitions to zero, and polls at 100–500 ms intervals. It reconciles the complete view every ten seconds. Pages carry up to 128 changes each way. A slow peer cannot queue a history of per-request events.
 
 A new sender incarnation, sequence gap or term change requires reconciliation. An observation keeps its original timestamp. A gateway view older than three seconds cannot authorize scale-down. Pending and executing demand from all gateways is added to the shared queue once, then divided by the per-pod limit. An active stream prevents scale-down even with default synchronous routing and async admission enabled.
 
