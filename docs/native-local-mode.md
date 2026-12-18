@@ -591,7 +591,15 @@ by SlimFaas, and are never stopped by it.
   `state.directory/logs`. For `debugUrl`, also check that the IDE process is
   listening on the configured address and that its health endpoint succeeds.
 - Run `slimfaas local validate` with the same `-f` and `--env-file` options as
-  `local up` to identify manifest, interpolation, and port-collision errors.
+  `local up` to check the manifest, interpolation and overlapping port ranges.
+  At startup, `local up` also checks the entrypoint on loopback and the node
+  HTTP, h2c and Raft ports on loopback and all interfaces before opening state.
+- If a cluster port is already in use, wait for the previous supervisor to
+  exit. On macOS, use `lsof -nP -iTCP:30021 -sTCP:LISTEN` with the reported
+  port to identify the listener. If an earlier run left a node behind, verify
+  its PID against the `runtime pid=` entry in `state.directory/logs/slimfaas-*.log`
+  before sending it `SIGTERM`. Retry with the same files once the ports are
+  free. A port conflict does not require deleting persistent state.
 - Use `--clean` when an earlier state marker is incompatible with a changed
   node count or state schema.
 

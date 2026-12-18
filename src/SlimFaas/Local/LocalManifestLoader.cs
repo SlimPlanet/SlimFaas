@@ -492,11 +492,22 @@ public static partial class LocalManifestLoader
     }
 
     public static bool IsTcpPortAvailable(int port)
+        => IsTcpPortAvailable(port, checkAllInterfaces: false);
+
+    internal static bool IsTcpPortAvailable(int port, bool checkAllInterfaces)
     {
         try
         {
-            using var listener = new TcpListener(IPAddress.Loopback, port);
-            listener.Start();
+            using (var loopback = new TcpListener(IPAddress.Loopback, port))
+                loopback.Start();
+
+            // On macOS a loopback bind can succeed alongside a wildcard listener.
+            // Match Kestrel's ListenAnyIP for node ports as well.
+            if (checkAllInterfaces)
+            {
+                using var listener = TcpListener.Create(port);
+                listener.Start();
+            }
             return true;
         }
         catch (SocketException)
