@@ -10,7 +10,7 @@ internal static class ScalingDecisionCalculator
 
     internal static bool NeedsMetrics(ScalingFunctionContext context, ScalerEvaluation? evaluation) =>
         evaluation is not null && (context.Function.Replicas > 0 ||
-            ((ExternalWake(context, evaluation) || context.StreamDemand > 0) && context.DependenciesReady));
+            ((ExternalWake(context, evaluation) || context.StreamDemand > 0 || context.HttpDemand > 0) && context.DependenciesReady));
 
     internal static ScalingDecision Calculate(ScalingFunctionContext context, ScalerEvaluation? evaluation,
         MetricsScalingDecision? metrics, IReadOnlyList<ScalingSourceDiagnostic>? sources = null)
@@ -64,6 +64,18 @@ internal static class ScalingDecisionCalculator
             reasons.Add(new("PolicyLimited", "Scaling policies or their period budget adjusted the target."));
         if (metrics is not null && metrics.StabilizedTarget != metrics.PolicyTarget)
             reasons.Add(new("Stabilization", "Recent scaling history holds the target within the stabilization window."));
+        if (context.HttpDemand > 0)
+        {
+            reasons.Add(new("HttpDemand", "Waiting and executing HTTP requests require capacity."));
+            if (function.Scale?.ReplicaMax is { } max) desired = Math.Min(desired, max);
+            // The orchestrator may choose any replica when reducing a deployment.
+            if (context.ActiveHttp > 0 && desired < current) desired = current;
+        }
+        if (context.IncompleteHttpView && desired < current)
+        {
+            desired = current;
+            reasons.Add(new("MissingGateway", "Waiting for current activity from every gateway before reducing replicas."));
+        }
         if (desired > current && context.InfrastructureFailure is not null)
         {
             desired = current;

@@ -10,7 +10,8 @@ internal enum ScalerState
     Misconfigured
 }
 
-internal readonly record struct ScalerResult(ScalerState State, double Value = 0, bool IsActive = false);
+internal readonly record struct ScalerResult(ScalerState State, double Value = 0, bool IsActive = false,
+    double? ExpiresAtUnixSeconds = null, ExternalSourceObservation? Observation = null);
 
 internal sealed record ScalerContext(
     string Namespace,

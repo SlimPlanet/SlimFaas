@@ -47,15 +47,12 @@ public static partial class DurableStreamStore
                 : Error(409, "Conflicting publication for this idempotency key.");
         }
         if (publication.ProducerFunction is not { } function) return null;
-        if (payload.Queues.TryGetValue("Queue:" + function, out var queue))
+        if (publication.ExecutionId is { } idToCheck &&
+            payload.Queue("Queue:" + function).Find(idToCheck) is { } item && item.IsRunning(now) &&
+            item.GetTryNumber() == publication.TryNumber)
         {
-            foreach (var item in queue)
-            {
-                if (item.Id != publication.ExecutionId || !item.IsRunning(now) || item.GetTryNumber() != publication.TryNumber)
-                    continue;
-                string token = StreamPublication.Token(function, item.Id, publication.TryNumber, item.RetryQueueElements[^1].IdTransaction);
-                if (StreamPublication.HashText(token) == publication.ProofHash) return null;
-            }
+            string token = StreamPublication.Token(function, item.Id, publication.TryNumber, item.RetryQueueElements[^1].IdTransaction);
+            if (StreamPublication.HashText(token) == publication.ProofHash) return null;
         }
         return Error(409, "Producer attempt is no longer active.");
     }

@@ -15,6 +15,8 @@ public interface IReplicasService
     DeploymentsInformations Deployments { get; }
     Task<DeploymentsInformations> SyncDeploymentsAsync(string kubeNamespace);
     Task CheckScaleAsync(string kubeNamespace);
+    Task CheckScaleAsync(string kubeNamespace, CancellationToken leadership) =>
+        leadership.IsCancellationRequested ? Task.CompletedTask : CheckScaleAsync(kubeNamespace);
 }
 
 public class ReplicasService(
@@ -28,7 +30,8 @@ public class ReplicasService(
     ScalingDiagnosticsStore? diagnostics = null,
     ExternalMetricsSourceStore? externalSources = null,
     StreamDemandStore? streamDemand = null,
-    FunctionProtocolDiscovery? protocols = null)
+    FunctionProtocolDiscovery? protocols = null,
+    AdmissionState? admission = null)
     : IReplicasService
 {
     private readonly bool _isTurnOnByDefault = slimFaasOptions.Value.PodScaledUpByDefaultWhenInfrastructureHasNeverCalled;
@@ -53,9 +56,27 @@ public class ReplicasService(
     {
         DeploymentsInformations deployments = await kubernetesService.ListFunctionsAsync(kubeNamespace, Deployments);
 
+        if (!slimFaasOptions.Value.BaseFunctionUrl.Contains("{pod_ip}", StringComparison.Ordinal) &&
+            deployments.Functions.Any(f => f.Admission?.SelectPod == true))
+        {
+            foreach (var invalid in deployments.Functions.Where(f => f.Admission?.SelectPod == true))
+                logger.LogInvalidAdmissionRouting(invalid.Deployment);
+            deployments = deployments with
+            {
+                Functions = deployments.Functions.Where(f => f.Admission?.SelectPod != true).ToArray()
+            };
+        }
+
         // 🔍 Enregistrer les métriques utilisées par les triggers
         foreach (var f in deployments.Functions)
         {
+            if (f.Admission is { SelectPod: true } policy)
+            {
+                if (policy.Shared.MaxConcurrencyQuery is { } query)
+                    metricsRegistry.RegisterFromQuery(query);
+                foreach (var rule in policy.Shared.Rules)
+                    metricsRegistry.RegisterFromQuery(rule.Query);
+            }
             if (f.Scale?.Triggers is null)
                 continue;
 
@@ -69,39 +90,106 @@ public class ReplicasService(
         if (!ReferenceEquals(deployments, Deployments))
             protocols?.Update(deployments, slimFaasOptions.Value, kubeNamespace);
 
+        if (!ReferenceEquals(deployments, Deployments))
+            admission?.UpdatePolicies(deployments);
+
         // Remplacement atomique de l'instance.
         Interlocked.Exchange(ref _deployments, deployments);
         return deployments;
     }
 
-    public async Task CheckScaleAsync(string kubeNamespace)
+    internal static ScaleTrigger HttpTrigger(int perPod) =>
+        new(ScaleMetricType.AverageValue, "http_demand", "", perPod);
+
+    public Task CheckScaleAsync(string kubeNamespace) => CheckScaleAsync(kubeNamespace, CancellationToken.None);
+
+    private int ScrapeInterval(DeploymentInformation function) =>
+        function.Scale?.ScrapeIntervalMilliseconds ?? slimFaasOptions.Value.MetricsScraping.ScrapeIntervalMilliseconds;
+
+    public async Task CheckScaleAsync(string kubeNamespace, CancellationToken leadership)
     {
-        var currentDeployments = _deployments;
+        var currentDeployments = Deployments;
         string? diagnosticSession = diagnostics?.Session;
         var nowUtc = _nowProvider();
         long nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
-
-        long maximumTicks = 0L;
-        var ticksLastCall = new Dictionary<string, long>(StringComparer.Ordinal);
-
-        foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
-        {
-            long tickLastCall = historyHttpService.GetTicksLastCall(deploymentInformation.Deployment);
-            ticksLastCall.Add(deploymentInformation.Deployment, tickLastCall);
-            maximumTicks = Math.Max(maximumTicks, tickLastCall);
-        }
 
         // Read signals once, before dependency ordering, without consuming any scale policies.
         var evaluations = new Dictionary<string, ScalerEvaluation>(StringComparer.Ordinal);
         foreach (var function in currentDeployments.Functions)
         {
+            if (leadership.IsCancellationRequested) return;
             if (function.Scale?.Triggers.Count > 0 &&
                 (function.Replicas > 0 || function.Scale.ScaleFromZero))
-                evaluations[function.Deployment] = await autoScaler.EvaluateAsync(function, nowUnixSeconds,
-                    externalOnly: function.Replicas == 0);
+            {
+                try
+                {
+                    evaluations[function.Deployment] = await autoScaler.EvaluateAsync(function, nowUnixSeconds,
+                        externalOnly: function.Replicas == 0, cancellationToken: leadership);
+                }
+                catch (OperationCanceledException) when (leadership.IsCancellationRequested) { return; }
+            }
         }
-        var streamWork = streamDemand?.Capture();
-        var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, streamWork);
+        // A provider can take longer than the peer lifetime. Capture local activity
+        // and peer demand together after all asynchronous evaluations.
+        // Native Local and LIST can publish a fresh object on every pass.
+        // Rebase demand on that inventory, discarding stale provider results.
+        if (leadership.IsCancellationRequested) return;
+        var evaluated = currentDeployments;
+        currentDeployments = Deployments;
+        HashSet<string>? missingEvaluation = null;
+        if (!ReferenceEquals(evaluated, currentDeployments))
+        {
+            missingEvaluation = new(StringComparer.Ordinal);
+            var prior = evaluated.Functions.ToDictionary(f => f.Deployment, StringComparer.Ordinal);
+            foreach (var function in currentDeployments.Functions)
+            {
+                var old = prior.GetValueOrDefault(function.Deployment);
+                if (old is not null && old.Replicas == function.Replicas && old.Namespace == function.Namespace &&
+                    old.PodType == function.PodType && old.Scale?.ScaleFromZero == function.Scale?.ScaleFromZero &&
+                    ScrapeInterval(old) == ScrapeInterval(function) &&
+                    (old.Scale?.Triggers ?? []).SequenceEqual(function.Scale?.Triggers ?? []) &&
+                    (old.Scale?.Sources ?? []).SequenceEqual(function.Scale?.Sources ?? [])) continue;
+                evaluations.Remove(function.Deployment);
+                missingEvaluation.Add(function.Deployment);
+            }
+        }
+        nowUtc = _nowProvider();
+        nowUnixSeconds = new DateTimeOffset(nowUtc).ToUnixTimeSeconds();
+        foreach (var (name, evaluation) in evaluations)
+        {
+            ScalerTriggerResult[]? updated = null;
+            for (int i = 0; i < evaluation.Triggers.Count; i++)
+            {
+                var trigger = evaluation.Triggers[i];
+                var value = trigger.Result;
+                var current = value.Observation?.Source is { } source ? externalSources?.Get(source.Identity) : null;
+                // Every scrape replaces its observation, even on failure when
+                // LastSuccess is unchanged. Check each source independently.
+                if (value.ExpiresAtUnixSeconds is not { } expiry ||
+                    expiry > nowUnixSeconds && (current is null || ReferenceEquals(current, value.Observation))) continue;
+                updated ??= evaluation.Triggers.ToArray();
+                var refreshed = new ScalerResult(current is { State: not ScalerState.Valid } ? current.State : ScalerState.Stale);
+                if (current is { State: ScalerState.Valid } && !ReferenceEquals(current, value.Observation) &&
+                    currentDeployments.FindFunction(name) is { Scale: { } scale } function)
+                {
+                    // Evaluate just this trigger against the newer local sample.
+                    try
+                    {
+                        refreshed = await autoScaler.ReadTriggerAsync(
+                            new(function.Namespace, name, scale, trigger.Trigger, nowUnixSeconds), leadership);
+                    }
+                    catch (OperationCanceledException) when (leadership.IsCancellationRequested) { return; }
+                }
+                updated[i] = trigger with { Result = refreshed };
+            }
+            if (updated is null) continue;
+            evaluations[name] = new(updated);
+            if (updated.Any(t => t.Result.State != ScalerState.Valid))
+                (missingEvaluation ??= new(StringComparer.Ordinal)).Add(name);
+        }
+        var environment = CaptureEnvironment(currentDeployments, nowUtc);
+        long maximumTicks = environment.HttpTicks.Values.DefaultIfEmpty(0).Max();
+        var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, environment.Work());
         diagnostics?.Retain(currentDeployments.Functions.AsValueEnumerable()
             .Select(static f => f.Deployment).ToHashSet(StringComparer.Ordinal));
 
@@ -110,19 +198,18 @@ public class ReplicasService(
         foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
         {
             var context = CaptureContext(currentDeployments, deploymentInformation, nowUtc,
-                ticksLastCall, maximumTicks, dependencyDemand, _isTurnOnByDefault) with
-                { StreamDemand = streamWork?.GetValueOrDefault(deploymentInformation.Deployment) ?? 0 };
+                environment.HttpTicks, maximumTicks, dependencyDemand, _isTurnOnByDefault);
             if (logger.IsEnabled(LogLevel.Debug))
                 logger.LogTimeLeftWithoutRequestForScale(deploymentInformation.Deployment, TimeSpan.FromTicks(context.EffectiveActivityTicks)
                         + TimeSpan.FromSeconds(context.TimeoutSeconds) - TimeSpan.FromTicks(nowUtc.Ticks));
             int currentScale = deploymentInformation.Replicas;
             evaluations.TryGetValue(deploymentInformation.Deployment, out var evaluation);
-            var combined = StreamScaling.Include(context.Function, evaluation, streamWork);
-            context = context with { Function = combined.Function };
-            evaluation = combined.Evaluation;
+            (context, evaluation) = environment.Include(context, evaluation);
+            var appliedScale = environment.Http?.ContainsKey(deploymentInformation.Deployment) == true
+                ? context.Function.Scale : deploymentInformation.Scale;
             MetricsScalingDecision? metrics = null;
             if (ScalingDecisionCalculator.NeedsMetrics(context, evaluation))
-                metrics = autoScaler.ComputeDecision(combined.Function, nowUnixSeconds, evaluation!, recordDecision: false);
+                metrics = autoScaler.ComputeDecision(context.Function, nowUnixSeconds, evaluation!, recordDecision: false);
             var decision = ScalingDecisionCalculator.Calculate(context, evaluation, metrics,
                 SourceDiagnostics(deploymentInformation, nowUnixSeconds));
             if (decision.Reasons.Any(r => r.Code == "InfrastructureBlocked"))
@@ -133,7 +220,8 @@ public class ReplicasService(
             int desiredReplicas = decision.Target;
             diagnostics?.Record(decision, deploymentInformation.Scale, diagnosticSession);
 
-            if (desiredReplicas == currentScale)
+            if (desiredReplicas == currentScale ||
+                desiredReplicas < currentScale && missingEvaluation?.Contains(deploymentInformation.Deployment) == true)
             {
                 continue;
             }
@@ -148,12 +236,12 @@ public class ReplicasService(
             // scale-down budgets of #350 keep seeing it as an accepted addition; reductions
             // are never flagged.
             bool wakeUp = desiredReplicas > currentScale && (metrics is null || desiredReplicas != metrics.Target);
-            tasks.Add(ApplyScaleAsync(decision, deploymentInformation.Scale, diagnosticSession, wakeUp, new ReplicaRequest(
+            tasks.Add(ApplyScaleAsync(decision, appliedScale, diagnosticSession, wakeUp, new ReplicaRequest(
                 Replicas: desiredReplicas,
                 Deployment: deploymentInformation.Deployment,
                 Namespace: kubeNamespace,
                 PodType: deploymentInformation.PodType
-            )));
+            ), leadership));
         }
 
         if (tasks.Count > 0)
@@ -171,17 +259,18 @@ public class ReplicasService(
                 var updatedFunctions = currentDeployments.Functions.AsValueEnumerable().Select(function =>
                     requestsByDeployment.TryGetValue(function.Deployment, out var request)
                         ? function with { Replicas = request.Replicas } : function).ToList();
-                Interlocked.Exchange(ref _deployments, currentDeployments with { Functions = updatedFunctions });
+                Interlocked.CompareExchange(ref _deployments, currentDeployments with { Functions = updatedFunctions }, currentDeployments);
             }
         }
     }
 
     private async Task<ReplicaRequest?> ApplyScaleAsync(ScalingDecision decision, ScaleConfig? configuration, string? session,
-        bool wakeUp, ReplicaRequest request)
+        bool wakeUp, ReplicaRequest request, CancellationToken leadership)
     {
         try
         {
             diagnostics?.Record(decision with { Application = "Sent" }, configuration, session);
+            if (leadership.IsCancellationRequested) return null;
             var result = await kubernetesService.ScaleAsync(request);
             if (result is not null && configuration?.Triggers.Count > 0)
                 autoScaler.RecordAppliedDecision(decision.Function, new DateTimeOffset(_nowProvider()).ToUnixTimeSeconds(),
@@ -197,12 +286,23 @@ public class ReplicasService(
         }
     }
 
-    internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc)
+    internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc) => CaptureEnvironment(Deployments, nowUtc);
+
+    private ScalingEnvironment CaptureEnvironment(DeploymentsInformations deployments, DateTime nowUtc)
     {
-        var deployments = Deployments;
-        var ticks = deployments.Functions.ToDictionary(f => f.Deployment,
-            f => historyHttpService.GetTicksLastCall(f.Deployment), StringComparer.Ordinal);
-        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture());
+        var peers = deployments.Functions.Any(f => f.Admission?.SelectPod == true)
+            ? admission?.CapturePeers(deployments) : null;
+        var http = peers is null ? null : deployments.Functions.Where(f => f.Admission?.SelectPod == true)
+            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
+        var ticks = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var f in deployments.Functions)
+        {
+            long last = historyHttpService.GetTicksLastCall(f.Deployment);
+            if (http?.TryGetValue(f.Deployment, out var observed) == true)
+                last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.RecentTicks));
+            ticks.Add(f.Deployment, last);
+        }
+        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true);
     }
 
     internal IReadOnlyList<ScalingSourceDiagnostic> SourceDiagnostics(DeploymentInformation function, long now)
@@ -210,7 +310,7 @@ public class ReplicasService(
         {
             var resolved = ExternalMetricsSource.Resolve(function.Namespace, function.Deployment, function.Scale!, source.Name);
             var observation = resolved is null ? null : externalSources?.Get(resolved.Identity);
-            int interval = function.Scale!.ScrapeIntervalMilliseconds ?? slimFaasOptions.Value.MetricsScraping.ScrapeIntervalMilliseconds;
+            int interval = ScrapeInterval(function);
             string state = resolved is null ? "Misconfigured" : observation?.State == ScalerState.Valid &&
                 now - observation.LastSuccess >= interval * 3 / 1000.0 ? "Stale" : observation?.State.ToString() ?? "Unavailable";
             return new ScalingSourceDiagnostic(source.Name, state,

@@ -362,6 +362,28 @@ public sealed class SlimDataQueueCommandTests
         Value = new byte[] { 1, 2, 3 }
     };
 
+    [Fact]
+    public void Restored_indexes_match_classification_at_deadlines_and_after_clock_regression()
+    {
+        var state = CreateState(Available("a"), Running("b", startedSecondsAgo: 1), Available("c"));
+        var initial = state.Queue(Key);
+        var queue = initial.Set(initial.Find("b")!.End(Now, 500));
+        foreach (var snapshot in new[] { initial, queue, queue.Promote(Now + 30 * Second),
+                     IndexedQueue.Restore(queue.Items.ToImmutableArray()) })
+        {
+            foreach (long at in new[] { Now, Now + 2 * Second, Now + 2 * Second + 1, Now + 600 * Second })
+            {
+                var expected = snapshot.Items.Select(item => item.GetState(at)).ToArray();
+                var counts = snapshot.Counts(at);
+                Assert.Equal(expected.Count(x => x == QueueElementState.Available), counts.Available);
+                Assert.Equal(expected.Count(x => x == QueueElementState.WaitingForRetry), counts.Waiting);
+                Assert.Equal(expected.Count(x => x == QueueElementState.Running), snapshot.Running(at));
+            }
+        }
+        Assert.Equal(["a", "b", "c"], queue.Promote(Now + 30 * Second).Ready(Now + 30 * Second, 3).Select(x => x.Id));
+        Assert.Equal(0, initial.Find("b")!.RetryQueueElements[^1].EndTimeStamp);
+    }
+
     private static QueueElement Available(string id) => Element(id, ImmutableArray<QueueHttpTryElement>.Empty, [2, 4], [500]);
 
     private static QueueElement Running(

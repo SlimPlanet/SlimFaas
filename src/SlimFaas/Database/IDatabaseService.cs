@@ -26,6 +26,8 @@ public sealed record QueueDispatchState(
 
 public interface IDatabaseService
 {
+    Task<SlimDataBatchOperationResult> ExecuteHttpAdmissionAsync(HttpAdmissionMutation mutation) =>
+        throw new NotSupportedException("This database does not support HTTP admission.");
     Task<FileAdmissionResult> ExecuteFileAdmissionAsync(FileAdmissionMutation mutation) =>
         throw new NotSupportedException("This database does not support atomic file admission.");
     Task<WebSocketDirectoryResult> ExecuteWebSocketDirectoryAsync(WebSocketDirectoryMutation mutation) =>

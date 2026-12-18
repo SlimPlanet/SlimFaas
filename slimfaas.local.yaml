@@ -102,7 +102,33 @@ functions:
       SlimFaas/StreamMaxAge: "24h"
       SlimFaas/StreamMaxLength: "100000"
       SlimFaas/TimeoutSecondBeforeSetReplicasMin: "8"
-      SlimFaas/NumberParallelRequest: "2"
+      SlimFaas/NumberParallelRequest: "10"
+      SlimFaas/NumberParallelRequestPerPod: "10"
+      SlimFaas/Scale: |
+        {
+          "ReplicaMax": 2,
+          "ScrapeIntervalMilliseconds": 1000,
+          "Triggers": [
+            {"MetricType":"AverageValue","MetricName":"demo_kv_cache_blocks","Query":"max(demo_kv_cache_blocks)","Threshold":75}
+          ],
+          "Behavior": {
+            "ScaleUp":{"Policies":[{"Type":"Pods","Value":1,"PeriodSeconds":1}]},
+            "ScaleDown":{"StabilizationWindowSeconds":3,"Policies":[{"Type":"Pods","Value":1,"PeriodSeconds":5}]}
+          }
+        }
+      SlimFaas/Admission: |
+        {
+          "Shared": {
+            "MaxConcurrencyQuery": "max(application_max_concurrency)",
+            "Rules": [
+              {"Query":"max(worker_queue_depth)","StopAt":7,"ResumeAt":1},
+              {"Query":"max(demo_kv_cache_blocks)","StopAt":80,"ResumeAt":30}
+            ],
+            "ScrapeMs": {"Idle":5000,"Active":1000,"Pressure":250}
+          },
+          "Sync": {"Mode":"Strict","MaxPendingPerGateway":128,"MaxWaitSeconds":120},
+          "Async": {"UseMetrics":false}
+        }
       SlimFaas/MinActiveReplicas: "1"
       SlimFaas/MinIdleReplicas: "0"
       # MySQL is an external StatefulSet in the Kubernetes demo. The sample
@@ -112,6 +138,8 @@ functions:
       prometheus.io/port: "{port}"
       prometheus.io/scrape: "true"
     environment:
+      AdmissionTour: "true"
+      SlimFaas__FunctionName: fibonacci2
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: "http://127.0.0.1:{port}"
       Kestrel__EndpointDefaults__Protocols: Http2

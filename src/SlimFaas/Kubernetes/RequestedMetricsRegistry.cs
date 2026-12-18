@@ -29,16 +29,39 @@ public sealed class RequestedMetricsRegistry : IRequestedMetricsRegistry
     private readonly ConcurrentDictionary<string, byte> _processedQueries =
         new(StringComparer.Ordinal);
 
-    public void RegisterFromQuery(string promql)
+    private readonly ConcurrentDictionary<string, byte> _debugMetrics = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _externalDebug = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _externalNames = new(StringComparer.Ordinal);
+
+    internal IEnumerable<string> DebugMetrics(string? source) => source is null ? _debugMetrics.Keys :
+        _externalDebug.TryGetValue(source, out var metrics) ? metrics.Keys : [];
+
+    internal void RegisterExternalDebugQuery(string source, string query)
+    {
+        var metrics = _externalDebug.GetOrAdd(source, static _ => new(StringComparer.Ordinal));
+        foreach (var name in PromQlQueryCompiler.Compile(query).ReferencedMetricNames)
+        {
+            _externalNames.TryAdd(name, 0);
+            metrics.TryAdd(name, 0);
+        }
+    }
+
+    internal void RegisterDebugQuery(string promql) => RegisterQuery(promql, true);
+    public void RegisterFromQuery(string promql) => RegisterQuery(promql, false);
+
+    private void RegisterQuery(string promql, bool debug)
     {
         if (string.IsNullOrWhiteSpace(promql))
             return;
 
-        if (_processedQueries.ContainsKey(promql)) return;
+        if (!debug && _processedQueries.ContainsKey(promql)) return;
         try
         {
             foreach (var name in PromQlQueryCompiler.Compile(promql).ReferencedMetricNames)
+            {
                 RegisterMetricName(name);
+                if (debug) _debugMetrics.TryAdd(name, 0);
+            }
             _processedQueries.TryAdd(promql, 0);
         }
         catch (FormatException)
@@ -59,7 +82,7 @@ public sealed class RequestedMetricsRegistry : IRequestedMetricsRegistry
         var braceIndex = metricKey.IndexOf('{', StringComparison.Ordinal);
         var name = braceIndex < 0 ? metricKey : metricKey[..braceIndex];
 
-        return _metrics.ContainsKey(name);
+        return _metrics.ContainsKey(name) || _externalNames.ContainsKey(name);
     }
 
 }

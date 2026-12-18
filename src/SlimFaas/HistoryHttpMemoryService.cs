@@ -13,6 +13,12 @@ public class HistoryHttpMemoryService
     public void SetTickLastCall(string functionName, long ticks) =>
         _local[functionName] = ticks;
 
+    internal void MergeObservation(string functionName, long observed, long replacement)
+    {
+        if (!_local.TryUpdate(functionName, replacement, observed) && observed == 0)
+            _local.TryAdd(functionName, replacement);
+    }
+
     public void BeginActiveCall(string functionName)
     {
         _activeCalls.AddOrUpdate(functionName, 1, static (_, current) => current + 1);

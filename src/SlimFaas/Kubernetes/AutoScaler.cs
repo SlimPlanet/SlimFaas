@@ -22,6 +22,18 @@ public sealed class AutoScaler
         => await EvaluateAsync(deployment.Namespace, deployment.Deployment, deployment.Scale,
             nowUnixSeconds, externalOnly, cancellationToken);
 
+    internal async ValueTask<ScalerResult> ReadTriggerAsync(ScalerContext context, CancellationToken token)
+    {
+        try { return await _provider.GetAsync(context, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) { return new(ScalerState.Timeout); }
+        catch (Exception exception)
+        {
+            _logger?.LogScalingProviderFailedFor(exception, context.Function);
+            return new(ScalerState.Unavailable);
+        }
+    }
+
     private async ValueTask<ScalerEvaluation> EvaluateAsync(string ns, string function, ScaleConfig? config,
         long now, bool externalOnly = false, CancellationToken cancellationToken = default)
     {
@@ -31,18 +43,7 @@ public sealed class AutoScaler
         {
             var trigger = config.Triggers[index];
             if (externalOnly && trigger.Source is null) continue;
-            ScalerResult result;
-            try
-            {
-                result = await _provider.GetAsync(new(ns, function, config, trigger, now), cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-            catch (OperationCanceledException) { result = new(ScalerState.Timeout); }
-            catch (Exception exception)
-            {
-                _logger?.LogScalingProviderFailedFor(exception, function);
-                result = new(ScalerState.Unavailable);
-            }
+            var result = await ReadTriggerAsync(new(ns, function, config, trigger, now), cancellationToken);
             results.Add(new(trigger, result, index));
         }
         return new(results);

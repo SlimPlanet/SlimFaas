@@ -1,8 +1,10 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Serialization;
 using MemoryPack;
 using SlimData;
+using SlimFaas.Database;
 using SlimFaas.Kubernetes;
 using SlimFaas.Endpoints;
 using SlimFaas.WebSocket;
@@ -22,6 +24,10 @@ public sealed record DeadLetterMessage(string Id, string Function, string Origin
 /// <summary>Confirms a durable insertion, not application success.</summary>
 public sealed record DeadLetterReplay(string DeadLetterId, string OriginalElementId, string ElementId, string Function);
 
+internal sealed record QuarantinedAttempt(string Id, int TryNumber, DateTimeOffset ExpiredAt, string Version, bool CanReplay);
+internal sealed record QuarantinePage(QuarantinedAttempt[] Items, string? NextCursor);
+
+[JsonSerializable(typeof(QuarantinePage))]
 [JsonSerializable(typeof(DeadLetterCatalogPage))]
 [JsonSerializable(typeof(DeadLetterMessagePage))]
 [JsonSerializable(typeof(DeadLetterMessage))]
@@ -31,6 +37,7 @@ internal partial class DeadLetterJsonContext : JsonSerializerContext;
 
 public static class DeadLetterEndpoints
 {
+    private static readonly SearchValues<char> VersionDigits = SearchValues.Create("0123456789ABCDEF");
     private static readonly HashSet<string> Reasons = new(StringComparer.Ordinal)
     {
         "RetriesExhausted", "NonRetryableResponse", "DeliveryTimeout", "CallbackError", "CallbackTimeout", "TransportError"
@@ -45,6 +52,8 @@ public static class DeadLetterEndpoints
         group.MapGet("", Catalog);
         group.MapGet("/{function}", Summary);
         group.MapGet("/{function}/messages", Messages);
+        group.MapGet("/{function}/quarantine", Quarantine);
+        group.MapPost("/{function}/quarantine/{elementId}/requeue", ReplayQuarantined);
         group.MapGet("/{function}/messages/{messageId}", Detail);
         group.MapGet("/{function}/messages/{messageId}/body", Body);
         group.MapPost("/{function}/messages/{messageId}/requeue", Requeue);
@@ -52,10 +61,94 @@ public static class DeadLetterEndpoints
         group.MapGet("/-/metrics", Metrics);
     }
 
+    internal static int QuarantineCount(DeadLetterSnapshot snapshot, string function) =>
+        HttpAdmissionStore.CaptureEnabled(snapshot.State, function) ? 0 :
+            snapshot.State.Queue("Queue:" + function).QuarantinedCount(snapshot.CapturedAt.UtcTicks);
+
+    internal static QuarantinePage Pending(DeadLetterSnapshot snapshot, string function, AdmissionState state,
+        int limit, (long At, string Id)? after, out int visits, out int proofs)
+    {
+        visits = proofs = 0;
+        var queue = snapshot.State.Queue("Queue:" + function);
+        if (QuarantineCount(snapshot, function) == 0 ||
+            state.Load(function).ReadBudget(snapshot.State, function) is not { } view) return new([], null);
+        List<QuarantinedAttempt> page = [];
+        foreach (var item in queue.Quarantined(snapshot.CapturedAt.UtcTicks, after, limit + 1))
+        {
+            visits++;
+            if (page.Count == limit)
+            {
+                var last = page[^1];
+                return new([.. page], Cursor(last.ExpiredAt.UtcTicks.ToString(CultureInfo.InvariantCulture) + ":" + last.Id));
+            }
+            proofs++;
+            page.Add(new(item.Id, item.GetTryNumber(),
+                DeadLetterService.Time(item.GetLastRetryTimeTicks() + item.HttpTimeoutTicks),
+                HttpAdmissionStore.ReplayVersion(view.Budget.Contract(item.Id)!),
+                !view.Budget.Transports.ContainsKey(HttpAdmissionStore.Proof(function, item))));
+        }
+        return new([.. page], null);
+    }
+
+    private static async Task<IResult> Quarantine(string function, HttpContext context, IDeadLetterService service,
+        AdmissionState state, CancellationToken cancellationToken)
+    {
+        if (!Valid(function) || !Paging(context, out int limit, out string? cursor))
+            return TypedResults.BadRequest("Invalid identifier or pagination.");
+        (long, string)? after = null;
+        if (cursor is not null)
+        {
+            int separator = cursor.IndexOf(':', StringComparison.Ordinal);
+            if (separator <= 0 || !long.TryParse(cursor.AsSpan(0, separator), CultureInfo.InvariantCulture, out long ticks) ||
+                ticks < 0 || !IdValidator.IsSafeId(cursor[(separator + 1)..]))
+                return TypedResults.BadRequest("Invalid quarantine cursor.");
+            after = (ticks, cursor[(separator + 1)..]);
+        }
+        var snapshot = await service.ReadAsync(cancellationToken);
+        return TypedResults.Json(Pending(snapshot, function, state, limit, after, out _, out _),
+            DeadLetterJsonContext.Default.QuarantinePage);
+    }
+
+    private static async Task<IResult> ReplayQuarantined(string function, string elementId, HttpContext context,
+        IDatabaseService database, IDeadLetterService service, IReplicasService replicas, CancellationToken cancellationToken)
+    {
+        if (!Valid(function, elementId)) return TypedResults.BadRequest("Invalid identifier.");
+        string version = context.Request.Headers.IfMatch.ToString();
+        if (version.Length != 66 || version[0] != '"' || version[^1] != '"' ||
+            version.AsSpan(1, 64).ContainsAnyExcept(VersionDigits))
+            return TypedResults.BadRequest("Supply the quoted quarantine version in If-Match.");
+        var snapshot = await service.ReadAsync(cancellationToken);
+        var budget = HttpAdmissionStore.Read(snapshot.State, function);
+        if (HttpAdmissionStore.ReplayCandidate(snapshot.State, budget, function, elementId, version[1..^1],
+                snapshot.CapturedAt.UtcTicks) is not { } item)
+            return TypedResults.Conflict("The attempt changed or still has an outstanding reservation.");
+        await using var body = await service.OpenBodyAsync(new DeadLetterEntry
+        {
+            Function = function, OriginalElementId = elementId, Value = item.Value.ToArray()
+        }, cancellationToken);
+        if (body is null) return TypedResults.Conflict("The retained payload is unavailable.");
+        // A body pull can outlive discovery. Resolve the HTTP deployment at
+        // handoff, before making this attempt runnable for a future owner.
+        if (replicas.Deployments.FindFunction(function) is null or { Namespace: "websocket-virtual" })
+            return TypedResults.Conflict("The HTTP function no longer exists.");
+        var result = await database.ExecuteHttpAdmissionAsync(new()
+        {
+            Action = HttpAdmissionAction.ReplayQuarantined, Function = function, Id = elementId, ProofHash = version[1..^1]
+        });
+        return result.Applied ? TypedResults.StatusCode(StatusCodes.Status202Accepted) :
+            TypedResults.Conflict("The attempt changed or still has an outstanding reservation.");
+    }
+
     private static async Task<IResult> Metrics(IDeadLetterService service, CancellationToken cancellationToken)
     {
         var snapshot = await service.ReadAsync(cancellationToken);
         var text = new StringBuilder("# TYPE slimfaas_dead_letters gauge\n# TYPE slimfaas_dead_letter_transitions_total counter\n");
+        text.Append("# TYPE slimfaas_http_quarantined_attempts gauge\n");
+        foreach (string function in AdmissionWorker.BudgetNames(snapshot.State))
+        {
+            int count = QuarantineCount(snapshot, function);
+            text.Append(CultureInfo.InvariantCulture, $"slimfaas_http_quarantined_attempts{{function=\"{Label(function)}\"}} {count}\n");
+        }
         foreach (var summary in snapshot.Summaries)
             text.Append(CultureInfo.InvariantCulture, $"slimfaas_dead_letters{{function=\"{Label(summary.Function)}\"}} {summary.Count}\n");
         foreach (string key in snapshot.State.KeyValues.Keys.Where(key => key.StartsWith(DeadLetterKeys.PolicyPrefix, StringComparison.Ordinal)))

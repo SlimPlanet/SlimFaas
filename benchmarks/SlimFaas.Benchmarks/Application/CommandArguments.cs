@@ -97,7 +97,15 @@ internal static class BenchmarkCli
     public static void PrintUsage() => Console.WriteLine(
         """
         SlimFaas.Benchmarks:
-          features --scenario streams|jobs|ws-sync|ws-async|ws-events --receipts <directory>
+          peer-probe --mode poll|h2|duplex [--rounds 40] [--speedup 1]
+          peer-probe --samples 5000|10000 [--rounds 8]
+          queue-drain --mode Default|Strict [--messages 1000] [--concurrency 32]
+                      [--dlq false] [--deferred false] [--timeout 60] [--grants false]
+          admission --scenario warm|sse|chat|mixed [--node-urls <urls>] [--function fibonacci2]
+                    [--messages 200] [--concurrency 16] [--output artifacts/admission]
+                    [--warmup-messages 0] [--distribution balanced|skewed] [--direct-url <worker-url>]
+                    [--repetition 1] [--build <commit>] [--mode Default|Local|Strict] [--receipts <directory>]
+          features --scenario streams|jobs|ws-sync|ws-async|http-async|ws-events --receipts <directory>
                    [--node-urls <urls>] [--functions <names>] [--messages 200]
                    [--payload-bytes 4096] [--concurrency 1] [--output artifacts/features]
           sdk-target --url <ws-url> --function <name> --receipts <directory>

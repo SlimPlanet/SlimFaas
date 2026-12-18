@@ -20,6 +20,27 @@ public sealed class DurableStreamTests
             MaxLength = length, Value = [1, 2, 3], BodyLength = 3, Owner = "node1", Replica = "replica1",
             MaximumParallel = 2, MaximumPerReplica = 2, TimeoutSeconds = 10, Retries = [1], RetryStatuses = [503]
         }, state);
+    [Fact]
+    public void Stream_reservation_keeps_uncertain_http_claims()
+    {
+        var state = Create();
+        Apply(state, DurableStreamAction.Configure);
+        Apply(state, DurableStreamAction.Subscribe);
+        Apply(state, DurableStreamAction.Append);
+        var policy = new HttpAdmissionMutation
+        {
+            Action = HttpAdmissionAction.Configure, Function = "billing", Maximum = 4,
+            Term = 1, Revision = 1, Pods = [new("replica1", "uid", 4, true, true)]
+        };
+        HttpAdmissionStore.Apply(policy, state, Now, new());
+        var claim = policy with { Action = HttpAdmissionAction.Acquire, Id = "id", Owner = "gateway", Incarnation = "uid" };
+        HttpAdmissionStore.Apply(claim, state, Now, new());
+        HttpAdmissionStore.Apply(claim with { Action = HttpAdmissionAction.Uncertain }, state, Now, new());
+        Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "billing")!.Slots);
+        Assert.NotNull(Apply(state, DurableStreamAction.Reserve).Delivery);
+        Assert.True(Assert.Single(HttpAdmissionStore.Read(state.CapturePayload(), "billing")!.Slots).Uncertain);
+    }
+
     private static DurableStreamCounters Counts(SlimDataState state, string function = "billing")
     {
         var payload = state.CapturePayload();

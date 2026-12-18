@@ -1,0 +1,28 @@
+meta {
+  name: Forward a worker limit
+  type: http
+  seq: 13
+}
+
+get {
+  url: {{baseUrl}}/function/fibonacci2/tour/events?status=429
+  body: none
+  auth: none
+}
+
+params:query {
+  status: 429
+}
+
+tests {
+  test("The worker's 429, Retry-After and body reach the client", function () {
+    expect(res.getStatus()).to.equal(429);
+    const headers = res.getHeaders();
+    expect(headers[Object.keys(headers).find(key => key.toLowerCase() === "retry-after")]).to.equal("3");
+    expect(res.getBody()).to.equal("upstream error");
+  });
+}
+
+docs {
+  This request deliberately makes the worker return 429 before any event is sent.
+}

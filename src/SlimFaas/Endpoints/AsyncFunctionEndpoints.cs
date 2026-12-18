@@ -204,7 +204,7 @@ public static class AsyncFunctionEndpoints
         return Results.Accepted();
     }
 
-    private static async Task<IResult> HandleAsyncCallback(
+    internal static async Task<IResult> HandleAsyncCallback(
         string functionName,
         string elementId,
         string status,
@@ -265,9 +265,21 @@ public static class AsyncFunctionEndpoints
             return Results.BadRequest("Status must be success or error.");
 
         var deadLetters = context.RequestServices.GetService<SlimFaas.DeadLetters.DeadLetterService>();
+        if (deadLetters is not null) await deadLetters.ConfigureAsync(function);
+        if (function.Namespace != "websocket-virtual" &&
+            context.RequestServices.GetService<HttpAdmission>() is { } admission)
+        {
+            string? token = context.Request.Headers.TryGetValue("SlimFaas-Producer-Token", out var value)
+                ? value.ToString() : null;
+            // The backend has reported an outcome. Losing its HTTP acknowledgement
+            // must not cancel the durable settlement.
+            var result = await admission.CompleteAsync(function.Deployment, elementId, statusCode, token,
+                function.Admission?.Strict == true ? "Callback" : "LegacyCallback", shutdown: CancellationToken.None);
+            return result.Applied ? Results.Ok() : Results.Conflict();
+        }
+
         if (deadLetters is not null)
         {
-            await deadLetters.ConfigureAsync(function);
             if (deadLetters.IsManaged(function.Deployment))
             {
                 await deadLetters.MutateAsync(new()

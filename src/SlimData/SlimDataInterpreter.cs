@@ -1,7 +1,7 @@
+using System.Runtime.InteropServices;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Text;
 using DotNext.Net.Cluster.Consensus.Raft.Commands;
 using MemoryPack;
@@ -14,8 +14,14 @@ namespace SlimData;
 internal sealed class SlimDataStateSnapshot(
     ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> hashsets,
     ImmutableDictionary<string, ReadOnlyMemory<byte>> keyValues,
-    ImmutableDictionary<string, ImmutableArray<QueueElement>> queues)
+    ImmutableDictionary<string, IndexedQueue> indexes)
 {
+    internal SlimDataStateSnapshot(
+        ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> hashsets,
+        ImmutableDictionary<string, ReadOnlyMemory<byte>> keyValues,
+        ImmutableDictionary<string, ImmutableArray<QueueElement>> queues)
+        : this(hashsets, keyValues, IndexedQueue.Restore(queues, keyValues, hashsets)) { }
+
     internal static readonly SlimDataStateSnapshot Empty = new(
         ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
         ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty,
@@ -23,7 +29,9 @@ internal sealed class SlimDataStateSnapshot(
 
     internal ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> Hashsets { get; } = hashsets;
     internal ImmutableDictionary<string, ReadOnlyMemory<byte>> KeyValues { get; } = keyValues;
-    internal ImmutableDictionary<string, ImmutableArray<QueueElement>> Queues { get; } = queues;
+    internal ImmutableDictionary<string, IndexedQueue> Indexes { get; } = indexes;
+    private ImmutableDictionary<string, ImmutableArray<QueueElement>>? _export;
+    internal ImmutableDictionary<string, ImmutableArray<QueueElement>> Queues => _export ??= IndexedQueue.Export(Indexes);
 
     internal long PayloadBytes
     {
@@ -35,9 +43,8 @@ internal sealed class SlimDataStateSnapshot(
             foreach (var hashset in Hashsets.Values)
             foreach (var value in hashset.Values)
                 result += value.Length;
-            foreach (var queue in Queues.Values)
-            foreach (var item in queue)
-                result += item.Value.Length;
+            foreach (var queue in Indexes.Values)
+                result += queue.Bytes;
             return result;
         }
     }
@@ -49,17 +56,18 @@ public class SlimDataState(
     ImmutableDictionary<string, ImmutableArray<QueueElement>> queues)
 {
     private SlimDataStateSnapshot _snapshot = new(hashsets, keyValues, queues);
+    internal long ApplyingTerm { get; set; }
 
     public ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>> Hashsets
     {
         get => Capture().Hashsets;
-        set => Update(snapshot => new(value, snapshot.KeyValues, snapshot.Queues));
+        set => Update(snapshot => new(value, snapshot.KeyValues, snapshot.Indexes));
     }
 
     public ImmutableDictionary<string, ReadOnlyMemory<byte>> KeyValues
     {
         get => Capture().KeyValues;
-        set => Update(snapshot => new(snapshot.Hashsets, value, snapshot.Queues));
+        set => Update(snapshot => new(snapshot.Hashsets, value, snapshot.Indexes));
     }
 
     public ImmutableDictionary<string, ImmutableArray<QueueElement>> Queues
@@ -73,6 +81,18 @@ public class SlimDataState(
     internal void Replace(SlimDataStateSnapshot snapshot)
         => Interlocked.Exchange(ref _snapshot, snapshot);
 
+    internal SlimDataState Fork()
+    {
+        var copy = new SlimDataState(SlimDataStateSnapshot.Empty.Hashsets, SlimDataStateSnapshot.Empty.KeyValues,
+            ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty) { ApplyingTerm = ApplyingTerm };
+        copy.Replace(Capture());
+        return copy;
+    }
+
+    internal IndexedQueue Queue(string key) => Capture().Indexes.GetValueOrDefault(key, IndexedQueue.Empty);
+    internal void SetQueue(string key, IndexedQueue queue) =>
+        Update(snapshot => new(snapshot.Hashsets, snapshot.KeyValues, snapshot.Indexes.SetItem(key, queue)));
+
     internal void Reset() => Replace(SlimDataStateSnapshot.Empty);
 
     internal SlimDataPayload CapturePayload()
@@ -82,7 +102,7 @@ public class SlimDataState(
         {
             KeyValues = snapshot.KeyValues,
             Hashsets = snapshot.Hashsets,
-            Queues = snapshot.Queues
+            Indexes = snapshot.Indexes
         };
     }
 
@@ -118,6 +138,16 @@ public sealed class QueueElement
         RetryQueueElements = retryQueueElements;
         HttpStatusRetries = httpStatusRetries;
         HttpTimeoutTicks = (long)httpTimeoutSeconds * TimeSpan.TicksPerSecond;
+    }
+
+    internal QueueElement WithAttempts(ImmutableArray<QueueHttpTryElement> attempts) =>
+        new(Value, Id, InsertTimeStamp, HttpTimeoutSeconds, TimeoutRetriesSeconds, attempts, HttpStatusRetries);
+
+    internal QueueElement End(long ticks, int status)
+    {
+        var last = RetryQueueElements[^1];
+        return WithAttempts(RetryQueueElements.SetItem(this.NumberOfTries() - 1,
+            new(last.StartTimeStamp, last.IdTransaction, ticks, status, last.ReservedIp)));
     }
 
     public ReadOnlyMemory<byte> Value { get; }
@@ -158,26 +188,26 @@ public static class SlimDataInterpreter
 
     public static string TtlKey(string key) => key + TimeToLivePostfix;
 
-    internal static ValueTask DoListRightPopAsync(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState)
+    internal static ValueTask DoListRightPopAsync(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState,
+        HttpBudget? strictBudget = null)
     {
         if (!DeadLetterStateMachine.IsManaged(slimDataState, listRightPopCommand.Key))
         {
-            DoListRightPopCore(listRightPopCommand, slimDataState);
+            DoListRightPopCore(listRightPopCommand, slimDataState, strictBudget);
             return default;
         }
-        var staged = DeadLetterStateMachine.StageQueue(slimDataState, listRightPopCommand.Key);
-        DoListRightPopCore(listRightPopCommand, staged);
+        var staged = slimDataState.Fork();
+        DoListRightPopCore(listRightPopCommand, staged, strictBudget);
         slimDataState.Replace(staged.Capture());
         return default;
     }
 
-    private static void DoListRightPopCore(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState)
+    private static void DoListRightPopCore(ListRightPopCommand listRightPopCommand, SlimDataState slimDataState,
+        HttpBudget? strictBudget)
     {
-        DeadLetterStateMachine.SweepQueue(slimDataState, listRightPopCommand.Key, listRightPopCommand.NowTicks);
-        var queues = slimDataState.Queues;
-        if (!queues.TryGetValue(listRightPopCommand.Key, out var queue))
-            return;
-
+        DeadLetterStateMachine.SweepQueue(slimDataState, listRightPopCommand.Key, listRightPopCommand.NowTicks, strictBudget);
+        var queue = slimDataState.Queue(listRightPopCommand.Key);
+        if (queue.Count == 0) return;
         var nowTicks = listRightPopCommand.NowTicks;
         var idTransaction = listRightPopCommand.IdTransaction;
         var maximum = listRightPopCommand.Count;
@@ -188,65 +218,33 @@ public static class SlimDataInterpreter
         if (streamCapacity is { } capacity)
             maximum = Math.Min(maximum, capacity.Available);
 
-        // Single pass over the queue: expire the tries that timed out, drop the finished
-        // elements, detect an already applied transaction and pick the elements to
-        // dispatch. Element state only depends on the element itself and on nowTicks,
-        // so evaluating it once per element is equivalent to the historical
-        // timeout / finished / transaction / available passes.
-        ImmutableArray<QueueElement>.Builder? kept = null;
-        QueueElement[]? candidates = null;
-        var candidateCount = 0;
-        var transactionAlreadyApplied = false;
-
-        for (var i = 0; i < queue.Length; i++)
+        // Managed queues have already applied their timeout policy in SweepQueue.
+        if (queue.HasExpired(nowTicks) && !DeadLetterStateMachine.IsManaged(slimDataState, listRightPopCommand.Key))
         {
-            var element = queue[i];
-            var tries = element.RetryQueueElements;
-            if (!tries.IsDefaultOrEmpty)
+            var budget = strictBudget ?? (streamFunction is null ? null :
+                HttpAdmissionStore.Read(slimDataState.CapturePayload(), streamFunction));
+            bool changed = false;
+            foreach (var element in queue.Expired(nowTicks, includeProtected: false))
             {
-                var last = tries[^1];
-                if (last.EndTimeStamp == 0 && last.StartTimeStamp + element.HttpTimeoutTicks <= nowTicks)
-                {
-                    last.EndTimeStamp = nowTicks;
-                    last.HttpCode = 504;
-                }
+                if (HttpAdmissionStore.PendingReturn(budget, element.Id)) continue;
+                // Strict dequeue preserves the original backoff even if admission was blocked.
+                long end = strictBudget is null ? nowTicks : element.GetLastRetryTimeTicks() + element.HttpTimeoutTicks;
+                var ended = element.End(end, 504);
+                queue = queue.Set(ended);
+                changed |= budget?.RetireAttempt(element.Id, retry: !ended.IsFinished(nowTicks)) == true;
             }
-
-            var elementState = element.GetState(nowTicks);
-            if (elementState == QueueElementState.Finished)
-            {
-                kept ??= CopyPrefix(queue, i);
-                continue;
-            }
-
-            kept?.Add(element);
-
-            if (transactionAlreadyApplied)
-                continue;
-
-            if (!tries.IsDefaultOrEmpty && tries[^1].IdTransaction == idTransaction)
-            {
-                transactionAlreadyApplied = true;
-                continue;
-            }
-
-            if (elementState == QueueElementState.Available && candidateCount < maximum)
-            {
-                candidates ??= new QueueElement[Math.Min(maximum, queue.Length - i)];
-                candidates[candidateCount++] = element;
-            }
+            if (changed && strictBudget is null) HttpAdmissionStore.Save(slimDataState, streamFunction!, budget!);
         }
+        foreach (var element in queue.Finished)
+            queue = queue.Remove(element.Id);
 
-        if (kept is not null)
-            queue = kept.DrainToImmutable();
-
-        if (!transactionAlreadyApplied)
+        queue = queue.Promote(nowTicks);
+        if (!queue.HasTransaction(idTransaction))
         {
             var reservedIps = listRightPopCommand.ReservedIps;
-            int replicaIndex = 0;
-            for (var i = 0; i < candidateCount; i++)
+            int replicaIndex = 0, i = 0;
+            foreach (var element in queue.Ready(nowTicks, maximum))
             {
-                var element = candidates![i];
                 string reservedIp = reservedIps is { Count: > 0 } && i < reservedIps.Count ? reservedIps[i] : string.Empty;
                 if (streamCapacity is { } shared && reservedIps is { Count: > 0 })
                 {
@@ -256,8 +254,7 @@ public static class SlimDataInterpreter
                         reservedIp = reservedIps[replicaIndex++];
                         if (reservedIp.Length > 0 &&
                             DurableStreamStore.Running(slimDataState.CapturePayload(), streamFunction!, reservedIp) +
-                            queue.Count(item => item.GetState(nowTicks) == QueueElementState.Running &&
-                                item.RetryQueueElements[^1].ReservedIp == reservedIp) >= shared.PerReplica)
+                            queue.Running(nowTicks, reservedIp) >= shared.PerReplica)
                             continue;
                         available = true;
                         break;
@@ -271,57 +268,28 @@ public static class SlimDataInterpreter
                     idTransaction,
                     reservedIp: reservedIp);
                 var tries = element.RetryQueueElements;
-                element.RetryQueueElements = tries.IsDefault ? [attempt] : tries.Add(attempt);
+                queue = queue.Set(element.WithAttempts(tries.IsDefault ? [attempt] : tries.Add(attempt)));
+                i++;
             }
         }
 
-        slimDataState.Queues = queues.SetItem(listRightPopCommand.Key, queue);
+        slimDataState.SetQueue(listRightPopCommand.Key, queue);
     }
 
     internal static ValueTask DoListLeftPushBatchAsync(ListLeftPushBatchCommand cmd, SlimDataState state)
     {
-        var queues = state.Queues;
-        if (cmd.Items is null || cmd.Items.Count == 0)
-            return default;
-
-        var pendingQueues = new Dictionary<
-            string,
-            (ImmutableArray<QueueElement> Existing, List<QueueElement> Added, HashSet<string> Identifiers)>(StringComparer.Ordinal);
+        if (cmd.Items is null || cmd.Items.Count == 0) return default;
+        var snapshot = state.Capture();
+        var queues = snapshot.Indexes;
         foreach (var item in cmd.Items)
         {
-            if (!pendingQueues.TryGetValue(item.Key, out var pending))
-            {
-                ImmutableArray<QueueElement> existing = queues.TryGetValue(item.Key, out var current)
-                    ? current
-                    : ImmutableArray<QueueElement>.Empty;
-                var identifiers = new HashSet<string>(existing.Length, StringComparer.Ordinal);
-                foreach (var element in existing)
-                    identifiers.Add(element.Id);
-                pending = (existing, [], identifiers);
-                pendingQueues.Add(item.Key, pending);
-            }
-
-            if (!pending.Identifiers.Add(item.Identifier))
-                continue;
-
-            pending.Added.Add(new QueueElement(
-                item.Value,
-                item.Identifier,
-                item.NowTicks,
-                item.RetryTimeout,
-                item.Retries is null ? ImmutableArray<int>.Empty : item.Retries.ToImmutableArray(),
-                ImmutableArray<QueueHttpTryElement>.Empty,
-                item.HttpStatusCodesWorthRetrying is null ? ImmutableHashSet<int>.Empty : item.HttpStatusCodesWorthRetrying.ToImmutableHashSet()
-            ));
+            var queue = queues.GetValueOrDefault(item.Key, IndexedQueue.Empty);
+            if (queue.Find(item.Identifier) is not null) continue;
+            var element = new QueueElement(item.Value, item.Identifier, item.NowTicks, item.RetryTimeout,
+                item.Retries?.ToImmutableArray() ?? [], [], item.HttpStatusCodesWorthRetrying?.ToImmutableHashSet() ?? []);
+            queues = queues.SetItem(item.Key, queue.Set(element));
         }
-
-        foreach ((string key, var pending) in pendingQueues)
-        {
-            if (pending.Added.Count > 0)
-                queues = queues.SetItem(key, pending.Existing.AddRange(CollectionsMarshal.AsSpan(pending.Added)));
-        }
-
-        state.Queues = queues;
+        state.Replace(new(snapshot.Hashsets, snapshot.KeyValues, queues));
         return default;
     }
 
@@ -329,121 +297,36 @@ public static class SlimDataInterpreter
     {
         if (DeadLetterStateMachine.ApplyCallbacks(state, cmd.Key, cmd.CallbackElements, cmd.NowTicks))
             return default;
-        var queues = state.Queues;
-        if (!queues.TryGetValue(cmd.Key, out var queue))
-            return default;
-
-        state.Queues = queues.SetItem(cmd.Key, ApplyCallbacks(queue, cmd.CallbackElements, cmd.NowTicks));
+        var queue = state.Queue(cmd.Key);
+        var original = queue;
+        foreach (var callback in cmd.CallbackElements)
+        {
+            var item = queue.Find(callback.Identifier);
+            if (item is null) continue;
+            if (callback.HttpCode == DeleteFromQueueCode)
+                queue = queue.Remove(item.Id);
+            else if (item.NumberOfTries() > 0)
+            {
+                var ended = item.End(cmd.NowTicks, callback.HttpCode);
+                queue = ended.IsFinished(cmd.NowTicks) ? queue.Remove(item.Id) : queue.Set(ended);
+            }
+        }
+        if (original != queue) state.SetQueue(cmd.Key, queue);
         return default;
     }
 
     internal static ValueTask DoListCallbackBatchAsync(ListCallbackBatchCommand batch, SlimDataState state)
     {
-        var queues = state.Queues;
-        if (batch.Items is null || batch.Items.Count == 0)
-            return default;
-
+        if (batch.Items is null || batch.Items.Count == 0) return default;
+        var staged = state.Fork();
         foreach (var item in batch.Items)
-        {
-            state.Queues = queues;
-            if (item.CallbackElements is { Count: > 0 } &&
-                DeadLetterStateMachine.ApplyCallbacks(state, item.Key, item.CallbackElements, item.NowTicks))
-            {
-                queues = state.Queues;
-                continue;
-            }
-            if (!queues.TryGetValue(item.Key, out var queue) || item.CallbackElements is null || item.CallbackElements.Count == 0)
-                continue;
-
-            queues = queues.SetItem(item.Key, ApplyCallbacks(queue, item.CallbackElements, item.NowTicks));
-        }
-
-        state.Queues = queues;
+            if (item.CallbackElements is { Count: > 0 })
+                Apply(DoListCallbackAsync(new()
+                {
+                    Key = item.Key, NowTicks = item.NowTicks, CallbackElements = item.CallbackElements
+                }, staged));
+        state.Replace(staged.Capture());
         return default;
-    }
-
-    /// <summary>
-    /// Applies HTTP callbacks to a queue in one pass: O(N + M) for N elements and
-    /// M callbacks, with allocations proportional to M (the callback index) plus one
-    /// right-sized array when at least one element is evicted. Callbacks carrying the
-    /// same identifier are applied in command order until the element is evicted.
-    /// Returns the same array instance when nothing was evicted.
-    /// </summary>
-    private static ImmutableArray<QueueElement> ApplyCallbacks(
-        ImmutableArray<QueueElement> queue,
-        IList<CallbackElement> callbacks,
-        long nowTicks)
-    {
-        if (queue.IsDefaultOrEmpty || callbacks.Count == 0)
-            return queue;
-
-        // Index callbacks by identifier; duplicates are chained in command order.
-        // Built backwards so that first[id] is the earliest callback and next[] walks forward.
-        CallbackElement? single = callbacks.Count == 1 ? callbacks[0] : null;
-        Dictionary<string, int>? first = null;
-        int[]? next = null;
-        if (single is null)
-        {
-            first = new Dictionary<string, int>(callbacks.Count, StringComparer.Ordinal);
-            next = new int[callbacks.Count];
-            for (var i = callbacks.Count - 1; i >= 0; i--)
-            {
-                var identifier = callbacks[i].Identifier;
-                next[i] = first.TryGetValue(identifier, out var following) ? following : -1;
-                first[identifier] = i;
-            }
-        }
-
-        ImmutableArray<QueueElement>.Builder? kept = null;
-        for (var i = 0; i < queue.Length; i++)
-        {
-            var element = queue[i];
-            var evicted = false;
-            if (single is not null)
-            {
-                if (single.Identifier == element.Id)
-                    evicted = ApplyCallback(element, single.HttpCode, nowTicks);
-            }
-            else if (first!.TryGetValue(element.Id, out var index))
-            {
-                for (; index >= 0 && !evicted; index = next![index])
-                    evicted = ApplyCallback(element, callbacks[index].HttpCode, nowTicks);
-            }
-
-            if (evicted)
-            {
-                kept ??= CopyPrefix(queue, i);
-                continue;
-            }
-
-            kept?.Add(element);
-        }
-
-        return kept is null ? queue : kept.DrainToImmutable();
-    }
-
-    /// <summary>Records one HTTP result on the element; returns true when the element must leave the queue.</summary>
-    private static bool ApplyCallback(QueueElement element, int httpCode, long nowTicks)
-    {
-        if (httpCode == DeleteFromQueueCode)
-            return true;
-
-        var tries = element.RetryQueueElements;
-        if (tries.IsDefaultOrEmpty)
-            return false;
-
-        var last = tries[^1];
-        last.EndTimeStamp = nowTicks;
-        last.HttpCode = httpCode;
-        return element.IsFinished(nowTicks);
-    }
-
-    /// <summary>Builder holding the first <paramref name="length"/> elements of <paramref name="queue"/>, sized for at least one eviction.</summary>
-    private static ImmutableArray<QueueElement>.Builder CopyPrefix(ImmutableArray<QueueElement> queue, int length)
-    {
-        var builder = ImmutableArray.CreateBuilder<QueueElement>(queue.Length - 1);
-        builder.AddRange(queue, length);
-        return builder;
     }
 
     internal static ValueTask DoAddHashSetAsync(AddHashSetCommand cmd, SlimDataState state)
@@ -802,6 +685,11 @@ public static class SlimDataInterpreter
         var results = new SlimDataBatchOperationResult[request.Operations.Length];
         for (var i = 0; i < request.Operations.Length;)
         {
+            if (request.Operations[i].Kind == SlimDataBatchOperationKind.HttpAdmission)
+            {
+                i = HttpAdmissionStore.ApplyRun(request.Operations, i, results, state);
+                continue;
+            }
             if (request.Operations[i].Kind != SlimDataBatchOperationKind.ListLeftPush)
             {
                 results[i] = ApplyBatchOperation(request.Operations[i], state);
@@ -1011,17 +899,7 @@ public static class SlimDataInterpreter
                 break;
 
             case SlimDataBatchOperationKind.ListRightPop:
-                Apply(DoListRightPopAsync(
-                    new ListRightPopCommand
-                    {
-                        Key = operation.Key,
-                        Count = operation.Count,
-                        NowTicks = operation.NowTicks,
-                        IdTransaction = operation.TransactionId,
-                        ReservedIps = operation.ReservedIps.ToList()
-                    },
-                    state));
-                result.QueueItems = GetPoppedQueueItems(operation, state);
+                Pop(operation, state, result);
                 break;
 
             case SlimDataBatchOperationKind.ListCallback:
@@ -1044,17 +922,28 @@ public static class SlimDataInterpreter
         return result;
     }
 
+    internal static void Pop(SlimDataBatchOperation operation, SlimDataState state, SlimDataBatchOperationResult result,
+        HttpBudget? strictBudget = null)
+    {
+        Apply(DoListRightPopAsync(
+            new ListRightPopCommand
+            {
+                Key = operation.Key,
+                Count = operation.Count,
+                NowTicks = operation.NowTicks,
+                IdTransaction = operation.TransactionId,
+                ReservedIps = operation.ReservedIps.ToList()
+            },
+            state, strictBudget));
+        result.QueueItems = GetPoppedQueueItems(operation, state);
+    }
+
     private static QueueData[] GetPoppedQueueItems(
         SlimDataBatchOperation operation,
         SlimDataState state)
     {
-        if (!state.Queues.TryGetValue(operation.Key, out var queue))
-            return [];
-
-        return queue.AsValueEnumerable()
-            .Where(item =>
-                item.IsRunning(operation.NowTicks) &&
-                item.RetryQueueElements[^1].IdTransaction == operation.TransactionId)
+        return state.Queue(operation.Key).Transaction(operation.TransactionId).AsValueEnumerable()
+            .Where(item => item.IsRunning(operation.NowTicks))
             .Select(static item => new QueueData(
                 item.Id,
                 GetQueueValueBuffer(item.Value),

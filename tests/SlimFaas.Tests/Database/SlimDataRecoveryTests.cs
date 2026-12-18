@@ -350,6 +350,62 @@ public sealed partial class SlimDataRecoveryTests
         return new(HttpStatusCode.OK) { Content = new ByteArrayContent(MemoryPackSerializer.Serialize(response)) };
     }
 
+    [Fact]
+    public async Task Activity_reads_all_functions_at_one_barrier_and_skips_expired_values()
+    {
+        using Handler handler = new((_, _) => throw new InvalidOperationException("Unexpected write"));
+        await using var fixture = await Fixture.CreateAsync(handler);
+        var history = new HistoryHttpDatabaseService(fixture.Service);
+        Assert.Empty(await history.ReadActivityAsync([], CancellationToken.None));
+        var state = fixture.State;
+        state.KeyValues = state.KeyValues.SetItem("TicksLastCall:0", MemoryPackSerializer.Serialize(17L))
+            .SetItem("TicksLastCall:1", MemoryPackSerializer.Serialize(12L))
+            .SetItem("TicksLastCall:1" + SlimDataInterpreter.TimeToLivePostfix, BitConverter.GetBytes(1L));
+        var names = Enumerable.Range(0, 100).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        var values = await history.ReadActivityAsync(names, CancellationToken.None);
+        Assert.Equal(17, values[0]);
+        Assert.All(values.Skip(1), value => Assert.Equal(0, value));
+        fixture.Cluster.Verify(c => c.ApplyReadBarrierAsync(ReadBarrierType.Weak, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task Quorum_loss_never_exposes_unconfirmed_activity()
+    {
+        using Handler handler = new((_, _) => throw new InvalidOperationException("Unexpected write"));
+        await using var fixture = await Fixture.CreateAsync(handler);
+        fixture.State.KeyValues = fixture.State.KeyValues.SetItem("TicksLastCall:worker", MemoryPackSerializer.Serialize(17L));
+        fixture.Cluster.Setup(c => c.ApplyReadBarrierAsync(ReadBarrierType.Weak, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new QuorumUnreachableException());
+        await Assert.ThrowsAsync<SlimDataUnavailableException>(() =>
+            new HistoryHttpDatabaseService(fixture.Service).ReadActivityAsync(["worker"], CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Cancelled_activity_barrier_never_returns_partial_data()
+    {
+        using Handler handler = new((_, _) => throw new InvalidOperationException("Unexpected write"));
+        await using var fixture = await Fixture.CreateAsync(handler);
+        using var cancel = new CancellationTokenSource();
+        fixture.Cluster.Setup(c => c.ApplyReadBarrierAsync(ReadBarrierType.Weak, It.IsAny<CancellationToken>()))
+            .Returns((ReadBarrierType _, CancellationToken token) =>
+            {
+                cancel.Cancel();
+                return ValueTask.FromCanceled(token);
+            });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new HistoryHttpDatabaseService(fixture.Service).ReadActivityAsync(["worker"], cancel.Token));
+    }
+
+    [Fact]
+    public void Concurrent_activity_wins_over_stale_observation()
+    {
+        var memory = new HistoryHttpMemoryService();
+        memory.SetTickLastCall("worker", 42);
+        memory.MergeObservation("worker", 0, 12);
+        memory.MergeObservation("worker", 17, 22);
+        Assert.Equal(42, memory.GetTicksLastCall("worker"));
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly string _directory;
@@ -359,6 +415,7 @@ public sealed partial class SlimDataRecoveryTests
         public Mock<IRaftCluster> Cluster { get; } = new();
         public ControlledLog Log { get; }
         public int LeaderPort { get; set; } = 3262;
+        public SlimDataState State => _state.SlimDataState;
         public SlimDataService Service { get; }
 
         public static async Task<Fixture> CreateAsync(HttpMessageHandler handler, TimeSpan? timeout = null,

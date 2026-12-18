@@ -44,13 +44,13 @@ internal static class SlimDataSnapshotSerializer
         }
 
         var tryCount = 0;
-        await writer.WriteLittleEndianAsync(snapshot.Queues.Count, token).ConfigureAwait(false);
-        foreach (var (queueKey, queue) in snapshot.Queues)
+        await writer.WriteLittleEndianAsync(snapshot.Indexes.Count, token).ConfigureAwait(false);
+        foreach (var (queueKey, queue) in snapshot.Indexes)
         {
             await writer.EncodeAsync(queueKey.AsMemory(), encoding, LengthFormat.LittleEndian, token).ConfigureAwait(false);
-            await writer.WriteLittleEndianAsync(queue.Length, token).ConfigureAwait(false);
+            await writer.WriteLittleEndianAsync(queue.Count, token).ConfigureAwait(false);
 
-            foreach (var item in queue)
+            foreach (var item in queue.Items)
             {
                 await writer.WriteAsync(item.Value, LengthFormat.Compressed, token).ConfigureAwait(false);
                 await writer.EncodeAsync(item.Id.AsMemory(), encoding, LengthFormat.LittleEndian, token).ConfigureAwait(false);
@@ -95,8 +95,8 @@ internal static class SlimDataSnapshotSerializer
         await writer.WriteLittleEndianAsync(TrailerMagic, token).ConfigureAwait(false);
         await writer.WriteLittleEndianAsync(TrailerVersion, token).ConfigureAwait(false);
         await writer.WriteLittleEndianAsync(tryCount, token).ConfigureAwait(false);
-        foreach (var queue in snapshot.Queues.Values)
-        foreach (var item in queue)
+        foreach (var queue in snapshot.Indexes.Values)
+        foreach (var item in queue.Items)
         foreach (var retry in item.RetryQueueElements)
         {
             await writer.EncodeAsync((retry.ReservedIp ?? string.Empty).AsMemory(), encoding, LengthFormat.LittleEndian, token)

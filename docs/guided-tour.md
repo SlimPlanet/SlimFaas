@@ -107,6 +107,92 @@ Expect a greeting, a Fibonacci result (`55` for input `10`), a PNG download and 
 
 **In the UI:** observe the caller → SlimFaas → function path. Recursive requests also create function-to-function traffic. In native local mode, processes share loopback addresses, so caller attribution cannot reproduce every distinction available between Kubernetes pods.
 
+### Share seven worker slots
+
+Keep using the same `BASE_URL` and dashboard. The standard Local, Compose and Kubernetes demos run this exercise on `fibonacci2`. Its worker advertises **seven** slots against a static ceiling of ten. All gateways share that limit in `Strict` mode.
+
+**In Bruno**, run **Tour → 02 Functions → 11–14** in order. These requests also run automatically as part of the full **Tour**. Request 14 opens seven short streams, enqueues one task and checks the queue while the streams finish. Watch `fibonacci2` in the dashboard for about ten seconds. Let the test finish before trying the same steps with cURL.
+
+**With cURL**, first inspect the two finite streams and a worker error. The chat endpoint simulates an OpenAI-compatible response without an API key or model.
+
+```bash
+worker="$BASE_URL/function/fibonacci2"
+curl -iN "$worker/tour/events?delay=100"
+curl -iN -H 'Content-Type: application/json' --data '{"stream":true}' "$worker/v1/chat/completions?delay=100"
+curl -i "$worker/tour/events?status=429"
+```
+
+Look for `data: done`, then `data: [DONE]` in the chat response. The last call deliberately returns 429 with the worker's `Retry-After: 3` header.
+
+Now occupy the seven slots. The first stream closes after five seconds and the other six close after nine. Run the block together.
+
+```bash
+streams=()
+for i in {0..6}; do
+  delay=9000
+  if [ "$i" = 0 ]; then delay=5000; fi
+  curl -fsSN "$worker/tour/events?delay=$delay" &
+  streams+=("$!")
+done
+sleep 1
+curl -i -H 'Content-Type: application/json' --data '{"input":10}' "$BASE_URL/async-function/fibonacci2/compute"
+sleep 2
+curl -fsS "$BASE_URL/metrics" | grep '^slimfaas_function_queue_.*fibonacci2'
+sleep 4
+curl -fsS "$BASE_URL/metrics" | grep '^slimfaas_function_queue_.*fibonacci2'
+wait "${streams[@]}"
+curl -fsS "$BASE_URL/data/dead-letters/fibonacci2/quarantine"
+```
+
+The async POST returns 202. The first metrics snapshot should show one ready item and zero running or retrying items. When the first stream closes, the queued task can use its slot. The second snapshot should show an empty queue while the other six streams continue. The queue-depth rule still blocks new synchronous calls until depth falls to one. Here `Async.UseMetrics` is `false`, so async delivery shares the capacity limit and skips that rule. See [per-pod admission](functions.md#per-pod-admission) for the other modes.
+
+The final request checks for expired deliveries whose gateway has yet to confirm an outcome. In a clean demo, `Items` is empty. If it contains a previous delivery, check the [quarantine recovery procedure](async-functions.md#recover-an-ambiguous-http-delivery) before retrying it.
+
+### Route streaming inference by KV cache pressure
+
+In **Bruno → Tour → 02 Functions**, run **15 Route inference streams by KV cache**. In the dashboard, open **Views → Scaling** and select `fibonacci2`. Allow about 40 seconds and keep other traffic to this function idle. This step runs in the standard Local, Compose and Kubernetes demos.
+
+The chat worker simulates a model server on a CPU. A large prompt can occupy most of its key/value (KV) cache even with six of its seven request slots free. The sample accepts a cost of 1–100 blocks via `kvBlocks`. Its Prometheus gauge `demo_kv_cache_blocks` sums the costs of live chat streams on that worker. Finishing or disconnecting releases the blocks. Omitting `kvBlocks` keeps the short chat example above at zero cost. No model, GPU or API key is required.
+
+SlimFaas uses this gauge in two ways.
+
+| Scope | What happens during the long prompt |
+| --- | --- |
+| [Autoscaling](autoscaling.md) across the function | The highest worker reading reaches 90. With a target of 75 blocks, `ceil(90 / 75)` requests two replicas, the demo maximum. One HTTP request alone would need only one replica. |
+| [Admission](functions.md#per-pod-admission) on each worker | At 80 blocks, SlimFaas stops sending **new synchronous calls** to that worker. The original SSE stream stays connected. At 30 blocks or less, the worker can accept calls again if the other rules allow it. |
+
+Bruno waits for two ready workers and sends three overlapping five-block prompts. All three must finish on the second worker while the first stream is still open. After the long stream ends, Bruno checks that the gauge falls to zero and the replica count drops. SlimFaas makes these decisions from scraped values. The demo cost is a simulation input, so it cannot enforce a hard memory limit between scrapes.
+
+**With cURL**, run this block in the same shell as the previous example. The first call warms one worker. The read-only [scaling preview](api-reference.md#scaling-simulation-request) shows the current observations without supplying any overrides.
+
+```bash
+worker="$BASE_URL/function/fibonacci2"
+chat() {
+  curl -fsSiN -H 'Content-Type: application/json' \
+    --data '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Hello"}]}' \
+    "$worker/v1/chat/completions?kvBlocks=$1&delay=$2"
+}
+
+curl -fsS "$worker/hello/inference"
+echo
+chat 90 30000 &
+large=$!
+for i in {1..26}; do
+  sleep 1
+  if curl -fsS -H 'Content-Type: application/json' --data '{"Function":"fibonacci2"}' \
+    "$BASE_URL/debug/scaling/simulate" | jq -e '
+      .Current | select(.ReadyReplicas == 2) | .Triggers[] |
+      select(.Metric == "demo_kv_cache_blocks" and .Value == 90) |
+      {Metric, Value, Threshold, RawTarget}'; then
+    chat 5 1500
+    break
+  fi
+done
+wait "$large"
+```
+
+Compare the two `X-Demo-Worker` headers. The IDs should differ, and both streams should end with `data: [DONE]`. If you see only one header, check the second replica's startup in the dashboard and rerun after it has warmed up.
+
 ### Understand private access
 
 ```bash

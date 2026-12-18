@@ -1,0 +1,26 @@
+meta {
+  name: Stream worker events
+  type: http
+  seq: 11
+}
+
+get {
+  url: {{baseUrl}}/function/fibonacci2/tour/events?delay=100
+  body: none
+  auth: none
+}
+
+params:query {
+  delay: 100
+}
+
+tests {
+  test("The complete finite SSE feed arrives unchanged", function () {
+    expect(res.getStatus()).to.equal(200);
+    expect(res.getBody()).to.equal("event: ready\ndata: hello\n\ndata: done\n\n");
+  });
+}
+
+docs {
+  The demo worker wakes on demand. This SSE feed closes by itself so the next Tour request can run.
+}

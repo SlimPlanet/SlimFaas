@@ -407,8 +407,9 @@ public sealed class AsyncQueueWorkerTests
         queue.Setup(q => q.GetDispatchStateAsync("function")).Returns(() =>
         {
             if (Volatile.Read(ref completed) != 0) return Task.FromResult(QueueDispatchState.Empty);
+            if (!sent.Task.IsCompleted) return Task.FromResult(new QueueDispatchState(1, 0, 0, []));
             if (response.Task.IsCompleted) runningObserved.TrySetResult();
-            return Task.FromResult(new QueueDispatchState(1, 1, 0, [new("item", "10.0.0.42")]));
+            return Task.FromResult(new QueueDispatchState(0, 1, 0, [new("item", "10.0.0.42")]));
         });
         queue.SetupSequence(q => q.DequeueAsync("function", It.IsAny<int>(), It.IsAny<IList<string>?>()))
             .ReturnsAsync([message]).ReturnsAsync([]);
