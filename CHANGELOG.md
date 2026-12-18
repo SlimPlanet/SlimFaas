@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.92.1](https://github.com/SlimPlanet/SlimFaas/compare/0.92.0...0.92.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **release:** publish SHA256SUMS.sig for CLOMonitor ([#613](https://github.com/SlimPlanet/SlimFaas/issues/613)) ([92421fd](https://github.com/SlimPlanet/SlimFaas/commit/92421fde9daf07b0a9b086141363f67cba2b5403)), closes [#612](https://github.com/SlimPlanet/SlimFaas/issues/612)
+
 ## [0.92.0](https://github.com/SlimPlanet/SlimFaas/compare/0.91.0...0.92.0) (2026-12-15)
 
 
