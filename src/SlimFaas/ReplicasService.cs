@@ -109,6 +109,13 @@ public class ReplicasService(
     private int ScrapeInterval(DeploymentInformation function) =>
         function.Scale?.ScrapeIntervalMilliseconds ?? slimFaasOptions.Value.MetricsScraping.ScrapeIntervalMilliseconds;
 
+    private bool SameProviderInputs(DeploymentInformation old, DeploymentInformation current) =>
+        ReferenceEquals(old, current) ||
+        old.Replicas == current.Replicas && old.Namespace == current.Namespace && old.PodType == current.PodType &&
+        old.Scale?.ScaleFromZero == current.Scale?.ScaleFromZero && ScrapeInterval(old) == ScrapeInterval(current) &&
+        (old.Scale?.Triggers ?? []).SequenceEqual(current.Scale?.Triggers ?? []) &&
+        (old.Scale?.Sources ?? []).SequenceEqual(current.Scale?.Sources ?? []);
+
     public async Task CheckScaleAsync(string kubeNamespace, CancellationToken leadership)
     {
         var currentDeployments = Deployments;
@@ -147,11 +154,7 @@ public class ReplicasService(
             foreach (var function in currentDeployments.Functions)
             {
                 var old = prior.GetValueOrDefault(function.Deployment);
-                if (old is not null && old.Replicas == function.Replicas && old.Namespace == function.Namespace &&
-                    old.PodType == function.PodType && old.Scale?.ScaleFromZero == function.Scale?.ScaleFromZero &&
-                    ScrapeInterval(old) == ScrapeInterval(function) &&
-                    (old.Scale?.Triggers ?? []).SequenceEqual(function.Scale?.Triggers ?? []) &&
-                    (old.Scale?.Sources ?? []).SequenceEqual(function.Scale?.Sources ?? [])) continue;
+                if (old is not null && SameProviderInputs(old, function)) continue;
                 evaluations.Remove(function.Deployment);
                 missingEvaluation.Add(function.Deployment);
             }
@@ -197,7 +200,7 @@ public class ReplicasService(
             .Select(static f => f.Deployment).ToHashSet(StringComparer.Ordinal));
 
         List<Task<ReplicaRequest?>> tasks = new();
-        Task<HashSet<string>?>? pendingCalls = null;
+        List<(DeploymentInformation Function, ScalingDecision Decision, ScaleConfig? Scale)>? reductions = null;
 
         foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
         {
@@ -238,18 +241,32 @@ public class ReplicasService(
             // scale-down budgets of #350 keep seeing it as an accepted addition; reductions
             // are never flagged.
             bool wakeUp = desiredReplicas > currentScale && (metrics is null || desiredReplicas != metrics.Target);
-            bool reduce = desiredReplicas < currentScale;
-            if (reduce && clients is not null && tracker is not null && currentDeployments.SlimFaas.Pods.Count > 1)
-                pendingCalls ??= ScalingLeaderClient.PendingCallsAsync(clients, tracker.NodeId,
-                    currentDeployments, slimFaasOptions.Value, kubeNamespace, leadership);
-            tasks.Add(ApplyScaleAsync(decision, appliedScale, diagnosticSession, wakeUp, kubeNamespace,
-                deploymentInformation, environment, pendingCalls, leadership));
+            if (desiredReplicas < currentScale)
+                (reductions ??= []).Add((deploymentInformation, decision, appliedScale));
+            else
+                tasks.Add(ApplyScaleAsync(decision, appliedScale, diagnosticSession, wakeUp, kubeNamespace,
+                    deploymentInformation, leadership));
         }
 
-        if (tasks.Count > 0)
+        if (tasks.Count > 0 || reductions is not null)
         {
             try
             {
+                if (reductions is not null)
+                {
+                    if (clients is not null && tracker is not null && currentDeployments.SlimFaas.Pods.Count > 1)
+                    {
+                        var remote = await ScalingLeaderClient.PendingCallsAsync(clients, tracker.NodeId,
+                            currentDeployments, slimFaasOptions.Value, kubeNamespace, leadership);
+                        RecheckReductions(reductions, environment, evaluations, remote, diagnosticSession);
+                    }
+                    foreach (var (function, decision, scale) in reductions)
+                    {
+                        if (leadership.IsCancellationRequested || !ReferenceEquals(historyHttpService.View, environment.Activity))
+                            break;
+                        tasks.Add(ApplyScaleAsync(decision, scale, diagnosticSession, false, kubeNamespace, function, leadership));
+                    }
+                }
                 await Task.WhenAll(tasks);
             }
             finally
@@ -267,23 +284,10 @@ public class ReplicasService(
     }
 
     private async Task<ReplicaRequest?> ApplyScaleAsync(ScalingDecision decision, ScaleConfig? configuration, string? session,
-        bool wakeUp, string kubeNamespace, DeploymentInformation function, ScalingEnvironment environment,
-        Task<HashSet<string>?>? pendingCalls, CancellationToken leadership)
+        bool wakeUp, string kubeNamespace, DeploymentInformation function, CancellationToken leadership)
     {
         try
         {
-            if (decision.Target < decision.CurrentReplicas)
-            {
-                var remote = pendingCalls is null ? null : await pendingCalls;
-                if ((pendingCalls is not null && (remote is null || ScalingEnvironment.BlocksReduction(function, remote))) ||
-                    !ActivityStillCurrent(function, environment))
-                {
-                    diagnostics?.Record(decision with { Application = "NotRequired", Target = decision.CurrentReplicas,
-                        Action = "Hold", Reasons = [.. decision.Reasons, new("MissingGateway", "Activity changed or is incomplete.")] },
-                        configuration, session);
-                    return null;
-                }
-            }
             var request = new ReplicaRequest(Replicas: decision.Target, Deployment: function.Deployment,
                 Namespace: kubeNamespace, PodType: function.PodType);
             logger.LogScaleFromTo(request.Deployment, decision.CurrentReplicas, request.Replicas);
@@ -304,26 +308,64 @@ public class ReplicasService(
         }
     }
 
-    private bool ActivityStillCurrent(DeploymentInformation function, ScalingEnvironment environment)
+    // Peer I/O is the last await before reductions. Capture demand once afterwards,
+    // reusing provider results only while their source and expiry still match.
+    private void RecheckReductions(
+        List<(DeploymentInformation Function, ScalingDecision Decision, ScaleConfig? Scale)> reductions,
+        ScalingEnvironment original, Dictionary<string, ScalerEvaluation> evaluations, HashSet<string>? remote, string? session)
     {
         var current = Deployments;
-        if (!ReferenceEquals(current, environment.Deployments))
+        var peers = original.Deployments.SlimFaas.Pods;
+        if (remote is null || peers.Count != current.SlimFaas.Pods.Count ||
+            current.SlimFaas.Pods.Any(p => !peers.Any(old => old.Name == p.Name && old.Uid == p.Uid &&
+                old.Started == p.Started && old.IsTerminating == p.IsTerminating)))
         {
-            // A replacement may have the same DNS name as the gateway we queried.
-            var peers = environment.Deployments.SlimFaas.Pods;
-            if (peers.Count != current.SlimFaas.Pods.Count || current.SlimFaas.Pods.Any(p =>
-                !peers.Any(old => old.Name == p.Name && old.Uid == p.Uid && old.Started == p.Started))) return false;
+            reductions.Clear();
+            return;
         }
-        // A call can start while awaiting a peer, including on a dependent.
-        foreach (var source in current.Functions)
+
+        var now = _nowProvider();
+        long seconds = new DateTimeOffset(now).ToUnixTimeSeconds();
+        var fresh = CaptureEnvironment(current, now);
+        var work = fresh.Work();
+        var previous = ReferenceEquals(original.Deployments, current) ? null :
+            original.Deployments.Functions.ToDictionary(f => f.Deployment, StringComparer.Ordinal);
+        HashSet<string>? stale = null;
+        foreach (var function in current.Functions)
         {
-            if (!function.ReplicasStartAsSoonAsOneFunctionRetrieveARequest &&
-                source.Deployment != function.Deployment && source.DependsOn?.Contains(function.Deployment) != true) continue;
-            if (!environment.HttpTicks.TryGetValue(source.Deployment, out long captured) ||
-                historyHttpService.HasActiveCalls(source.Deployment) ||
-                historyHttpService.GetTicksLastCall(source.Deployment) > captured) return false;
+            string name = function.Deployment;
+            if (previous is not null && (!previous.TryGetValue(name, out var old) || !SameProviderInputs(old, function)) ||
+                evaluations.TryGetValue(name, out var value) && value.Triggers.Any(t =>
+                    t.Result.ExpiresAtUnixSeconds <= seconds || t.Result.Observation is { Source: { } source } sample &&
+                    !ReferenceEquals(externalSources?.Get(source.Identity), sample)))
+                (stale ??= new(StringComparer.Ordinal)).Add(name);
         }
-        return ReferenceEquals(historyHttpService.View, environment.Activity);
+        var dependencies = GetExternalDependencyDemand(current, evaluations, work, stale);
+        long max = fresh.HttpTicks.Values.DefaultIfEmpty().Max();
+        reductions.RemoveAll(candidate =>
+        {
+            var (prior, decision, scale) = candidate;
+            string name = prior.Deployment;
+            var function = previous is null ? prior : current.FindFunction(name);
+            if (function is not null && stale?.Contains(name) != true &&
+                !ScalingEnvironment.BlocksReduction(function, remote))
+            {
+                var context = CaptureContext(current, function, now, fresh.HttpTicks, max, dependencies, _isTurnOnByDefault);
+                evaluations.TryGetValue(name, out var evaluation);
+                (context, evaluation) = fresh.Include(context, evaluation);
+                // Reuse the preview calculation. No second recommendation or policy debit.
+                var config = context.Function.Scale;
+                var metrics = ScalingDecisionCalculator.NeedsMetrics(context, evaluation)
+                    ? MetricsScalingCalculator.Calculate(config, function.Replicas, context.Function.ReplicasMin,
+                        config?.ReplicaMax, seconds, evaluation!, autoScaler.CaptureHistory(name)) : null;
+                if (ScalingDecisionCalculator.Calculate(context, evaluation, metrics).Target == decision.Target)
+                    return false;
+            }
+            diagnostics?.Record(decision with { Application = "NotRequired", Target = decision.CurrentReplicas,
+                Action = "Hold", Reasons = [.. decision.Reasons, new("MissingGateway", "Demand changed or is incomplete.")] },
+                scale, session);
+            return true;
+        });
     }
 
     internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc) => CaptureEnvironment(Deployments, nowUtc);
@@ -388,13 +430,16 @@ public class ReplicasService(
     }
 
     internal static HashSet<string> GetExternalDependencyDemand(DeploymentsInformations deployments,
-        IReadOnlyDictionary<string, ScalerEvaluation> evaluations, IReadOnlyDictionary<string, long>? streamDemand = null)
+        IReadOnlyDictionary<string, ScalerEvaluation> evaluations, IReadOnlyDictionary<string, long>? streamDemand = null,
+        IReadOnlySet<string>? stale = null)
     {
         var functions = deployments.Functions.ToDictionary(f => f.Deployment, StringComparer.Ordinal);
         var demanded = new HashSet<string>(StringComparer.Ordinal);
         var visited = new HashSet<string>(StringComparer.Ordinal);
         var pending = new Stack<string>(evaluations.Where(e => e.Value.HasActiveExternalSignal).Select(e => e.Key)
             .Concat(streamDemand?.Where(item => item.Value > 0).Select(item => item.Key) ?? []));
+        if (stale is not null)
+            foreach (string source in stale) pending.Push(source);
         while (pending.TryPop(out var name))
         {
             if (!visited.Add(name) || !functions.TryGetValue(name, out var function)) continue;

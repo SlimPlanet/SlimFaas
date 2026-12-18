@@ -1,3 +1,5 @@
+using System.Collections.Immutable;
+using SlimData;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -182,6 +184,82 @@ public sealed class ActivityScalingTests
         Assert.Equal(["HTTP/2", "HTTP/1.1", "HTTP/2"], protocols);
     }
 
+    [Theory]
+    [InlineData("admission")]
+    [InlineData("stream")]
+    [InlineData("scrape")]
+    [InlineData("expired")]
+    [InlineData("minimum")]
+    [InlineData("removed")]
+    [InlineData("dependency")]
+    [InlineData("equivalent")]
+    public async Task Reduction_checks_the_inputs_at_the_last_peer_reply(string change)
+    {
+        using var last = new Peer();
+        var clients = new Mock<IHttpClientFactory>();
+        clients.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(last, false));
+        var fixture = new ScalingTestFixture(clients: clients.Object);
+        var self = new PodInformation(fixture.Tracker.NodeId, true, true, "10.0.0.1", "slimfaas", [5000]);
+        var first = self with { Name = "first", Ip = "10.0.0.2" };
+        var follower = self with { Name = "follower", Ip = "10.0.0.3" };
+        var target = new DeploymentInformation("target", "default", [], new(), 1,
+            Admission: change == "admission" ? new() { Sync = new(AdmissionMode.Local) } : null,
+            Scale: change is "scrape" or "expired" ? fixture.Config : null);
+        var caller = new DeploymentInformation("api", "default", [], new(), 1);
+        fixture.Http.SetTickLastCall("api", fixture.Time.Now.Ticks);
+        fixture.Scrape(0, "target");
+        async Task Publish(params DeploymentInformation[] functions)
+        {
+            var inventory = new DeploymentsInformations(functions, new(3, [self, first, follower]), []);
+            fixture.Kubernetes.Setup(k => k.ListFunctionsAsync(It.IsAny<string>(), It.IsAny<DeploymentsInformations>()))
+                .ReturnsAsync(inventory);
+            await fixture.Replicas.SyncDeploymentsAsync("default");
+        }
+        await Publish(target, caller);
+        fixture.Admission.Retain(fixture.Replicas.Deployments, 1, self.Name);
+        var report = new AdmissionReport("first", [], 1, 0, 1, 1, fixture.Admission.Now, true);
+        fixture.Admission.Exchange(report, 1);
+        fixture.Admission.Exchange(report with { Node = "follower" }, 1);
+        var pass = fixture.Replicas.CheckScaleAsync("default");
+        Assert.Equal(2, last.Calls);
+        Assert.False(pass.IsCompleted);
+        switch (change)
+        {
+            case "admission":
+                fixture.Admission.Exchange(report with { Reset = false, Sequence = 2,
+                    Demand = new() { ["target"] = new(0, 1) } }, 1);
+                break;
+            case "stream":
+                var state = new SlimDataState(
+                    ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty,
+                    ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty,
+                    ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty);
+                foreach (var action in new[] { DurableStreamAction.Configure, DurableStreamAction.Subscribe, DurableStreamAction.Append })
+                    DurableStreamStore.Apply(new() { Action = action, Stream = "orders", Function = "target",
+                        NewId = Guid.NewGuid().ToString("N"), NowTicks = fixture.Time.Now.Ticks }, state);
+                fixture.StreamDemand.SetReader(() => new SlimDataPayload
+                    { KeyValues = state.KeyValues, Hashsets = state.Hashsets, Queues = state.Queues });
+                Assert.Equal(1, fixture.StreamDemand.Capture()["target"]);
+                break;
+            case "scrape":
+                fixture.Time.Now = fixture.Time.Now.AddSeconds(1);
+                fixture.Scrape(40, "target");
+                break;
+            case "expired":
+                fixture.Time.Now = fixture.Time.Now.AddHours(1);
+                break;
+            case "minimum": await Publish(target with { ReplicasMin = 1 }, caller); break;
+            case "removed": await Publish(caller); break;
+            case "dependency": await Publish(target, caller with { DependsOn = ["target"] }); break;
+            case "equivalent": await Publish(target with { ResourceVersion = "updated", Pods = [] }, caller); break;
+        }
+        last.Response.SetResult(new() { Content = new StringContent("[]") });
+        await pass;
+        Assert.Equal(2, last.Calls);
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "target" && r.Replicas == 0)),
+            change == "equivalent" ? Times.Once() : Times.Never());
+    }
+
     private sealed class Peer : HttpMessageHandler
     {
         internal int Calls;
@@ -189,6 +267,8 @@ public sealed class ActivityScalingTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Calls);
+            if (request.RequestUri!.PathAndQuery == "/internal/scaling/activity?node=first")
+                return Task.FromResult(new HttpResponseMessage { Content = new StringContent("[]") });
             Assert.Equal("/internal/scaling/activity?node=follower", request.RequestUri!.PathAndQuery);
             return Response.Task.WaitAsync(cancellationToken);
         }
