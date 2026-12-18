@@ -9,6 +9,7 @@ internal static class ActivityTelemetry
     private static readonly Meter Meter = new(Name);
     internal static readonly Histogram<double> Barrier = Meter.CreateHistogram<double>("read_barrier", "ms");
     internal static readonly Counter<long> Keys = Meter.CreateCounter<long>("keys");
+    internal static readonly Counter<long> PeerChecks = Meter.CreateCounter<long>("peer_checks");
     internal static readonly Counter<long> Writes = Meter.CreateCounter<long>("checkpoints");
 }
 

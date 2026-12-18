@@ -3,6 +3,7 @@ using NodaTime;
 using System.Globalization;
 using Microsoft.Extensions.Options;
 using SlimFaas.Options;
+using SlimFaas.Endpoints;
 using SlimFaas.Scaling;
 using SlimFaas.Streams;
 
@@ -31,7 +32,9 @@ public class ReplicasService(
     ExternalMetricsSourceStore? externalSources = null,
     StreamDemandStore? streamDemand = null,
     FunctionProtocolDiscovery? protocols = null,
-    AdmissionState? admission = null)
+    AdmissionState? admission = null,
+    IHttpClientFactory? clients = null,
+    NetworkActivityTracker? tracker = null)
     : IReplicasService
 {
     private readonly bool _isTurnOnByDefault = slimFaasOptions.Value.PodScaledUpByDefaultWhenInfrastructureHasNeverCalled;
@@ -194,6 +197,7 @@ public class ReplicasService(
             .Select(static f => f.Deployment).ToHashSet(StringComparer.Ordinal));
 
         List<Task<ReplicaRequest?>> tasks = new();
+        Task<HashSet<string>?>? pendingCalls = null;
 
         foreach (DeploymentInformation deploymentInformation in currentDeployments.Functions)
         {
@@ -226,8 +230,6 @@ public class ReplicasService(
                 continue;
             }
 
-            logger.LogScaleFromTo(deploymentInformation.Deployment, currentScale, desiredReplicas);
-
             // An increase the metric policies did not produce (wake-up to ReplicasAtStart on
             // HTTP, schedule or dependency activity, external wake-up beyond the metric
             // target) must not consume the scale-up policy budget: the first metric-driven
@@ -236,12 +238,12 @@ public class ReplicasService(
             // scale-down budgets of #350 keep seeing it as an accepted addition; reductions
             // are never flagged.
             bool wakeUp = desiredReplicas > currentScale && (metrics is null || desiredReplicas != metrics.Target);
-            tasks.Add(ApplyScaleAsync(decision, appliedScale, diagnosticSession, wakeUp, new ReplicaRequest(
-                Replicas: desiredReplicas,
-                Deployment: deploymentInformation.Deployment,
-                Namespace: kubeNamespace,
-                PodType: deploymentInformation.PodType
-            ), leadership));
+            bool reduce = desiredReplicas < currentScale;
+            if (reduce && clients is not null && tracker is not null && currentDeployments.SlimFaas.Pods.Count > 1)
+                pendingCalls ??= ScalingLeaderClient.PendingCallsAsync(clients, tracker.NodeId,
+                    currentDeployments, slimFaasOptions.Value, kubeNamespace, leadership);
+            tasks.Add(ApplyScaleAsync(decision, appliedScale, diagnosticSession, wakeUp, kubeNamespace,
+                deploymentInformation, environment, pendingCalls, leadership));
         }
 
         if (tasks.Count > 0)
@@ -265,10 +267,26 @@ public class ReplicasService(
     }
 
     private async Task<ReplicaRequest?> ApplyScaleAsync(ScalingDecision decision, ScaleConfig? configuration, string? session,
-        bool wakeUp, ReplicaRequest request, CancellationToken leadership)
+        bool wakeUp, string kubeNamespace, DeploymentInformation function, ScalingEnvironment environment,
+        Task<HashSet<string>?>? pendingCalls, CancellationToken leadership)
     {
         try
         {
+            if (decision.Target < decision.CurrentReplicas)
+            {
+                var remote = pendingCalls is null ? null : await pendingCalls;
+                if ((pendingCalls is not null && (remote is null || ScalingEnvironment.BlocksReduction(function, remote))) ||
+                    !ActivityStillCurrent(function, environment))
+                {
+                    diagnostics?.Record(decision with { Application = "NotRequired", Target = decision.CurrentReplicas,
+                        Action = "Hold", Reasons = [.. decision.Reasons, new("MissingGateway", "Activity changed or is incomplete.")] },
+                        configuration, session);
+                    return null;
+                }
+            }
+            var request = new ReplicaRequest(Replicas: decision.Target, Deployment: function.Deployment,
+                Namespace: kubeNamespace, PodType: function.PodType);
+            logger.LogScaleFromTo(request.Deployment, decision.CurrentReplicas, request.Replicas);
             diagnostics?.Record(decision with { Application = "Sent" }, configuration, session);
             if (leadership.IsCancellationRequested) return null;
             var result = await kubernetesService.ScaleAsync(request);
@@ -286,6 +304,28 @@ public class ReplicasService(
         }
     }
 
+    private bool ActivityStillCurrent(DeploymentInformation function, ScalingEnvironment environment)
+    {
+        var current = Deployments;
+        if (!ReferenceEquals(current, environment.Deployments))
+        {
+            // A replacement may have the same DNS name as the gateway we queried.
+            var peers = environment.Deployments.SlimFaas.Pods;
+            if (peers.Count != current.SlimFaas.Pods.Count || current.SlimFaas.Pods.Any(p =>
+                !peers.Any(old => old.Name == p.Name && old.Uid == p.Uid && old.Started == p.Started))) return false;
+        }
+        // A call can start while awaiting a peer, including on a dependent.
+        foreach (var source in current.Functions)
+        {
+            if (!function.ReplicasStartAsSoonAsOneFunctionRetrieveARequest &&
+                source.Deployment != function.Deployment && source.DependsOn?.Contains(function.Deployment) != true) continue;
+            if (!environment.HttpTicks.TryGetValue(source.Deployment, out long captured) ||
+                historyHttpService.HasActiveCalls(source.Deployment) ||
+                historyHttpService.GetTicksLastCall(source.Deployment) > captured) return false;
+        }
+        return ReferenceEquals(historyHttpService.View, environment.Activity);
+    }
+
     internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc) => CaptureEnvironment(Deployments, nowUtc);
 
     private ScalingEnvironment CaptureEnvironment(DeploymentsInformations deployments, DateTime nowUtc)
@@ -295,15 +335,23 @@ public class ReplicasService(
             ? admission?.CapturePeers(deployments) : null;
         var http = peers is null ? null : deployments.Functions.Where(f => f.Admission?.SelectPod == true)
             .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
+        HashSet<string>? blocked = null;
         var ticks = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var f in deployments.Functions)
         {
-            long last = historyHttpService.GetTicksLastCall(f.Deployment);
+            bool active = historyHttpService.HasActiveCalls(f.Deployment);
+            long last = active ? nowUtc.Ticks : historyHttpService.GetTicksLastCall(f.Deployment);
+            // CaptureContext consumes the caller's timestamp for each direct dependency.
+            if (active || activity?.Covers(f.Deployment) == false)
+            {
+                (blocked ??= new(StringComparer.Ordinal)).Add(f.Deployment);
+                if (f.DependsOn is { } dependencies) blocked.UnionWith(dependencies);
+            }
             if (http?.TryGetValue(f.Deployment, out var observed) == true)
                 last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.RecentTicks));
             ticks.Add(f.Deployment, last);
         }
-        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true, activity);
+        return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true, activity, blocked);
     }
 
     internal IReadOnlyList<ScalingSourceDiagnostic> SourceDiagnostics(DeploymentInformation function, long now)

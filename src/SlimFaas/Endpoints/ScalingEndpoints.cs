@@ -12,6 +12,7 @@ public static class ScalingEndpoints
     {
         app.MapGet("/status-scaling-stream", Stream).AddEndpointFilter<HostPortEndpointFilter>();
         app.MapPost("/debug/scaling/simulate", Simulate).AddEndpointFilter<HostPortEndpointFilter>();
+        app.MapGet("/internal/scaling/activity", Activity).AddEndpointFilter<HostPortEndpointFilter>();
         app.MapGet("/internal/scaling/state", InternalState).AddEndpointFilter<HostPortEndpointFilter>();
         app.MapPost("/internal/scaling/simulate", InternalSimulate).AddEndpointFilter<HostPortEndpointFilter>();
     }
@@ -61,6 +62,17 @@ public static class ScalingEndpoints
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (IOException) { }
         finally { tracker.ReleaseStreamClient(); }
+    }
+
+    private static Task Activity(HttpContext context, IReplicasService replicas, NetworkActivityTracker tracker,
+        HistoryHttpMemoryService history)
+    {
+        if (!IsPeerRequest(context, replicas) || context.Request.Query["node"] != tracker.NodeId)
+        {
+            context.Response.StatusCode = 404;
+            return Task.CompletedTask;
+        }
+        return Write(context, history.PendingCalls(), ScalingJsonContext.Default.StringArray);
     }
 
     private static async Task InternalState(HttpContext context, ScalingLeaderClient leader,

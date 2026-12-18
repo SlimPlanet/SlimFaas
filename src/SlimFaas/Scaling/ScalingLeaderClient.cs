@@ -39,7 +39,7 @@ public sealed class ScalingLeaderClient(IMasterService master, IReplicasService 
                 now - cache.Time < options.Value.StatusStream.StateIntervalMilliseconds) return cache.State;
             using var message = new HttpRequestMessage(HttpMethod.Get,
                 new Uri(endpoint, "/internal/scaling/state?function=" + Uri.EscapeDataString(function)));
-            var state = await SendAsync(message, ScalingJsonContext.Default.ScalingState, ct);
+            var state = await SendAsync(clients, message, ScalingJsonContext.Default.ScalingState, ct);
             if (state.Function != function || state.Status != "Live" && state.Status != "WaitingForDecision")
                 throw new ScalingSimulationException(503, "The leader is changing. Reconnect shortly.");
             // At most eight bounded frames are cached, shared by all viewers on this node.
@@ -65,7 +65,7 @@ public sealed class ScalingLeaderClient(IMasterService master, IReplicasService 
         if (master.IsMaster) return await LocalSimulationAsync(request, ct);
         using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(LeaderEndpoint(), "/internal/scaling/simulate"));
         message.Content = JsonContent.Create(request, ScalingJsonContext.Default.ScalingSimulationRequest);
-        return await SendAsync(message, ScalingJsonContext.Default.ScalingSimulationResponse, ct);
+        return await SendAsync(clients, message, ScalingJsonContext.Default.ScalingSimulationResponse, ct);
     }
 
     public async Task<ScalingSimulationResponse> LocalSimulationAsync(ScalingSimulationRequest request, CancellationToken ct)
@@ -85,14 +85,54 @@ public sealed class ScalingLeaderClient(IMasterService master, IReplicasService 
         return endpoint ?? throw new ScalingSimulationException(503, "The scaling leader is not available yet.");
     }
 
-    private async Task<T> SendAsync<T>(HttpRequestMessage message,
+    // One bounded, read-only check per serving gateway, shared by every
+    // proposed reduction in this pass. Readiness alone does not end a stream.
+    internal static async Task<HashSet<string>?> PendingCallsAsync(IHttpClientFactory factory, string self,
+        DeploymentsInformations inventory, SlimFaasOptions settings, string ns, CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(1));
+        try
+        {
+            var peers = inventory.SlimFaas.Pods.Where(p => p.Name != self && (p.Started != false || p.IsTerminating));
+            var replies = await Task.WhenAll(peers.Select(async pod =>
+            {
+                var endpoint = SlimFaasPeerEndpoint.Resolve(pod, settings, ns)
+                    ?? throw new ScalingSimulationException(503, "Gateway address unavailable.");
+                using var request = new HttpRequestMessage(HttpMethod.Get,
+                    new Uri(endpoint, "/internal/scaling/activity?node=" + Uri.EscapeDataString(pod.Name)));
+                ActivityTelemetry.PeerChecks.Add(1);
+                return await SendAsync(factory, request, ScalingJsonContext.Default.StringArray, timeout.Token);
+            }));
+            var blocked = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var names in replies)
+            {
+                foreach (string name in names)
+                {
+                    if (string.IsNullOrEmpty(name)) return null;
+                    blocked.Add(name);
+                }
+            }
+            if (blocked.Count == 0) return blocked;
+            var dependencies = inventory.Functions.Where(f => blocked.Contains(f.Deployment))
+                .SelectMany(f => f.DependsOn ?? []).ToArray();
+            blocked.UnionWith(dependencies);
+            return blocked;
+        }
+        catch (Exception ex) when (ex is ScalingSimulationException or IOException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<T> SendAsync<T>(IHttpClientFactory factory, HttpRequestMessage message,
         System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
-            using var client = clients.CreateClient(HttpClientName);
+            using var client = factory.CreateClient(HttpClientName);
             using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             // Limit both declared and streamed bodies from peers, including older/misconfigured nodes.
             if (response.Content.Headers.ContentLength > 1024 * 1024) throw new ScalingSimulationException(503, "Leader response is too large.");

@@ -1,0 +1,197 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using SlimData.Commands;
+using SlimFaas.Database;
+using SlimFaas.Kubernetes;
+using SlimFaas.Options;
+
+namespace SlimFaas.Tests.Scaling;
+
+public sealed class ActivityScalingTests
+{
+    [Fact]
+    public async Task Invalidating_after_wake_revokes_the_remaining_reductions()
+    {
+        var fixture = new ScalingTestFixture();
+        await fixture.SetFunctions(functions: [
+            new("wake", "default", [], new(), 0),
+            new("idle", "default", [], new(), 1)
+        ]);
+        fixture.Http.ConfirmView(["wake", "idle"], default, default);
+        fixture.Http.SetTickLastCall("wake", fixture.Time.Now.Ticks);
+        fixture.Kubernetes.Setup(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "wake")))
+            .Callback(fixture.Http.InvalidateView).ReturnsAsync((ReplicaRequest request) => request);
+
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 1)), Times.Once);
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Never);
+        fixture.Http.ConfirmView(["wake", "idle"], default, default);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_new_activity_input_blocks_only_affected_reductions(bool global)
+    {
+        var fixture = new ScalingTestFixture();
+        fixture.Http.ConfirmView(["cache", "unrelated"], default, default);
+        await fixture.SetFunctions(functions: [
+            new("cache", "default", [], new(), 1, ReplicasStartAsSoonAsOneFunctionRetrieveARequest: global),
+            new("api", "default", [], new(), 0, DependsOn: global ? null : ["cache"]),
+            new("unrelated", "default", [], new(), 1)
+        ]);
+
+        var preview = await fixture.Simulation.SimulateAsync(new("cache"), default);
+        Assert.Equal(1, preview.Current.Target);
+        Assert.Equal(1, preview.Simulated.Target);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "cache")), Times.Never);
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "unrelated" && r.Replicas == 0)), Times.Once);
+
+        fixture.Http.SetTickLastCall("api", fixture.Time.Now.Ticks);
+        fixture.Http.ConfirmView(["cache", "api", "unrelated"], default, default);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "cache")), Times.Never);
+        fixture.Time.Now = fixture.Time.Now.AddMinutes(6);
+        fixture.Http.ConfirmView(["cache", "api", "unrelated"], default, default);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "cache" && r.Replicas == 0)), Times.Once);
+    }
+
+    [Fact]
+    public async Task A_local_stream_vetoes_reduction_even_with_a_current_view_and_expired_ticks()
+    {
+        var fixture = new ScalingTestFixture();
+        await fixture.SetFunctions(functions: [new("stream", "default", [], new(), 1, TimeoutSecondBeforeSetReplicasMin: 1)]);
+        fixture.Http.BeginActiveCall("stream");
+        fixture.Time.Now = DateTimeOffset.UtcNow.AddSeconds(2);
+        fixture.Http.ConfirmView(["stream"], default, default);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.IsAny<ReplicaRequest>()), Times.Never);
+        fixture.Http.EndActiveCall("stream");
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Once);
+    }
+
+    [Fact]
+    public async Task Slow_checkpoint_expires_the_last_pass_but_does_not_block_wake()
+    {
+        var fixture = new ScalingTestFixture();
+        fixture.Time.Now = DateTimeOffset.UtcNow;
+        await fixture.SetFunctions(functions: [
+            new("stream", "default", [], new(), 1, TimeoutSecondBeforeSetReplicasMin: 5),
+            new("idle", "default", [], new(), 1),
+            new("wake", "default", [], new(), 0)
+        ]);
+        var db = new Mock<IDatabaseService>();
+        db.Setup(d => d.GetAsync(It.IsAny<string>())).ReturnsAsync((byte[]?)null);
+        var pending = new TaskCompletionSource<KeyValueCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        db.Setup(d => d.SetAsync("TicksLastCall:stream", It.IsAny<byte[]?>(), 2592000000,
+            KeyValueOperation.Set, 0, 0)).Returns(pending.Task);
+        using var worker = new HistorySynchronizationWorker(fixture.Replicas, fixture.Http, new(db.Object),
+            NullLogger<HistorySynchronizationWorker>.Instance, Mock.Of<ISlimDataStatus>(), Microsoft.Extensions.Options.Options.Create(new WorkersOptions()));
+        await worker.SynchronizeAsync(default);
+        fixture.Http.BeginActiveCall("stream");
+        var pass = worker.SynchronizeAsync(default);
+        Assert.False(pass.IsCompleted);
+        fixture.Time.Now = fixture.Time.Now.AddSeconds(8);
+        fixture.Http.SetTickLastCall("wake", fixture.Time.Now.Ticks);
+        await fixture.Replicas.CheckScaleAsync("default");
+        pending.SetResult(new());
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "wake" && r.Replicas == 1)), Times.Once);
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Never);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Never);
+
+        fixture.Http.EndActiveCall("stream");
+        await worker.SynchronizeAsync(default);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Exactly(2));
+    }
+
+    [Fact]
+    public void Renewal_with_unchanged_names_refreshes_the_deadline()
+    {
+        var clock = new ScalingTestFixture.Clock();
+        var history = new HistoryHttpMemoryService(clock);
+        history.ConfirmView(["api"], default, default);
+        clock.Now = clock.Now.AddSeconds(2);
+        history.ConfirmView(["api"], default, default);
+        clock.Now = clock.Now.AddSeconds(2);
+        Assert.True(history.View!.Covers("api"));
+        clock.Now = clock.Now.AddSeconds(1);
+        Assert.False(history.View!.Covers("api"));
+    }
+
+    [Fact]
+    public void A_peer_reports_calls_until_their_end_is_checkpointed()
+    {
+        var history = new HistoryHttpMemoryService();
+        history.BeginActiveCall("api");
+        long started = history.GetTicksLastCall("api");
+        history.CheckpointedThrough(started);
+        Assert.Equal(["api"], history.PendingCalls());
+        history.EndActiveCall("api");
+        history.SetTickLastCall("api", started + 1);
+        Assert.Equal(["api"], history.PendingCalls());
+        history.CheckpointedThrough(started + 1);
+        Assert.Empty(history.PendingCalls());
+    }
+
+    private sealed class Peer : HttpMessageHandler
+    {
+        internal int Calls;
+        internal readonly TaskCompletionSource<HttpResponseMessage> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Calls);
+            Assert.Equal("/internal/scaling/activity?node=follower", request.RequestUri!.PathAndQuery);
+            return Response.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reductions_share_one_live_check_and_stop_waiting_for_a_departed_gateway(bool respond)
+    {
+        using var peer = new Peer();
+        var clients = new Mock<IHttpClientFactory>();
+        clients.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(peer, false));
+        var fixture = new ScalingTestFixture(clients: clients.Object);
+        var functions = new List<DeploymentInformation>
+        {
+            new("api", "default", [], new(), 1, DependsOn: ["cache"]),
+            new("cache", "default", [], new(), 1),
+            new("global", "default", [], new(), 1, ReplicasStartAsSoonAsOneFunctionRetrieveARequest: true),
+            new("idle", "default", [], new(), 1),
+            new("wake", "default", [], new(), 0)
+        };
+        var self = new PodInformation(fixture.Tracker.NodeId, true, true, "10.0.0.1", "slimfaas", [5000]);
+        var follower = new PodInformation("follower", true, false, "10.0.0.2", "slimfaas", [5000]);
+        async Task Discover(IList<PodInformation> gateways)
+        {
+            fixture.Kubernetes.Setup(k => k.ListFunctionsAsync(It.IsAny<string>(), It.IsAny<DeploymentsInformations>()))
+                .ReturnsAsync(new DeploymentsInformations(functions, new(gateways.Count, gateways), []));
+            await fixture.Replicas.SyncDeploymentsAsync("default");
+        }
+        await Discover([self, follower]);
+        fixture.Http.ConfirmView(["api", "cache", "global", "idle", "wake"], default, default);
+        var first = fixture.Replicas.CheckScaleAsync("default");
+        Assert.Equal(1, peer.Calls);
+        if (respond) peer.Response.SetResult(new() { Content = new StringContent("[\"api\"]") });
+        else peer.Response.SetException(new HttpRequestException("peer unavailable"));
+        await first;
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment != "idle")), Times.Never);
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "idle")),
+            respond ? Times.Once() : Times.Never());
+
+        await Discover([self]);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "api" && r.Replicas == 0)), Times.Once);
+        Assert.Equal(1, peer.Calls);
+    }
+}

@@ -7,20 +7,33 @@ public class HistoryHttpMemoryService
     private readonly ConcurrentDictionary<string, long> _local = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _activeCalls = new(StringComparer.Ordinal);
 
+    public HistoryHttpMemoryService() : this(TimeProvider.System) { }
+    internal HistoryHttpMemoryService(TimeProvider clock) => Clock = clock;
+    internal TimeProvider Clock { get; }
+
     // A follower's last pass cannot authorize a reduction after election.
     // Standalone users without a synchronization worker have no such gate.
-    internal sealed record ActivityView(HashSet<string> Functions, CancellationToken Leadership, CancellationToken Consensus)
+    internal sealed class ActivityView(HashSet<string> functions, long started, TimeSpan lifetime,
+        CancellationToken leadership, CancellationToken consensus)
     {
-        internal static readonly ActivityView Pending = new([], new(true), default);
-        internal bool Covers(string name) =>
-            !Leadership.IsCancellationRequested && !Consensus.IsCancellationRequested && Functions.Contains(name);
+        internal static readonly ActivityView Pending = new([], 0, default, new(true), default);
+        private long _started = started;
+        internal CancellationToken Leadership => leadership;
+        internal CancellationToken Consensus => consensus;
+        internal bool Covers(string name) => functions.Contains(name);
+        internal bool Matches(string[] names) =>
+            functions.Count == names.Length && Array.TrueForAll(names, functions.Contains);
+        internal bool Current(TimeProvider clock) => !leadership.IsCancellationRequested &&
+            !consensus.IsCancellationRequested && clock.GetElapsedTime(Volatile.Read(ref _started)) < lifetime;
+        internal void Renew(long timestamp) => Volatile.Write(ref _started, timestamp);
     }
 
     private volatile ActivityView? _view;
-    internal ActivityView? View => _view;
+    internal ActivityView? View => _view is { } view ? view.Current(Clock) ? view : ActivityView.Pending : null;
     internal void InvalidateView() => _view = ActivityView.Pending;
 
-    internal void ConfirmView(string[] names, CancellationToken leadership, CancellationToken consensus)
+    internal void ConfirmView(string[] names, CancellationToken leadership, CancellationToken consensus,
+        long? started = null, int delayMilliseconds = 500)
     {
         if (leadership.IsCancellationRequested || consensus.IsCancellationRequested)
         {
@@ -28,9 +41,27 @@ public class HistoryHttpMemoryService
             return;
         }
 
-        if (_view is { } view && view.Leadership == leadership && view.Consensus == consensus &&
-            view.Functions.Count == names.Length && Array.TrueForAll(names, view.Functions.Contains)) return;
-        _view = new(new(names, StringComparer.Ordinal), leadership, consensus);
+        // A slow pass cannot make old observations fresh by completing late.
+        long timestamp = started ?? Clock.GetTimestamp();
+        if (View is { } view && view.Leadership == leadership && view.Consensus == consensus && view.Matches(names))
+        {
+            view.Renew(timestamp);
+            return;
+        }
+        var lifetime = TimeSpan.FromMilliseconds(Math.Max(3000, 3L * delayMilliseconds));
+        _view = new(new(names, StringComparer.Ordinal), timestamp, lifetime, leadership, consensus);
+    }
+
+    private long _checkpointedThrough;
+    internal void CheckpointedThrough(long ticks) => Volatile.Write(ref _checkpointedThrough, ticks);
+
+    // A follower can still be proxying a response after it loses Raft. Keep
+    // completed calls visible until a subsequent pass has committed their end.
+    internal string[] PendingCalls()
+    {
+        long through = Volatile.Read(ref _checkpointedThrough);
+        return _activeCalls.Where(pair => pair.Value > 0 || GetTicksLastCall(pair.Key) > through)
+            .Select(static pair => pair.Key).ToArray();
     }
 
     public long GetTicksLastCall(string functionName) =>

@@ -120,6 +120,9 @@ serviceCollectionStarter.AddOptions<SlimFaasOptions>()
     .ValidateOnStart();
 serviceCollectionStarter.AddSingleton<INamespaceProvider, NamespaceProvider>();
 serviceCollectionStarter.AddSingleton<FunctionProtocolDiscovery>();
+serviceCollectionStarter.AddSingleton<NetworkActivityTracker>();
+serviceCollectionStarter.AddHttpClient(ScalingLeaderClient.HttpClientName)
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
 serviceCollectionStarter.AddSingleton<IReplicasService, ReplicasService>();
 serviceCollectionStarter.AddSingleton<StreamDemandStore>();
 serviceCollectionStarter.AddSingleton<AdmissionState>();
@@ -382,7 +385,7 @@ serviceCollectionSlimFaas.AddSingleton<IInstanceLogProvider>(sp =>
 serviceCollectionSlimFaas.AddSingleton<LogStreamHub>();
 serviceCollectionSlimFaas.AddSingleton<DataStatusSnapshotCache>();
 serviceCollectionSlimFaas.AddSingleton<WakeUpGate>();
-serviceCollectionSlimFaas.AddSingleton<NetworkActivityTracker>();
+serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<NetworkActivityTracker>());
 if (slimFaasOptions.EnableFront)
 {
     serviceCollectionSlimFaas.AddHostedService<SlimFaas.Workers.NetworkActivitySyncWorker>();
