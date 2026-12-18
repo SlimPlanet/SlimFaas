@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.93.0](https://github.com/SlimPlanet/SlimFaas/compare/0.92.1...0.93.0) (2026-12-18)
+
+
+### Features
+
+* add per-pod admission control and adaptive metric scraping ([#614](https://github.com/SlimPlanet/SlimFaas/issues/614)) ([686b0a0](https://github.com/SlimPlanet/SlimFaas/commit/686b0a07b97739ff4f0a465529168c386d7fe05f))
+* **slimfaas:** Reconcile function activity safely after elections and measure grouped reads ([#616](https://github.com/SlimPlanet/SlimFaas/issues/616)) ([3bd6c86](https://github.com/SlimPlanet/SlimFaas/commit/3bd6c86d4a0cf452c07775028e78df460751462f))
+
+
+### Bug Fixes
+
+* **release:** wait for npm dist-tag propagation before promoting channels ([#619](https://github.com/SlimPlanet/SlimFaas/issues/619)) ([62def8f](https://github.com/SlimPlanet/SlimFaas/commit/62def8f9a211469951a4747dd9f114879fe047e5)), closes [#618](https://github.com/SlimPlanet/SlimFaas/issues/618)
+
 ## [0.92.1](https://github.com/SlimPlanet/SlimFaas/compare/0.92.0...0.92.1) (2026-12-18)
 
 
