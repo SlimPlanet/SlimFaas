@@ -434,7 +434,11 @@ Conceptually:
       decision, without a rolling budget.
 
 - `StabilizationWindowSeconds`:
-    - For scale-down, a non-zero window makes SlimFaas look at the **max desired replicas** in the recent window to avoid flapping.
+    - For scale-down, SlimFaas uses the highest recommendation in the window to
+      delay reductions. Stabilization can hold the current replica count but
+      cannot increase it. For example, if a burst calls for 10 replicas and the
+      scale-up policy allows only 1 → 2 before demand drops, stabilization
+      holds at 2 until the high recommendation expires.
     - Every recommendation refreshes this history, even when the replica count
       does not change. The scale-down window therefore starts when demand falls,
       not when the last scale-up happened.
