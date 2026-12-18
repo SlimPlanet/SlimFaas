@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.93.1](https://github.com/SlimPlanet/SlimFaas/compare/0.93.0...0.93.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **local:** stop macOS nodes on Ctrl+C and detect occupied node ports ([#624](https://github.com/SlimPlanet/SlimFaas/issues/624)) ([d9bf7be](https://github.com/SlimPlanet/SlimFaas/commit/d9bf7bef0692ae10dae31f10e59b1824ba2f91ca)), closes [#623](https://github.com/SlimPlanet/SlimFaas/issues/623)
+* **scaling:** prevent scale-down stabilization from adding replicas ([#622](https://github.com/SlimPlanet/SlimFaas/issues/622)) ([c7c5a4e](https://github.com/SlimPlanet/SlimFaas/commit/c7c5a4e0a956151c83a42b0b70226954da482630)), closes [#621](https://github.com/SlimPlanet/SlimFaas/issues/621)
+* **streams:** scale from total work and rotate equally loaded replicas ([#626](https://github.com/SlimPlanet/SlimFaas/issues/626)) ([936cce3](https://github.com/SlimPlanet/SlimFaas/commit/936cce3e3635d6ffa8258b0e60a1569b87bb8c5a)), closes [#625](https://github.com/SlimPlanet/SlimFaas/issues/625)
+
 ## [0.93.0](https://github.com/SlimPlanet/SlimFaas/compare/0.92.1...0.93.0) (2026-12-18)
 
 
