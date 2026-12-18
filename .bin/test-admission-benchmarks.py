@@ -51,6 +51,24 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
                 runpy.run_path(str(path), run_name="__main__")
             self.assertIs(json.loads((output / "status.json").read_text())["passed"], False)
 
+    def test_activity_variants_require_the_expected_barriers_and_live_followers(self):
+        comparison = runpy.run_path(str(Path(__file__).with_name("run-activity-comparison.py")))
+        verify = comparison["validate"]
+        def sample(keys, barriers, pages=0, streams=0):
+            return {"slimfaas_activity_keys": keys, "slimfaas_activity_read_barrier_count": barriers,
+                    "slimfaas_activity_duplex_pages": pages, "slimfaas_activity_duplex_streams": streams}
+        before = [sample(0, 0), sample(0, 0, 3, 1), sample(0, 0, 4, 1)]
+        grouped = [sample(100, 1), sample(100, 1, 7, 1), sample(100, 1, 8, 1)]
+        verify(before, grouped, "C", 100)
+        verify(before, [sample(100, 100)] * 3, "A", 100)
+        verify(before, [sample(100, 1)] * 3, "B", 100)
+        with self.assertRaises(RuntimeError):
+            verify(before, grouped, "A", 100)
+        with self.assertRaises(RuntimeError):
+            verify(before, [sample(100, 1)] * 3, "C", 100)
+        with self.assertRaises(RuntimeError):
+            verify(before, [*grouped[:2], sample(100, 1, 8, 2)], "D", 100)
+
     def test_driver_bounds_are_checked_before_starting_the_cluster(self):
         for name, maximum in [("messages", 50000), ("concurrency", 1024), ("timeout", 7200)]:
             for value in ["--help", "0", "-1", str(maximum + 1)]:
