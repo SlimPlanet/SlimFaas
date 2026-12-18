@@ -140,12 +140,16 @@ public sealed class ActivityScalingTests
         var history = new HistoryHttpMemoryService();
         history.BeginActiveCall("api");
         long started = history.GetTicksLastCall("api");
-        history.CheckpointedThrough(started);
+        var state = new SlimDataPayload { KeyValues = ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty
+            .Add("TicksLastCall:api", MemoryPack.MemoryPackSerializer.Serialize(started)) };
+        history.ReadApplied = () => state;
         Assert.Equal(["api"], history.PendingCalls());
         history.EndActiveCall("api");
         history.SetTickLastCall("api", started + 1);
         Assert.Equal(["api"], history.PendingCalls());
-        history.CheckpointedThrough(started + 1);
+        state.KeyValues = state.KeyValues.Add("TicksLastCall:other", MemoryPack.MemoryPackSerializer.Serialize(started + 2));
+        Assert.Equal(["api"], history.PendingCalls());
+        state.KeyValues = state.KeyValues.SetItem("TicksLastCall:api", MemoryPack.MemoryPackSerializer.Serialize(started + 1));
         Assert.Empty(history.PendingCalls());
     }
 
@@ -258,6 +262,43 @@ public sealed class ActivityScalingTests
         Assert.Equal(2, last.Calls);
         fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "target" && r.Replicas == 0)),
             change == "equivalent" ? Times.Once() : Times.Never());
+    }
+
+    [Fact]
+    public async Task Committed_end_after_the_leader_read_still_gets_the_full_idle_window()
+    {
+        using var last = new Peer();
+        var clients = new Mock<IHttpClientFactory>();
+        clients.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(() => new HttpClient(last, false));
+        var leader = new ScalingTestFixture(clients: clients.Object);
+        var follower = new HistoryHttpMemoryService();
+        var self = new PodInformation(leader.Tracker.NodeId, true, true, "10.0.0.1", "slimfaas", [5000]);
+        var peer = self with { Name = "first", Ip = "10.0.0.2" };
+        leader.Kubernetes.Setup(k => k.ListFunctionsAsync(It.IsAny<string>(), It.IsAny<DeploymentsInformations>()))
+            .ReturnsAsync(new DeploymentsInformations(
+                [new("api", "default", [], new(), 1, TimeoutSecondBeforeSetReplicasMin: 5)], new(2, [self, peer]), []));
+        await leader.Replicas.SyncDeploymentsAsync("default");
+        leader.Time.Now = DateTimeOffset.UtcNow;
+        leader.Http.ConfirmView(["api"], default, default);
+        follower.BeginActiveCall("api");
+        follower.EndActiveCall("api");
+        long end = follower.GetTicksLastCall("api");
+        var state = new SlimDataPayload { KeyValues = ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty
+            .Add("TicksLastCall:api", MemoryPack.MemoryPackSerializer.Serialize(end)) };
+        leader.Http.ReadApplied = follower.ReadApplied = () => state;
+        Assert.Empty(follower.PendingCalls());
+
+        // Deliberately leave the leader's next periodic read pending.
+        await leader.Replicas.CheckScaleAsync("default");
+        leader.Kubernetes.Verify(k => k.ScaleAsync(It.IsAny<ReplicaRequest>()), Times.Never());
+        leader.Http.SetTickLastCall("api", end);
+        leader.Time.Now = new DateTimeOffset(end, TimeSpan.Zero).AddMilliseconds(4999);
+        leader.Http.ConfirmView(["api"], default, default);
+        await leader.Replicas.CheckScaleAsync("default");
+        leader.Kubernetes.Verify(k => k.ScaleAsync(It.IsAny<ReplicaRequest>()), Times.Never());
+        leader.Time.Now = leader.Time.Now.AddMilliseconds(2);
+        await leader.Replicas.CheckScaleAsync("default");
+        leader.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Once);
     }
 
     private sealed class Peer : HttpMessageHandler

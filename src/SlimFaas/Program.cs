@@ -680,6 +680,8 @@ if (functionListeners is not null)
 
 // DotNext requires snapshot restoration before any service constructs the Raft WAL.
 await app.Services.GetRequiredService<SlimPersistentState>().RestoreAsync();
+app.Services.GetRequiredService<HistoryHttpMemoryService>().ReadApplied =
+    app.Services.GetRequiredService<DotNext.ISupplier<SlimDataPayload>>().Invoke;
 
 // X-Forwarded-For is ignored unless the operator declares the proxies allowed to set it.
 // Must run first so that every later caller classification sees the real client address.

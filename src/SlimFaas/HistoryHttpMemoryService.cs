@@ -1,4 +1,6 @@
 ﻿using System.Collections.Concurrent;
+using SlimData.Commands;
+using SlimFaas.Database;
 
 namespace SlimFaas;
 
@@ -52,16 +54,19 @@ public class HistoryHttpMemoryService
         _view = new(new(names, StringComparer.Ordinal), timestamp, lifetime, leadership, consensus);
     }
 
-    private long _checkpointedThrough;
-    internal void CheckpointedThrough(long ticks) => Volatile.Write(ref _checkpointedThrough, ticks);
-
-    // A follower can still be proxying a response after it loses Raft. Keep
-    // completed calls visible until a subsequent pass has committed their end.
+    // A follower only releases a completed delivery after its own key is
+    // applied. Another function's successful pass cannot certify this one.
+    internal Func<SlimDataPayload>? ReadApplied { get; set; }
     internal string[] PendingCalls()
     {
-        long through = Volatile.Read(ref _checkpointedThrough);
-        return _activeCalls.Where(pair => pair.Value > 0 || GetTicksLastCall(pair.Key) > through)
-            .Select(static pair => pair.Key).ToArray();
+        var applied = ReadApplied?.Invoke();
+        long now = DateTime.UtcNow.Ticks;
+        List<string>? pending = null;
+        foreach (var (name, count) in _activeCalls)
+            if (count > 0 || applied is null ||
+                GetTicksLastCall(name) > SlimDataService.ActivityTick(applied.Value, name, now))
+                (pending ??= []).Add(name);
+        return pending?.ToArray() ?? [];
     }
 
     public long GetTicksLastCall(string functionName) =>

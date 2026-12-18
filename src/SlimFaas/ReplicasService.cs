@@ -3,6 +3,7 @@ using NodaTime;
 using System.Globalization;
 using Microsoft.Extensions.Options;
 using SlimFaas.Options;
+using SlimFaas.Database;
 using SlimFaas.Endpoints;
 using SlimFaas.Scaling;
 using SlimFaas.Streams;
@@ -326,7 +327,7 @@ public class ReplicasService(
 
         var now = _nowProvider();
         long seconds = new DateTimeOffset(now).ToUnixTimeSeconds();
-        var fresh = CaptureEnvironment(current, now);
+        var fresh = CaptureEnvironment(current, now, remote);
         var work = fresh.Work();
         var previous = ReferenceEquals(original.Deployments, current) ? null :
             original.Deployments.Functions.ToDictionary(f => f.Deployment, StringComparer.Ordinal);
@@ -347,8 +348,7 @@ public class ReplicasService(
             var (prior, decision, scale) = candidate;
             string name = prior.Deployment;
             var function = previous is null ? prior : current.FindFunction(name);
-            if (function is not null && stale?.Contains(name) != true &&
-                !ScalingEnvironment.BlocksReduction(function, remote))
+            if (function is not null && stale?.Contains(name) != true)
             {
                 var context = CaptureContext(current, function, now, fresh.HttpTicks, max, dependencies, _isTurnOnByDefault);
                 evaluations.TryGetValue(name, out var evaluation);
@@ -370,8 +370,13 @@ public class ReplicasService(
 
     internal ScalingEnvironment CaptureSimulationEnvironment(DateTime nowUtc) => CaptureEnvironment(Deployments, nowUtc);
 
-    private ScalingEnvironment CaptureEnvironment(DeploymentsInformations deployments, DateTime nowUtc)
+    private ScalingEnvironment CaptureEnvironment(DeploymentsInformations deployments, DateTime nowUtc,
+        HashSet<string>? pending = null)
     {
+        // A peer may have just applied its last call and stopped reporting it.
+        // The leader applied the batch before replying. Its local snapshot
+        // can veto a reduction, never substitute for the regular read barrier.
+        var applied = pending is null ? null : historyHttpService.ReadApplied?.Invoke();
         var activity = historyHttpService.View;
         var peers = deployments.Functions.Any(f => f.Admission?.SelectPod == true)
             ? admission?.CapturePeers(deployments) : null;
@@ -383,8 +388,10 @@ public class ReplicasService(
         {
             bool active = historyHttpService.HasActiveCalls(f.Deployment);
             long last = active ? nowUtc.Ticks : historyHttpService.GetTicksLastCall(f.Deployment);
+            if (applied is { } data)
+                last = Math.Max(last, Math.Min(nowUtc.Ticks, SlimDataService.ActivityTick(data, f.Deployment, nowUtc.Ticks)));
             // CaptureContext consumes the caller's timestamp for each direct dependency.
-            if (active || activity?.Covers(f.Deployment) == false)
+            if (active || pending?.Contains(f.Deployment) == true || activity?.Covers(f.Deployment) == false)
             {
                 (blocked ??= new(StringComparer.Ordinal)).Add(f.Deployment);
                 if (f.DependsOn is { } dependencies) blocked.UnionWith(dependencies);

@@ -118,10 +118,6 @@ public sealed class ScalingLeaderClient(IMasterService master, IReplicasService 
                     blocked.Add(name);
                 }
             }
-            if (blocked.Count == 0) return blocked;
-            var dependencies = inventory.Functions.Where(f => blocked.Contains(f.Deployment))
-                .SelectMany(f => f.DependsOn ?? []).ToArray();
-            blocked.UnionWith(dependencies);
             return blocked;
         }
         catch (Exception ex) when (ex is ScalingSimulationException or IOException or OperationCanceledException)

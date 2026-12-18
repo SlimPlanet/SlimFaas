@@ -630,13 +630,18 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         for (int i = 0; i < ticks.Length; i++)
         {
             token.ThrowIfCancellationRequested();
-            string key = "TicksLastCall:" + functions[i];
-            if (data.KeyValues.TryGetValue(key, out var value) &&
-                (!TryReadExpireAtFromKeyValues(data, key, out long expiry) || expiry > now))
-                ticks[i] = MemoryPackSerializer.Deserialize<long>(value.Span);
+            ticks[i] = ActivityTick(data, functions[i], now);
         }
         ActivityTelemetry.Keys.Add(ticks.Length);
         return ticks;
+    }
+
+    internal static long ActivityTick(in SlimDataPayload data, string function, long now)
+    {
+        string key = "TicksLastCall:" + function;
+        return data.KeyValues.TryGetValue(key, out var value) &&
+            (!TryReadExpireAtFromKeyValues(data, key, out long expiry) || expiry > now)
+            ? MemoryPackSerializer.Deserialize<long>(value.Span) : 0;
     }
 
     private async Task WaitForReadBarrierAsync(CancellationToken token)

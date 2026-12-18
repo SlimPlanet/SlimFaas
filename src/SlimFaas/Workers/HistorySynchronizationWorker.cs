@@ -40,7 +40,6 @@ public class HistorySynchronizationWorker(
     internal async Task SynchronizeAsync(CancellationToken token)
     {
         long started = historyHttpMemoryService.Clock.GetTimestamp();
-        long through = DateTime.UtcNow.Ticks;
         var leadership = cluster?.LeadershipToken ?? default;
         var consensus = cluster?.ConsensusToken ?? default;
         var functions = replicasService.Deployments.Functions;
@@ -66,7 +65,6 @@ public class HistorySynchronizationWorker(
             }
         }
         if (writes is { Count: > 0 }) await Task.WhenAll(writes);
-        historyHttpMemoryService.CheckpointedThrough(through);
         historyHttpMemoryService.ConfirmView(names, leadership, consensus, started, _delay);
     }
 
