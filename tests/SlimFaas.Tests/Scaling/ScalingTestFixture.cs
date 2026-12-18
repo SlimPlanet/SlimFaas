@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
+using SlimFaas.Endpoints;
 using SlimFaas.Kubernetes;
 using SlimFaas.Options;
 using SlimFaas.Scaling;
@@ -14,6 +15,8 @@ internal sealed class ScalingTestFixture
     internal sealed class Clock : TimeProvider
     {
         public DateTimeOffset Now = DateTimeOffset.FromUnixTimeSeconds(1000);
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Now.Ticks;
         public override DateTimeOffset GetUtcNow() => Now;
     }
     public Clock Time { get; } = new();
@@ -22,7 +25,7 @@ internal sealed class ScalingTestFixture
     public InMemoryMetricsStore Metrics { get; }
     public ExternalMetricsSourceStore Sources { get; } = new();
     public InMemoryAutoScalerStore History { get; } = new();
-    public HistoryHttpMemoryService Http { get; } = new();
+    public HistoryHttpMemoryService Http { get; }
     public AutoScaler Scaler { get; }
     public Mock<IKubernetesService> Kubernetes { get; } = new();
     public IOptions<SlimFaasOptions> Options { get; } = Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions
@@ -31,6 +34,7 @@ internal sealed class ScalingTestFixture
     public ReplicasService Replicas { get; }
     public ScalingSimulationService Simulation { get; }
     public StreamDemandStore StreamDemand { get; } = new();
+    public NetworkActivityTracker Tracker { get; } = new();
     public AdmissionState Admission { get; } = new();
     public ScaleConfig Config { get; set; } = new()
     {
@@ -38,14 +42,16 @@ internal sealed class ScalingTestFixture
         Triggers = [new(MetricName: "pending", Query: "sum(jobs_pending)", Threshold: 10, Source: "jobs")]
     };
 
-    public ScalingTestFixture(bool diagnostics = true, IScalerProvider? provider = null)
+    public ScalingTestFixture(bool diagnostics = true, IScalerProvider? provider = null, IHttpClientFactory? clients = null)
     {
+        Http = new(Time);
         Registry.RegisterFromQuery("jobs_pending");
         Metrics = new(Registry);
         Scaler = new(provider ?? new PrometheusScalerProvider(new(Metrics, TimeSpan.FromSeconds(6)), Sources), History);
         Diagnostics = new(Options, Time); Diagnostics.SetLeadership(true);
         Replicas = new(Kubernetes.Object, Http, Scaler, NullLogger<ReplicasService>.Instance, Registry, Options,
-            () => Time.Now.UtcDateTime, diagnostics ? Diagnostics : null, Sources, StreamDemand, admission: Admission);
+            () => Time.Now.UtcDateTime, diagnostics ? Diagnostics : null, Sources, StreamDemand, admission: Admission,
+            clients: clients, tracker: Tracker);
         Kubernetes.Setup(k => k.ScaleAsync(It.IsAny<ReplicaRequest>())).ReturnsAsync((ReplicaRequest r) => r);
         Simulation = new(Replicas, Scaler, Metrics, Sources, Options, Time);
     }

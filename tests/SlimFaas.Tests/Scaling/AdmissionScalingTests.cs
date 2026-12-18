@@ -8,6 +8,38 @@ public sealed class AdmissionScalingTests
     private static readonly AdmissionPolicy Policy = new() { Sync = new(AdmissionMode.Local) };
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reductions_wait_for_current_history_while_wake_remains_available(bool withAdmission)
+    {
+        var fixture = new ScalingTestFixture();
+        await fixture.SetFunctions(functions: [
+            new(fixture.Name, "default", [], new(), 1, Admission: withAdmission ? Policy : null),
+            new("wake", "default", [], new(), 0)
+        ]);
+        fixture.Http.SetTickLastCall("wake", fixture.Time.Now.Ticks);
+        using var leader = new CancellationTokenSource();
+        using var quorum = new CancellationTokenSource();
+        fixture.Http.ConfirmView([fixture.Name], leader.Token, quorum.Token);
+        quorum.Cancel();
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == "wake" && r.Replicas > 0)));
+        fixture.Http.ConfirmView([fixture.Name], leader.Token, default);
+        leader.Cancel();
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Http.ConfirmView(["wake"], default, default);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Http.InvalidateView();
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Replicas == 0)), Times.Never);
+        fixture.Http.ConfirmView([fixture.Name, "wake"], default, default);
+        var preview = await fixture.Simulation.SimulateAsync(new(fixture.Name), default);
+        Assert.Equal(0, preview.Current.Target);
+        await fixture.Replicas.CheckScaleAsync("default");
+        fixture.Kubernetes.Verify(k => k.ScaleAsync(It.Is<ReplicaRequest>(r => r.Deployment == fixture.Name && r.Replicas == 0)), Times.Once);
+    }
+
+    [Theory]
     [InlineData(0, true, 1)]
     [InlineData(2, true, 2)]
     [InlineData(2, false, 0)]

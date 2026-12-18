@@ -87,7 +87,7 @@ public static class EventEndpoints
             }
 
             var lastSetTicks = DateTime.UtcNow.Ticks;
-            List<DeploymentInformation> calledFunctions = new();
+            List<DeploymentInformation> webSocketFunctions = new();
             CustomRequest customRequest = await FunctionEndpointsHelpers.InitCustomRequest(
                 context, context.Request, "", functionPath, ct: context.RequestAborted);
 
@@ -101,8 +101,8 @@ public static class EventEndpoints
                 // --- Fonctions WebSocket virtuelles (Namespace = "websocket-virtual") ---
                 if (function.Namespace == "websocket-virtual")
                 {
-                    if (!calledFunctions.Contains(function))
-                        calledFunctions.Add(function);
+                    if (!webSocketFunctions.Contains(function))
+                        webSocketFunctions.Add(function);
 
                     historyHttpService.SetTickLastCall(function.Deployment, lastSetTicks);
                     Task wsTask = webSocketSendClient.PublishEventAsync(
@@ -124,17 +124,10 @@ public static class EventEndpoints
                         continue;
                     }
 
-                    if (!calledFunctions.Contains(function))
-                    {
-                        calledFunctions.Add(function);
-                    }
-
                     logger.LogPublishEventDeploymentPodIsReady(eventName, function.Deployment, pod.Name, pod.Ready);
 
                     var deliveryId = activityTracker.Record(NetworkActivityTracker.EventTypes.EventPublish, NetworkActivityTracker.Actors.SlimFaas, function.Deployment,
                         sourcePod: caller.SourcePod, targetPod: pod.Name, correlationId: publicationId);
-
-                    historyHttpService.SetTickLastCall(function.Deployment, lastSetTicks);
 
                     string baseFunctionPodUrl = slimFaasOptions.Value.BaseFunctionPodUrl;
 
@@ -144,7 +137,7 @@ public static class EventEndpoints
                         logger.LogSendingEventToAtWithPath(eventName, function.Deployment, baseUrl, functionPath, context.Request.QueryString.ToUriComponent());
                     }
 
-                    Task task = SendRequestAsync(queryString, sendClient, customRequest with { FunctionName = function.Deployment },
+                    Task task = SendRequestAsync(historyHttpService, queryString, sendClient, customRequest with { FunctionName = function.Deployment },
                         baseUrl, pod.Name, logger, eventName, function.Configuration.DefaultPublish with
                         {
                             Transport = function.Configuration.HttpTransport
@@ -153,8 +146,8 @@ public static class EventEndpoints
                 }
             }
 
-            // Poll-free wait: wake up as soon as everything completes, with a 1 s
-            // heartbeat to refresh the "last call" of the called functions.
+            // Virtual subscribers retain their heartbeat. Each HTTP delivery owns
+            // its lifetime, even if the publisher disconnects before it finishes.
             Task allTasks = Task.WhenAll(tasks);
             while (!allTasks.IsCompleted && !context.RequestAborted.IsCancellationRequested)
             {
@@ -165,7 +158,7 @@ public static class EventEndpoints
                 }
 
                 lastSetTicks = DateTime.UtcNow.Ticks;
-                foreach (DeploymentInformation function in calledFunctions)
+                foreach (DeploymentInformation function in webSocketFunctions)
                 {
                     historyHttpService.SetTickLastCall(function.Deployment, lastSetTicks);
                 }
@@ -181,6 +174,7 @@ public static class EventEndpoints
     }
 
     private static async Task SendRequestAsync(
+        HistoryHttpMemoryService history,
         string queryString,
         ISendClient sendClient,
         CustomRequest customRequest,
@@ -191,6 +185,7 @@ public static class EventEndpoints
         SlimFaasDefaultConfiguration slimFaasDefaultConfiguration,
         string? activitySourcePod, string activityCorrelationId)
     {
+        history.BeginActiveCall(customRequest.FunctionName);
         try
         {
             using HttpResponseMessage responseMessage = await sendClient.SendHttpRequestAsync(
@@ -207,6 +202,10 @@ public static class EventEndpoints
         catch (Exception e)
         {
             logger.LogErrorInSendingEventToAt(e, eventName, customRequest.FunctionName, baseUrl, customRequest.Path, queryString);
+        }
+        finally
+        {
+            history.EndActiveCall(customRequest.FunctionName);
         }
     }
 }

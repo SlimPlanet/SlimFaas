@@ -621,19 +621,27 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
     async Task<long[]> IActivityReader.ReadActivityAsync(IReadOnlyList<string> functions, CancellationToken token)
     {
         if (functions.Count == 0) return [];
+        long started = Stopwatch.GetTimestamp();
         await WaitForReadBarrierAsync(token).ConfigureAwait(false);
+        ActivityTelemetry.Barrier.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         var data = SimplePersistentState.Invoke();
         long now = DateTime.UtcNow.Ticks;
         var ticks = new long[functions.Count];
         for (int i = 0; i < ticks.Length; i++)
         {
             token.ThrowIfCancellationRequested();
-            string key = "TicksLastCall:" + functions[i];
-            if (data.KeyValues.TryGetValue(key, out var value) &&
-                (!TryReadExpireAtFromKeyValues(data, key, out long expiry) || expiry > now))
-                ticks[i] = MemoryPackSerializer.Deserialize<long>(value.Span);
+            ticks[i] = ActivityTick(data, functions[i], now);
         }
+        ActivityTelemetry.Keys.Add(ticks.Length);
         return ticks;
+    }
+
+    internal static long ActivityTick(in SlimDataPayload data, string function, long now)
+    {
+        string key = "TicksLastCall:" + function;
+        return data.KeyValues.TryGetValue(key, out var value) &&
+            (!TryReadExpireAtFromKeyValues(data, key, out long expiry) || expiry > now)
+            ? MemoryPackSerializer.Deserialize<long>(value.Span) : 0;
     }
 
     private async Task WaitForReadBarrierAsync(CancellationToken token)

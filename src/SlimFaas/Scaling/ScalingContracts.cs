@@ -42,8 +42,12 @@ internal sealed record ScalingHistory(IReadOnlyList<AutoScaleSample> Decisions,
     IReadOnlyList<AutoScaleSample> Recommendations);
 internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, IReadOnlyDictionary<string, long> HttpTicks,
     bool TurnOnByDefault, DateTime NowUtc, IReadOnlyDictionary<string, long>? StreamDemand = null,
-    IReadOnlyDictionary<string, HttpDemand>? Http = null, bool Incomplete = false)
+    IReadOnlyDictionary<string, HttpDemand>? Http = null, bool Incomplete = false,
+    HistoryHttpMemoryService.ActivityView? Activity = null, IReadOnlySet<string>? Blocked = null)
 {
+    internal static bool BlocksReduction(DeploymentInformation function, IReadOnlySet<string> blocked) =>
+        function.ReplicasStartAsSoonAsOneFunctionRetrieveARequest ? blocked.Count > 0 : blocked.Contains(function.Deployment);
+
     internal IReadOnlyDictionary<string, long>? Work()
     {
         if (Http is null) return StreamDemand;
@@ -58,7 +62,11 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
     {
         var (function, combined) = StreamScaling.Include(context.Function, evaluation, StreamDemand);
         string name = function.Deployment;
-        context = context with { Function = function, StreamDemand = StreamDemand?.GetValueOrDefault(name) ?? 0 };
+        context = context with
+        {
+            Function = function, StreamDemand = StreamDemand?.GetValueOrDefault(name) ?? 0,
+            IncompleteHttpView = Blocked is not null && BlocksReduction(function, Blocked)
+        };
         if (Http is null || !Http.TryGetValue(name, out var demand)) return (context, combined);
 
         var trigger = ReplicasService.HttpTrigger(function.NumberParallelRequestPerPod);
@@ -67,7 +75,7 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
         return (context with
         {
             Function = function with { Scale = config with { Triggers = [.. config.Triggers, trigger] } },
-            HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = Incomplete
+            HttpDemand = demand.Total, ActiveHttp = demand.Executing, IncompleteHttpView = Incomplete || context.IncompleteHttpView
         }, new ScalerEvaluation([.. combined?.Triggers ?? [], signal]));
     }
 }
@@ -83,6 +91,7 @@ internal sealed record ScalingFunctionContext(DeploymentInformation Function, Da
         < TimeSpan.FromTicks(NowUtc.Ticks) && !DependencyDemand && StreamDemand == 0 && HttpDemand == 0;
 }
 
+[JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(ScalingState))]
 [JsonSerializable(typeof(ScalingSimulationRequest))]
 [JsonSerializable(typeof(ScalingSimulationResponse))]

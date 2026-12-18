@@ -21,6 +21,14 @@ public sealed class FeatureEvidenceTests
     }
 
     [Fact]
+    public void Longer_streams_leave_http_and_durable_routes_unchanged()
+    {
+        Assert.Equal(["function/worker/hello/admission", "function/worker/tour/events?delay=5000",
+            "function/worker/v1/chat/completions?delay=5000", "async-function/worker/compute"],
+            AdmissionRunner.Routes("mixed", "worker", false, 5000));
+    }
+
+    [Fact]
     public void Direct_requests_cannot_bypass_durable_delivery() =>
         Assert.Throws<ArgumentException>(() => AdmissionRunner.Routes("mixed", "worker", true));
 

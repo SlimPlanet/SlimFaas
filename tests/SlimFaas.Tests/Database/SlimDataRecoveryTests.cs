@@ -368,6 +368,31 @@ public sealed partial class SlimDataRecoveryTests
         fixture.Cluster.Verify(c => c.ApplyReadBarrierAsync(ReadBarrierType.Weak, It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(300)]
+    public async Task Activity_reads_wait_for_local_application_once_per_pass(int count)
+    {
+        using Handler handler = new((_, _) => throw new InvalidOperationException("Unexpected write"));
+        await using var fixture = await Fixture.CreateAsync(handler);
+        var applied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int waits = 0;
+        fixture.Log.WaitForApply = token =>
+        {
+            waits++;
+            return new(applied.Task.WaitAsync(token));
+        };
+        var history = new HistoryHttpDatabaseService(fixture.Service);
+        var names = Enumerable.Repeat("worker", count).ToArray();
+        var read = history.ReadActivityAsync(names, CancellationToken.None);
+        Assert.False(read.IsCompleted);
+        fixture.State.KeyValues = fixture.State.KeyValues.SetItem("TicksLastCall:worker", MemoryPackSerializer.Serialize(47L));
+        applied.SetResult();
+        Assert.All(await read.WaitAsync(TestDeadline), ticks => Assert.Equal(47, ticks));
+        Assert.Equal(1, waits);
+        fixture.Cluster.Verify(c => c.ApplyReadBarrierAsync(ReadBarrierType.Weak, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task Quorum_loss_never_exposes_unconfirmed_activity()
     {

@@ -26,6 +26,20 @@ public class HistoryHttpMemoryServiceTests
         Assert.True(historyHttpMemoryService.GetTicksLastCall("test") >= 0);
     }
 
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(10L)]
+    [InlineData(long.MaxValue)]
+    public void Reconciliation_cannot_replace_a_request_that_arrived_after_sampling(long prior)
+    {
+        var history = new HistoryHttpMemoryService();
+        if (prior != 0) history.SetTickLastCall("test", prior);
+        long observed = history.GetTicksLastCall("test");
+        history.SetTickLastCall("test", 30);
+        history.MergeObservation("test", observed, 20);
+        Assert.Equal(30, history.GetTicksLastCall("test"));
+    }
+
     [Fact]
     public void ActiveCalls_AreCountedAndCanRefreshTheLastCallTimestamp()
     {
@@ -33,10 +47,12 @@ public class HistoryHttpMemoryServiceTests
 
         history.BeginActiveCall("test");
         history.BeginActiveCall("test");
-        history.RefreshActiveCall("test", 1234L);
+        long refreshed = history.GetTicksLastCall("test") + 1;
+        history.RefreshActiveCall("test", refreshed);
+        history.RefreshActiveCall("test", refreshed - 1);
 
         Assert.True(history.HasActiveCalls("test"));
-        Assert.Equal(1234L, history.GetTicksLastCall("test"));
+        Assert.Equal(refreshed, history.GetTicksLastCall("test"));
 
         history.EndActiveCall("test");
         Assert.True(history.HasActiveCalls("test"));

@@ -19,12 +19,12 @@ internal static class AdmissionRunner
     internal static int NodeIndex(int index, int nodes, bool skewed) =>
         skewed ? (index / 4 % 10) switch { 8 => 1, 9 => 2, _ => 0 } : index % nodes;
 
-    internal static string[] Routes(string scenario, string function, bool direct)
+    internal static string[] Routes(string scenario, string function, bool direct, int streamDelayMs = 50)
     {
         string prefix = direct ? "" : $"function/{function}/";
         string hello = prefix + "hello/admission";
-        string events = prefix + "tour/events?delay=50";
-        string chat = prefix + "v1/chat/completions?delay=50";
+        string events = prefix + "tour/events?delay=" + streamDelayMs.ToString(CultureInfo.InvariantCulture);
+        string chat = prefix + "v1/chat/completions?delay=" + streamDelayMs.ToString(CultureInfo.InvariantCulture);
         return scenario switch
         {
             "warm" => [hello],
@@ -49,7 +49,9 @@ internal static class AdmissionRunner
             throw new ArgumentException("Expected balanced or skewed (three gateways required for skewed).");
         int warmup = args.GetInt("warmup-messages", 0, 0, 100000);
         string function = Uri.EscapeDataString(args.Get("function", "fibonacci2"));
-        string[] routes = Routes(scenario, function, direct is not null);
+        int streamDelay = args.GetInt("stream-delay-ms", 50, 0, 30000);
+        int rate = args.GetInt("requests-per-second", 0, 0, 1000000);
+        string[] routes = Routes(scenario, function, direct is not null, streamDelay);
         int repetition = args.GetInt("repetition", 1, 1, 1000);
         int count = args.GetInt("messages", 200, 1, 1000000);
         int concurrency = args.GetInt("concurrency", 16, 1, 1024);
@@ -70,6 +72,11 @@ internal static class AdmissionRunner
             new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = deadline.Token },
             async (index, token) =>
             {
+                if (rate > 0)
+                {
+                    var remaining = TimeSpan.FromSeconds((double)index / rate) - Stopwatch.GetElapsedTime(origin);
+                    if (remaining > TimeSpan.Zero) await Task.Delay(remaining, token);
+                }
                 int node = direct is null ? NodeIndex(index, nodes.Count, skewed) : 0;
                 double? headers = null;
                 string route = routes[index % routes.Length];
@@ -154,13 +161,14 @@ internal static class AdmissionRunner
         {
             Repetition = repetition, Build = args.GetOptional("build"), Mode = mode, DirectUrl = direct,
             Scenario = scenario, Count = count, Concurrency = concurrency, Nodes = nodes, Seconds = seconds,
+            StreamDelayMs = streamDelay, RequestsPerSecondTarget = rate,
             Distribution = distribution, WarmupMessages = warmup, StartedUtc = startedUtc,
             Failures = count - successful.Length, RequestsPerSecond = successful.Length / seconds,
             P95Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .95),
             P99Ms = latency.Length == 0 ? (double?)null : Statistics.Percentile(latency, .99),
             TtfbP99Ms = firstBytes.Length == 0 ? (double?)null : Statistics.Percentile(firstBytes, .99),
             WaitP95UpperMs = Bucket(delta, .95), WaitP99UpperMs = Bucket(delta, .99),
-            Counters = delta, Resources = resources, Samples = samples,
+            CountersBefore = before, CountersAfter = after, Counters = delta, Resources = resources, Samples = samples,
             Run = run, Receipts = evidence, Integrity = integrity
         };
         await PublishAsync(destination, JsonSerializer.Serialize(result), deadline.Token);
@@ -213,6 +221,8 @@ internal static class AdmissionRunner
             foreach (var line in metrics.Split('\n'))
             {
                 if (!line.StartsWith("slimfaas_admission_", StringComparison.Ordinal) &&
+                    !line.StartsWith("slimfaas_activity_", StringComparison.Ordinal) &&
+                    !line.StartsWith("slimdata_raft_local_apply_lag ", StringComparison.Ordinal) &&
                     !line.StartsWith("system_runtime_dotnet_gc_", StringComparison.Ordinal) &&
                     !line.StartsWith("slimdata_wal_bytes_since_snapshot ", StringComparison.Ordinal) &&
                     !line.StartsWith("slimdata_command_batch_last_", StringComparison.Ordinal) &&

@@ -174,6 +174,25 @@ Scrape `/metrics` for the two Prometheus series below. Both use `direction` (`in
 - `slimfaas_application_http_requests_total` counts incoming requests and upstream responses at header arrival, using the observed version. Incoming requests include probes and metric scrapes. Failed negotiation has no upstream response.
 - `slimfaas_application_http_connections` counts open connections, including idle pooled sockets. Several simultaneous HTTP/2 streams may share one socket.
 
+## Function activity
+
+The `SlimFaas.Activity` meter has four instruments. Each gateway exports
+these cumulative values through `/metrics` without function or node labels.
+
+| Instrument | Prometheus series | What it measures |
+| --- | --- | --- |
+| `read_barrier` | `slimfaas_activity_read_barrier_count` and `_sum` | Successful activity barriers and their total elapsed milliseconds, including leader discovery, local application and lease checks |
+| `keys` | `slimfaas_activity_keys` | Requested keys examined in completed snapshot reads, including absent and expired keys |
+| `checkpoints` | `slimfaas_activity_checkpoints` | Completed writes of individual last-call timestamps |
+| `peer_checks` | `slimfaas_activity_peer_checks` | Outbound activity checks attempted before reducing replicas, shared by all candidates in the pass |
+
+For a stable inventory, divide the increase in keys by the increase in barrier
+count over complete passes. A gateway tracking 100 functions should report a
+ratio of 100. A scrape during a pass can split the two increments. A barrier
+count alone cannot tell you the number of network messages or Raft entries.
+Compare checkpoints with [SlimData batch diagnostics](slimdata-unified-batching.md)
+to see how many operations share a committed entry.
+
 ## HTTP admission
 
 The `SlimFaas.Admission` meter records `wait` and `sample_age` histograms in milliseconds, `scrape_bytes`, `rejections` by HTTP status and `uncertain` for ambiguous backend completion. `peer_requests` counts outbound internal admission exchanges. `peer_payload_bytes` sums serialized request and response bytes at the follower, excluding HTTP framing, headers and retransmissions. Use the `slimfaas_admission_` prefix on `/metrics`. No request IDs, tokens, pod addresses or queries appear as labels. Review increases in uncertainty alongside gateway logs and pod lifecycle events before replacing an unresponsive worker.

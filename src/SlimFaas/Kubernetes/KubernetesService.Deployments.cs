@@ -430,7 +430,7 @@ public partial class KubernetesService
         }
     }
 
-    private static List<PodInformation> MapPodInformations(
+    internal static List<PodInformation> MapPodInformations(
         V1PodList v1PodList,
         V1ServiceList? serviceList,
         ILogger<KubernetesService> logger,
@@ -554,8 +554,18 @@ public partial class KubernetesService
                 };
 
                 if (deploymentName == SlimfaasDeploymentName)
-                    podInformation = podInformation with { Ports = ResolveSlimFaasContainerPorts(
-                        containers, podInformation, baseSlimDataUrl, kubeNamespace) };
+                {
+                    var runtime = ResolveRuntimeContainer(containers, podInformation, baseSlimDataUrl, kubeNamespace);
+                    // Container status order is independent of spec order. Unknown is
+                    // distinct from a stopped runtime for the activity check.
+                    bool? running = item.Status?.ContainerStatuses?.FirstOrDefault(c => c.Name == runtime?.Name)?.Started;
+                    podInformation = podInformation with
+                    {
+                        Ports = RuntimePorts(runtime),
+                        Started = running,
+                        Ready = running == true && containerReady && podReady && metadata?.DeletionTimestamp is null
+                    };
+                }
 
                 result.Add(podInformation);
             }
