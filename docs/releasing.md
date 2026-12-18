@@ -256,12 +256,18 @@ Release jobs retry image signature verification up to six times at 10-second
 intervals when Cosign reports that no signature is visible in Docker Hub.
 Cosign must verify the signature before the release can proceed.
 
-If npm promotion succeeds but verification fails, inspect the public tags with
-`npm view @axa-fr/slimfaas-planet-saver dist-tags --json`. The pinned npm 12.2.3
-wraps the tags object in a single-element array. The verifier also accepts the
-older object format. The requested `alpha`, `beta` or `latest` tag must match the
-signed version exactly before Docker promotion and GitHub release publication.
-Check the tag even if the workflow failed, since npm may already have moved it.
+After a single `npm dist-tag add`, finalization reads the public npm dist-tags
+endpoint immediately. If the tag is missing or stale, it retries the read every
+5 seconds for up to 2 minutes. Request timeouts and HTTP 408, 429, 500, 502,
+503 and 504 follow the same retry policy. A failed write, authentication error
+or malformed response stops finalization immediately. Docker channel promotion
+and GitHub publication require an exact match between the requested `alpha`,
+`beta` or `latest` tag and the signed version.
+
+On timeout, compare the last observation in the log with
+`npm dist-tag ls @axa-fr/slimfaas-planet-saver`. The tag may already have moved.
+If it matches, use **Re-run failed jobs** on the original run. If it points to
+a newer release, investigate before retrying.
 
 If npm returns `E404` for the publish request, check that the package's trusted
 publisher matches the workflow and environment above and allows direct

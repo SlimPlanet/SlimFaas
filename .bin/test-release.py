@@ -461,35 +461,117 @@ class ChannelPromotion(unittest.TestCase):
         self.enterContext(patch.object(release, "check_remote_tag"))
         self.enterContext(patch.object(release, "find_release", return_value={"databaseId": 123, "isDraft": True}))
         self.command = self.enterContext(patch.object(release, "run"))
-        self.npm_calls = [
-            call("npm", "dist-tag", "add", f"{lib.NPM_PACKAGE}@{VERSION}", "alpha"),
-            call("npm", "view", lib.NPM_PACKAGE, "dist-tags", "--json", capture=True),
-        ]
+        self.add = call("npm", "dist-tag", "add", f"{lib.NPM_PACKAGE}@{VERSION}", "alpha")
+        self.read = self.enterContext(patch("urllib.request.urlopen"))
+        self.clock = self.enterContext(patch.object(release, "time"))
+        self.elapsed = 0
+        self.clock.monotonic.side_effect = lambda: 1000 + self.elapsed
+        self.clock.sleep.side_effect = self.advance
+        self.output = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+
+    def advance(self, seconds):
+        self.assertGreater(seconds, 0)
+        self.elapsed += seconds
+        self.assertLessEqual(self.elapsed, 120)
+
+    @staticmethod
+    def response(tags):
+        return io.BytesIO(json.dumps(tags).encode())
 
     def test_verified_legacy_and_npm_12_tags_allow_docker_then_github_promotion(self):
         tags = {"latest": "0.84.16", "alpha": VERSION}
         for response in (tags, [tags]):
             with self.subTest(response=response):
                 self.command.reset_mock()
-                self.command.side_effect = [None, json.dumps(response), None, None]
+                self.read.return_value = self.response(response)
                 release.finalize(Path("unused"), self.manifest)
-                self.assertEqual(self.command.call_args_list, self.npm_calls + [
+                self.clock.sleep.assert_not_called()
+                self.assertEqual(self.command.call_args_list, [
+                    self.add,
                     call("regctl", "image", "copy", f"{self.image['name']}@{self.image['digest']}",
                          f"{self.image['name']}:alpha"),
                     call("gh", "release", "edit", VERSION, "--repo", lib.REPOSITORY,
                          "--draft=false", "--prerelease=true", "--latest=false"),
                 ])
 
-    def test_invalid_or_mismatched_tags_block_docker_and_github(self):
+    def test_stale_then_missing_latest_only_retries_reads_before_promotion(self):
+        self.manifest.update(channel="stable", version="0.92.1")
+        self.read.side_effect = [self.response({"latest": "0.92.0"}), self.response({}),
+                                 self.response({"latest": "0.92.1"})]
+        with patch.object(release, "gh", return_value={"tag_name": "0.92.0"}):
+            release.finalize(Path("unused"), self.manifest)
+        url = "https://registry.npmjs.org/-/package/@axa-fr%2Fslimfaas-planet-saver/dist-tags"
+        self.assertEqual(self.read.call_args_list, [call(url, timeout=10)] * 3)
+        self.assertEqual(self.clock.sleep.call_args_list, [call(5), call(5)])
+        self.assertIn("observed '0.92.0'", self.output.getvalue())
+        self.assertIn("tag missing", self.output.getvalue())
+        self.assertEqual(self.command.call_args_list, [
+            call("npm", "dist-tag", "add", f"{lib.NPM_PACKAGE}@0.92.1", "latest"),
+            call("regctl", "image", "copy", f"{self.image['name']}@{self.image['digest']}",
+                 f"{self.image['name']}:latest"),
+            call("gh", "release", "edit", "0.92.1", "--repo", lib.REPOSITORY,
+                 "--draft=false", "--prerelease=false", "--latest=true"),
+        ])
+
+    def test_stale_tag_times_out_without_promoting_docker_or_github(self):
+        self.read.side_effect = lambda *a, **kw: self.response({"alpha": "0.85.0-alpha.41", "latest": VERSION})
+        with self.assertRaisesRegex(ValueError, "timed out .*120s limit") as error:
+            release.finalize(Path("unused"), self.manifest)
+        self.assertIn(f"{lib.NPM_PACKAGE}@alpha to point to {VERSION}", str(error.exception))
+        self.assertIn("observed '0.85.0-alpha.41'", str(error.exception))
+        self.assertEqual(self.elapsed, 119)
+        self.assertEqual(self.read.call_args.kwargs["timeout"], 1)
+        self.assertEqual(self.command.call_args_list, [self.add])
+
+    def test_slow_matching_response_after_deadline_cannot_promote(self):
+        def late_read(url, timeout):
+            self.elapsed = 121
+            return self.response({"alpha": VERSION})
+
+        self.read.side_effect = late_read
+        with self.assertRaisesRegex(ValueError, "after the deadline"):
+            release.finalize(Path("unused"), self.manifest)
+        self.clock.sleep.assert_not_called()
+        self.assertEqual(self.command.call_args_list, [self.add])
+
+    def test_transient_dist_tag_read_errors_can_recover(self):
+        self.read.side_effect = [TimeoutError(), urllib.error.URLError(TimeoutError()),
+                                 urllib.error.HTTPError("url", 503, "busy", {}, None),
+                                 urllib.error.HTTPError("url", 429, "busy", {}, None),
+                                 self.response({"alpha": VERSION})]
+        release.finalize(Path("unused"), self.manifest)
+        self.assertEqual(self.clock.sleep.call_args_list, [call(5)] * 4)
+        self.assertEqual(self.command.call_args_list.count(self.add), 1)
+
+    def test_failed_write_is_never_retried_or_verified(self):
+        self.command.side_effect = subprocess.CalledProcessError(1, "npm")
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.finalize(Path("unused"), self.manifest)
+        self.assertEqual(self.command.call_args_list, [self.add])
+        self.read.assert_not_called()
+        self.clock.sleep.assert_not_called()
+
+    def test_permanent_read_errors_stop_immediately(self):
+        for code in (400, 401, 403, 404):
+            with self.subTest(code=code), urllib.error.HTTPError("url", code, "failure", {}, None) as error:
+                self.command.reset_mock()
+                self.read.side_effect = error
+                with self.assertRaises(urllib.error.HTTPError):
+                    release.finalize(Path("unused"), self.manifest)
+                self.assertEqual(self.command.call_args_list, [self.add])
+                self.clock.sleep.assert_not_called()
+
+    def test_invalid_tags_block_docker_and_github_immediately(self):
         tags = {"alpha": VERSION}
         for output in ("invalid json", "[]", json.dumps([tags, tags]), "null", "[42]", "[[]]",
-                       json.dumps({**tags, "latest": 42}), "{}", '[{"alpha":"0.85.0-alpha.41"}]'):
+                       json.dumps({**tags, "latest": 42})):
             with self.subTest(output=output):
                 self.command.reset_mock()
-                self.command.side_effect = [None, output]
+                self.read.return_value = io.BytesIO(output.encode())
                 with self.assertRaisesRegex(ValueError, "npm"):
                     release.finalize(Path("unused"), self.manifest)
-                self.assertEqual(self.command.call_args_list, self.npm_calls)
+                self.assertEqual(self.command.call_args_list, [self.add])
+                self.clock.sleep.assert_not_called()
 
 
 class CollisionAndResume(unittest.TestCase):
