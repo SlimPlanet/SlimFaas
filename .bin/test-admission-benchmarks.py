@@ -8,7 +8,7 @@ import runpy
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class AdmissionBenchmarkArguments(unittest.TestCase):
@@ -57,13 +57,14 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
 
         def sample(keys, barriers, pages=0, streams=0):
             return {"slimfaas_activity_keys": keys, "slimfaas_activity_read_barrier_count": barriers,
-                    "slimfaas_activity_duplex_pages": pages, "slimfaas_activity_duplex_streams": streams}
+                    "slimfaas_activity_duplex_pages": pages, "slimfaas_activity_duplex_streams": streams,
+                    "slimfaas_activity_duplex_failures": 0, "slimfaas_activity_post_fallbacks": 0}
 
         before = [sample(0, 0), sample(0, 0, 3, 1), sample(0, 0, 4, 1)]
         grouped = [sample(100, 1), sample(100, 1, 7, 1), sample(100, 1, 8, 1)]
         verify(before, grouped, "C", 100)
-        verify(before, [sample(100, 100)] * 3, "A", 100)
-        verify(before, [sample(100, 1)] * 3, "B", 100)
+        verify([sample(0, 0)] * 3, [sample(100, 100)] * 3, "A", 100)
+        verify([sample(0, 0)] * 3, [sample(100, 1)] * 3, "B", 100)
         with self.assertRaises(RuntimeError):
             verify(before, grouped, "A", 100)
         with self.assertRaises(RuntimeError):
@@ -74,6 +75,35 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
             verify(before[:2], [sample(100, 1)] * 2, "B", 100)
         with self.assertRaises(RuntimeError):
             verify([sample(100, 1)] * 3, [sample(0, 0)] * 3, "B", 100)
+
+    def test_duplex_rejects_late_failure_or_post_on_an_existing_connection(self):
+        verify = runpy.run_path(str(Path(__file__).with_name("run-activity-comparison.py")))["validate"]
+
+        def sample(n, pages):
+            return {"slimfaas_activity_keys": 100 * n, "slimfaas_activity_read_barrier_count": n,
+                    "slimfaas_activity_duplex_pages": pages, "slimfaas_activity_duplex_streams": int(pages > 0),
+                    "slimfaas_activity_duplex_failures": 0, "slimfaas_activity_post_fallbacks": 0}
+
+        before = [sample(5, 0), sample(5, 9), sample(5, 12)]
+        after = [sample(6, 0), sample(6, 10), sample(6, 22)]
+        for counter in ("slimfaas_activity_duplex_failures", "slimfaas_activity_post_fallbacks"):
+            with self.subTest(counter=counter), self.assertRaises(RuntimeError):
+                verify(before, [after[0], after[1] | {counter: 1}, after[2]], "C", 100)
+
+    def test_scrape_retries_a_split_observation_but_rejects_persistent_mismatch(self):
+        controller = runpy.run_path(str(Path(__file__).with_name("run-activity-comparison.py")))
+
+        def sample(keys):
+            return 200, {}, f"slimfaas_activity_keys {keys}\nslimfaas_activity_read_barrier_count 10\n".encode()
+
+        with tempfile.TemporaryDirectory() as output:
+            target = Path(output) / "before.prom"
+            with patch.dict(controller["CHAOS"], request=Mock(side_effect=[sample(900), sample(1000)])):
+                controller["scrape"](30121, target, "B", 100)
+                self.assertEqual(target.read_bytes(), sample(1000)[2])
+            with patch.dict(controller["CHAOS"], request=Mock(return_value=sample(900))):
+                with self.assertRaises(RuntimeError):
+                    controller["scrape"](30121, target.with_name("after.prom"), "B", 100)
 
     def test_driver_bounds_are_checked_before_starting_the_cluster(self):
         for name, maximum in [("messages", 50000), ("concurrency", 1024), ("timeout", 7200)]:

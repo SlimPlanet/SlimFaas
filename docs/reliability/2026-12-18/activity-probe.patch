@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..d869b4c
 --- /dev/null
 +++ b/src/SlimFaas/Admission/ActivityProbe.cs
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,135 @@
 +using System.Buffers.Binary;
 +using System.Net;
 +using System.Text.Json;
@@ -94,7 +94,13 @@ index 0000000..d869b4c
 +
 +    internal async Task<byte[]> ExchangeAsync(HttpClient client, AdmissionPeerRoute route, Uri endpoint, byte[] body, CancellationToken token)
 +    {
-+        if (Environment.TickCount64 < _retry) return await route.PostAsync(client, endpoint, body, token);
++        ActivityTelemetry.Failures.Add(0);
++        ActivityTelemetry.Fallbacks.Add(0);
++        if (Environment.TickCount64 < _retry)
++        {
++            ActivityTelemetry.Fallbacks.Add(1);
++            return await route.PostAsync(client, endpoint, body, token);
++        }
 +        try
 +        {
 +            if (_endpoint != endpoint)
@@ -118,6 +124,7 @@ index 0000000..d869b4c
 +        }
 +        catch
 +        {
++            ActivityTelemetry.Failures.Add(1);
 +            _retry = Environment.TickCount64 + 2000;
 +            Dispose();
 +            throw;
@@ -265,10 +272,12 @@ diff --git a/src/SlimFaas/HistoryHttpDatabaseService.cs b/src/SlimFaas/HistoryHt
 index 1c3b7e9..ff3e71a 100644
 --- a/src/SlimFaas/HistoryHttpDatabaseService.cs
 +++ b/src/SlimFaas/HistoryHttpDatabaseService.cs
-@@ -9,6 +9,8 @@ internal static class ActivityTelemetry
+@@ -9,6 +9,10 @@ internal static class ActivityTelemetry
      private static readonly Meter Meter = new(Name);
      internal static readonly Histogram<double> Barrier = Meter.CreateHistogram<double>("read_barrier", "ms");
      internal static readonly Counter<long> Keys = Meter.CreateCounter<long>("keys");
++    internal static readonly Counter<long> Failures = Meter.CreateCounter<long>("duplex_failures");
++    internal static readonly Counter<long> Fallbacks = Meter.CreateCounter<long>("post_fallbacks");
 +    internal static readonly Counter<long> Frames = Meter.CreateCounter<long>("duplex_pages");
 +    internal static readonly Counter<long> Streams = Meter.CreateCounter<long>("duplex_streams");
      internal static readonly Counter<long> Writes = Meter.CreateCounter<long>("checkpoints");

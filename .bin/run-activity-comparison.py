@@ -41,6 +41,26 @@ def counters(data):
             for key, value in [line.rsplit(" ", 1)] if "{" not in key}
 
 
+def scrape(port, target, variant, functions):
+    # The barrier and key updates can straddle a Prometheus scrape. Retry
+    # only a single split observation, retaining the original for diagnosis.
+    size = 1 if variant == "A" else functions
+    for attempt in range(5):
+        status, _, data = CHAOS["request"](port, "/metrics")
+        if status != 200:
+            raise RuntimeError(f"Missing metrics on {port}")
+        values = counters(data)
+        difference = values["slimfaas_activity_keys"] - size * values["slimfaas_activity_read_barrier_count"]
+        if difference == 0:
+            target.write_bytes(data)
+            return
+        target.with_suffix(f".split-{attempt}.prom").write_bytes(data)
+        if abs(difference) != size:
+            break
+        time.sleep(0.025)
+    raise RuntimeError(f"Unpaired activity counters on {port}, difference {difference}")
+
+
 def validate(before, after, variant, functions):
     if len(before) != len(PORTS) or len(after) != len(PORTS):
         raise RuntimeError("Activity comparison requires all three gateways")
@@ -52,8 +72,11 @@ def validate(before, after, variant, functions):
             raise RuntimeError(f"Unexpected activity measurements: {keys} keys and {barriers} barriers")
         if end.get("slimfaas_activity_duplex_pages", 0) > start.get("slimfaas_activity_duplex_pages", 0):
             followers += 1
-            if end.get("slimfaas_activity_duplex_streams", 0) != start.get("slimfaas_activity_duplex_streams", 0):
-                raise RuntimeError("The follower reconnected during the measurement")
+            for counter in ("slimfaas_activity_duplex_failures", "slimfaas_activity_post_fallbacks"):
+                if counter not in start or end.get(counter) != start[counter]:
+                    raise RuntimeError(f"Missing or changed {counter} during the measurement")
+        if end.get("slimfaas_activity_duplex_streams", 0) != start.get("slimfaas_activity_duplex_streams", 0):
+            raise RuntimeError("The follower reconnected during the measurement")
     if followers != (2 if variant in "CD" else 0):
         raise RuntimeError(f"Unexpected number of duplex followers: {followers}")
 
@@ -108,10 +131,7 @@ def execute(args, run, variant, functions, repetition):
             for phase in ("idle", "before", "after"):
                 check(phase)
                 for port in PORTS:
-                    status, _, data = CHAOS["request"](port, "/metrics")
-                    if status != 200:
-                        raise RuntimeError(f"Missing metrics on {port}")
-                    (run / f"{phase}-{port}.prom").write_bytes(data)
+                    scrape(port, run / f"{phase}-{port}.prom", variant, functions)
                 if phase == "idle":
                     time.sleep(5)
                 if phase != "before":
