@@ -501,12 +501,25 @@ public static partial class LocalManifestLoader
             using (var loopback = new TcpListener(IPAddress.Loopback, port))
                 loopback.Start();
 
-            // On macOS a loopback bind can succeed alongside a wildcard listener.
-            // Match Kestrel's ListenAnyIP for node ports as well.
-            if (checkAllInterfaces)
+            if (!checkAllInterfaces)
+                return true;
+
+            // A dual-mode bind can miss an IPv4-only listener on macOS or an
+            // IPv6-only listener on Windows. Release each probe before the next.
+            using (var ipv4 = new TcpListener(IPAddress.Any, port))
+                ipv4.Start();
+
+            if (Socket.OSSupportsIPv6)
             {
-                using var listener = TcpListener.Create(port);
-                listener.Start();
+                using (var ipv6 = new TcpListener(IPAddress.IPv6Any, port))
+                {
+                    ipv6.Server.DualMode = false;
+                    ipv6.Start();
+                }
+
+                // Also match Kestrel's ListenAnyIP for node ports.
+                using var dualMode = TcpListener.Create(port);
+                dualMode.Start();
             }
             return true;
         }
