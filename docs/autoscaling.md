@@ -59,6 +59,14 @@ The preview reports `MissingGateway` for incomplete local coverage. Only
 live reductions trigger the final check of other gateways for active HTTP
 calls, so a preview can recommend a reduction that the leader then holds.
 
+All proposed reductions in a pass share the same peer check. After waiting,
+the leader checks the current workload, idle minimum, dependencies, admission
+reports, durable stream demand and metric validity again. A missing target,
+a replaced or expired metric sample, or a different recommendation defers
+the affected reduction. This second calculation uses the preview policy
+without spending a second scaling budget. Increases can start before the
+peer replies arrive.
+
 When the Prometheus-based AutoScaler is enabled for a function (`SlimFaas/Scale` has at least one trigger), **scale-to-zero is allowed only if both systems agree**: the HTTP/schedule logic must decide that the function can go down to `MinIdleReplicas = 0`, *and* the metrics-based AutoScaler must also compute a desired replica count of `0`. If metrics still indicate that capacity is needed (`desired > 0`), SlimFaas keeps at least one replica running even if HTTP activity is idle. An empty `Triggers` list disables this metric veto.
 
 Both systems are orchestrated by:

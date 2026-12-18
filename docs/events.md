@@ -40,6 +40,12 @@ metadata:
 
 HTTP publication does not wake sleeping replicas or queue events durably. Wake subscribers and wait for readiness before publishing. A configured subscriber with no ready replicas can still lead to a `204` response, while no allowed subscription returns `404`. Per-target failures are logged, so `204` is not an acknowledgment from every replica.
 
+Each HTTP delivery counts as activity for its subscriber while SlimFaas
+awaits the send, even if the publisher disconnects. The idle interval
+starts again when that delivery finishes or fails. For an HTTP subscriber
+that sends response headers early, work continuing after the send returns
+is outside this protection.
+
 Connected WebSocket subscribers receive events through their registered clients.
 An ingress node discovers all owners in the Raft-backed directory and performs
 bounded owner-group fan-out, delivering once to each selected connection without

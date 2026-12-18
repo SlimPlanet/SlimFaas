@@ -5,6 +5,10 @@ grouped read already present in #614. This follow-up compares the reviewed
 commit `836f9975` with the production fix `032b6ffd`. The [original comparison](function-activity.md)
 measures a different change, from per-key reads to grouped reads.
 
+The [second review](activity-second-review.md) tests later changes,
+including repeated reductions during streaming. The results below describe
+the earlier commits only.
+
 ## What failed
 
 | Review | Reproduction on the reviewed code | Change |

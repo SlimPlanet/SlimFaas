@@ -16,6 +16,15 @@ For C and D, rebuild the experimental binary with the updated patch to
 record failed exchanges and POST fallbacks. See the [review results and
 validation limits](reliability/2026-12-18/activity-review.md).
 
+To exercise the activity check during streaming, run the controller with
+`--sequence B --functions 100 --messages 1200 --cycle-idle`. Two idle
+functions each wake twice alongside the warm worker. The run requires
+successful wake responses, observed readiness and return to zero, and an
+increase in peer checks. Omit `--cycle-idle` for the warm control.
+`--driver-image` runs the Linux driver in a trusted, locally available
+Podman image with a two-CPU limit. See the [paired measurements and
+reproduction steps](reliability/2026-12-18/activity-second-review.md).
+
 For a paced mix, add `--requests-per-second 80 --stream-delay-ms 3000` to the
 [admission driver](#per-pod-admission). The rate schedules starts relative to
 the beginning of each phase. Concurrency still bounds outstanding requests, so

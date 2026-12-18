@@ -303,17 +303,29 @@ An active local call prevents reduction even when its checkpoint is late.
 For a pass proposing at least one reduction, the leader also checks each
 other serving gateway once via the private scaling client. The read-only
 `GET /internal/scaling/activity` response lists functions with active calls
-or calls that finished since the start of the last completed checkpoint
-pass. This protects a stream whose gateway lost Raft connectivity while
-its HTTP connections stayed open. No call bodies or per-event reports are
-sent. All reductions share a single one-second deadline for this check.
+or activity newer than that gateway's locally applied checkpoint for the
+same function. A successful pass for another function cannot clear it.
+The leader also reads its locally applied ticks after the replies. A
+completed call can therefore veto a reduction for the full idle interval
+even if the periodic view predates the commit. This local read never
+authorizes scaling without the regular read barrier. No call bodies or
+per-event reports are sent. All reductions share a single one-second
+deadline for this check.
 
 Keep application peer access available on the configured private listener.
-An unreachable or older gateway without the endpoint holds reductions
-until contact resumes, the upgrade completes or discovery removes that
-gateway. An unready or draining pod may still be serving a stream. The
-leader rechecks activity and view validity before dispatch. A check cannot
-revoke an already submitted replica write. See the
+The client negotiates HTTP/1.1 or HTTP/2, including cleartext HTTP/2 (h2c).
+For port discovery, it excludes the Raft listener and respects an explicit
+private port. In a multi-container pod, declare the Raft port on the
+SlimFaas container so its startup status can be identified by name.
+Unready, draining and unknown-status gateways can still be serving streams.
+An unreachable gateway or an older version without the endpoint holds
+reductions until contact resumes, the upgrade completes or discovery removes
+the gateway. Older leaders still apply their own scaling rules during a rollout.
+
+The leader rechecks demand and view validity before dispatch. A remote
+call starting after its gateway replied can still race the decision until
+new evidence reaches the leader. A check cannot revoke a submitted replica
+write. See the
 [activity counters](opentelemetry.md#function-activity).
 
 ### Coordinating HTTP capacity
