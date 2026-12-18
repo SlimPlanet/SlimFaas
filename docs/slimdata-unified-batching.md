@@ -47,10 +47,46 @@ shorten the coalescing window, but it never overtakes normal operations already
 in front of it: the complete FIFO prefix is flushed together. Durability,
 producer sequencing, and the Raft format are unchanged.
 
-Within a committed producer batch, adjacent queue pushes are applied with one
-builder per queue key. Grouped callbacks index the queue once and rebuild it at
-most once, avoiding repeated full-queue and payload scans without changing the
-serialized command, deduplication, or FIFO semantics.
+### Queue state and ownership
+
+The HTTP worker submits up to 128 consecutive completions for one function
+before awaiting persistence. They use the existing adaptive FIFO and leader
+coordinator. Inside one committed producer request, SlimData reads a budget
+once for a consecutive run of completions or a run of synchronous
+claims, releases and uncertain outcomes in Strict. It applies the original order, timestamp,
+proof and result of each command, then publishes one immutable state view.
+A different queue, producer, configuration, dequeue or operation family ends
+the run. Producer replay still returns the individual cached results.
+
+SlimData keeps limits, pod policies and synchronous grants in a compact header. Two immutable per-function tables hold the callback contract by queue ID and the outstanding strict HTTP exchange by transaction proof. Completing a batch updates the header and the affected rows in one staged state. Queue sweeps prune only the attempts that transition.
+
+Snapshots preserve the header and both tables together, including active and uncertain claims. Upgrade all gateways before enabling admission. The unmerged preview used a different command and snapshot format. Do not mix preview and final gateways or reuse preview admission state.
+
+The queue indexes protected returns by deadline and element ID. With DLQ capture disabled, sweeps use a separate set of unprotected deadlines across producer batches. A filtered 202 or late transport settlement immediately restores the deadline to that set. Quarantine pages seek past the last deadline and ID. The gauge uses the index count without computing delivery proofs. Running capacity uses the rank of the last elapsed deadline across the queue and per target, including ties. An index of queue positions by transaction returns the selected batch in FIFO order. Snapshot restore rebuilds these indexes from existing queue attempts and admission contracts.
+
+Each queue has a persistent ordered map of FIFO positions, an ID index,
+ordered ready positions, retry and timeout deadlines, current transaction
+counts and active reservations by pod. A callback changes the touched item
+and the paths to it. A snapshot retains the previous versions. Snapshot
+files keep their original sequence of elements and attempts. Restore
+reconstructs the indexes in that order. FIFO positions never cross the wire.
+
+At fixed concurrency and bounded retry history, draining successful work
+takes O(N log N) tree updates. A pop also visits expired attempts, due
+retries and active reservations. A backwards clock may require checking
+promoted retries again. Header encoding scales with pods and synchronous grants.
+Capacity reads also inspect outstanding strict transports. Snapshot export
+and administrative listing enumerate payloads. DLQ retention sorts the
+retained dead letters. Stream occupancy is grouped by function and target
+for the lifetime of the immutable active delivery table. A large failing
+backlog with unbounded retention has a different cost from a successful drain.
+
+Strict commits one claim per dispatch and retains no spare capacity.
+A partition prevents new claims until a leader can commit them.
+A restarted gateway receives a new owner ID. A late response can settle its own claim but cannot acknowledge
+a newer attempt or delete its offloaded body. An uncertain exchange stays
+charged until a confirmed response or retirement of the pod incarnation.
+A lease timeout or a change of leader alone never proves completion.
 
 Dequeue responses reuse a queue payload's backing array when its
 `ReadOnlyMemory<byte>` covers the complete buffer. Raft replicas therefore do

@@ -17,6 +17,7 @@ if (builder.Configuration.GetValue<int?>("Fibonacci:H2cPort") is int h2cPort)
 }
 
 IServiceCollection serviceCollection = builder.Services;
+string functionName = builder.Configuration["SlimFaas:FunctionName"] ?? "fibonacci1";
 string slimFaasBaseUrl = (
     builder.Configuration["SlimFaas:BaseUrl"] ??
     "http://slimfaas.slimfaas-demo.svc.cluster.local:5000").TrimEnd('/');
@@ -57,6 +58,7 @@ serviceCollection.Configure<JsonOptions>(options =>
 
 WebApplication app = builder.Build();
 app.MapTourEndpoints(slimFaasBaseUrl);
+app.MapAdmissionTour();
 app.MapAgentTour(builder.Configuration["AgentTourRole"]);
 app.UseCors(builder => builder
     .AllowAnyOrigin()
@@ -211,17 +213,20 @@ app.MapGet("/error", async () =>
 });
 
 
-app.MapPost("/compute", async ([FromServices] RequestCounter counter, [FromBody] JsonElement body) =>
+var receipts = ComputeJournal.Open(builder.Configuration["Fibonacci:ReceiptDirectory"], functionName);
+app.MapPost("/compute", async (HttpContext context, [FromServices] RequestCounter counter, [FromBody] JsonElement body) =>
 {
     counter.Begin();
     try
     {
+        receipts?.Record(context, body, "started");
         Console.WriteLine("[fib] body: " + body.GetRawText());
         Console.WriteLine($"InProgress: {counter.InProgress}");
         Console.WriteLine($"State: {counter.State}");
         Console.WriteLine($"Completed: {counter.Completed}");
         Console.WriteLine($"Total: {counter.Completed+counter.InProgress}");
         await Task.Delay(100);
+        receipts?.Record(context, body, "completed");
 
         return Results.Ok(new
         {
@@ -282,6 +287,7 @@ app.MapPost("/computeWithCallback", async (
         Console.WriteLine($"Completed: {counter.Completed}");
         Console.WriteLine($"Total: {counter.Completed + counter.InProgress}");
 
+        string producerToken = ctx.Request.Headers["SlimFaas-Producer-Token"].ToString();
         // 2) Lancer ton travail asynchrone (ex: appel interne) en arrière-plan
         _ = Task.Run(async () =>
         {
@@ -295,11 +301,12 @@ app.MapPost("/computeWithCallback", async (
 
             using var req = new HttpRequestMessage(
                 HttpMethod.Post,
-                $"{slimFaasBaseUrl}/async-function-callback/fibonacci1/{elementId}/{status}")
+                $"{slimFaasBaseUrl}/async-function-callback/{functionName}/{elementId}/{status}")
             {
                 Content = JsonContent.Create(new { })
             };
-            await client.SendAsync(req);
+            if (producerToken.Length > 0) req.Headers.Add("SlimFaas-Producer-Token", producerToken);
+            using var response = await client.SendAsync(req);
 
         });
         var statusUrl = $"/operations/{elementId}/status";

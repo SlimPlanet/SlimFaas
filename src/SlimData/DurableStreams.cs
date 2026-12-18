@@ -252,47 +252,56 @@ public static partial class DurableStreamStore
         return true;
     }
 
-    public static int Running(SlimDataPayload payload, string function, string? replica = null) =>
-        Hash(payload, ActiveAttemptKey).Values.Select(Decode<DurableStreamDelivery>)
-            .Count(item => item is not null && item.Function == function &&
-                item.State is "Running" or "WaitingForCallback" && (replica is null || item.Replica == replica));
-
-    public static IReadOnlyDictionary<string, int> RunningByReplica(SlimDataPayload payload, string function)
+    // A snapshot can serve every queue in a worker pass. Keep one derived
+    // index for its immutable active table, with exactly the table's lifetime.
+    private sealed class StreamOccupancy
     {
-        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var bytes in Hash(payload, ActiveAttemptKey).Values)
-        {
-            var delivery = Decode<DurableStreamDelivery>(bytes);
-            if (delivery is not null && delivery.Replica is not null && delivery.Function == function && delivery.State is "Running" or "WaitingForCallback")
-                counts[delivery.Replica] = counts.GetValueOrDefault(delivery.Replica) + 1;
-        }
-        return counts;
+        internal int Total;
+        internal readonly Dictionary<string, int> Replicas = new(StringComparer.Ordinal);
     }
 
-    private static (int Total, int Replica) ReservationRunning(SlimDataPayload payload, string function, string replica, long now)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        ImmutableDictionary<string, ReadOnlyMemory<byte>>, Dictionary<string, StreamOccupancy>> Occupancy = new();
+
+    public static int Running(SlimDataPayload payload, string function, string? replica = null)
     {
-        int total = 0, perReplica = 0;
-        foreach (var bytes in Hash(payload, ActiveAttemptKey).Values)
+        var counts = CountRunning(payload, function, out int total);
+        return replica is null ? total : counts.GetValueOrDefault(replica);
+    }
+
+    public static IReadOnlyDictionary<string, int> RunningByReplica(SlimDataPayload payload, string function) =>
+        CountRunning(payload, function, out _);
+
+    internal static IReadOnlyDictionary<string, int> CountRunning(SlimDataPayload payload, string function, out int total)
+    {
+        var active = Hash(payload, ActiveAttemptKey);
+        total = 0;
+        if (!active.IsEmpty && Occupancy.GetValue(active, static table =>
         {
-            var delivery = Decode<DurableStreamDelivery>(bytes);
-            if (delivery is null || delivery.Function != function || delivery.State is not ("Running" or "WaitingForCallback"))
-                continue;
-            total++;
-            if (delivery.Replica == replica) perReplica++;
-        }
-        if (payload.Queues.TryGetValue("Queue:" + function, out var queue))
-        {
-            foreach (var item in queue)
+            var index = new Dictionary<string, StreamOccupancy>(StringComparer.Ordinal);
+            foreach (var bytes in table.Values)
             {
-                if (item.RetryQueueElements.Length == 0) continue;
-                var last = item.RetryQueueElements[^1];
-                if (last.EndTimeStamp != 0 || last.StartTimeStamp + item.HttpTimeoutSeconds * TimeSpan.TicksPerSecond <= now)
-                    continue;
-                total++;
-                if (last.ReservedIp == replica) perReplica++;
+                var item = Decode<DurableStreamDelivery>(bytes);
+                if (item?.State is not ("Running" or "WaitingForCallback")) continue;
+                if (!index.TryGetValue(item.Function, out var group)) index[item.Function] = group = new();
+                group.Total++;
+                if (item.Replica is { } replica)
+                    group.Replicas[replica] = group.Replicas.GetValueOrDefault(replica) + 1;
             }
+            return index;
+        }).TryGetValue(function, out var running))
+        {
+            total = running.Total;
+            return running.Replicas;
         }
-        return (total, perReplica);
+        return ImmutableDictionary<string, int>.Empty;
+    }
+
+    internal static (int Total, int Replica) ReservationRunning(SlimDataPayload payload, string function, string replica, long now)
+    {
+        var counts = CountRunning(payload, function, out int total);
+        var queue = payload.Queue("Queue:" + function);
+        return (total + queue.Running(now), counts.GetValueOrDefault(replica) + queue.Running(now, replica));
     }
 
     public static (int Available, int PerReplica)? QueueCapacity(SlimDataPayload payload, string function, long now)
@@ -337,7 +346,7 @@ public static partial class DurableStreamStore
         Validate(mutation);
         // All indexes, lease changes and the shared ACK become visible in one snapshot.
         var snapshot = state.Capture();
-        var staged = new SlimDataState(snapshot.Hashsets, snapshot.KeyValues, snapshot.Queues);
+        var staged = state.Fork();
         var result = ApplyCore(mutation, staged);
         var updated = staged.Capture();
         if (updated.Hashsets != snapshot.Hashsets || updated.KeyValues != snapshot.KeyValues)
@@ -637,10 +646,5 @@ public static partial class DurableStreamStore
     }
 
     private static int QueueRunning(SlimDataPayload payload, string function, long now, string? replica = null) =>
-        payload.Queues.TryGetValue("Queue:" + function, out var queue)
-            ? queue.Count(item => item.RetryQueueElements.Length > 0 &&
-                item.RetryQueueElements[^1].EndTimeStamp == 0 &&
-                item.RetryQueueElements[^1].StartTimeStamp + item.HttpTimeoutSeconds * TimeSpan.TicksPerSecond > now &&
-                (replica is null || item.RetryQueueElements[^1].ReservedIp == replica))
-            : 0;
+        payload.Queue("Queue:" + function).Running(now, replica);
 }

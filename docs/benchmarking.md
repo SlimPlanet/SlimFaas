@@ -4,6 +4,197 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+## Queue drain replay
+
+See the [16 December 2026 measurements](reliability/2026-12-16/admission-review.md)
+for individual runs, resource counters, deadlines and limits on interpretation.
+
+Build the same probe against each archived revision in a fresh directory.
+Run the commands below from the repository root. The script instruments only
+the archive. Use the .NET 11 SDK selected by `global.json`.
+
+```bash
+python3 .bin/build-queue-drain-probe.py HEAD artifacts/probe-candidate
+driver=artifacts/probe-candidate/probe/bin/Release/net11.0/SlimFaas.Benchmarks.dll
+for n in 1000 5000 10000 50000
+do
+  dotnet "$driver" --mode Strict --messages "$n" --concurrency 32
+  dotnet "$driver" --mode Strict --messages "$n" --concurrency 32 --dlq true --deferred true
+done
+```
+
+The standalone probe accepts options directly. The regular benchmarks executable accepts the same
+options after `queue-drain`, without instrumentation. Use `--mode Default`
+on sources predating admission. Default replay sends immediate acknowledgements and rejects `--deferred true`, including when DLQ is enabled. Use Strict to replay a 202 followed by a callback. Seed and warm-up are excluded. The timeout
+defaults to 60 seconds. A partial drain exits with code 2 and is inconclusive.
+
+A replay exercises one state machine with a real encoded producer batch,
+including cached reply generation. The ledger checks FIFO, ID, attempt and
+body identity. `elementReads` counts accesses to attempt arrays, including
+repeat visits. `copies` counts queue element constructions during drain.
+Cycle latency includes pop and settlement. Neither simulated batches nor
+single-replica latency measure Raft network traffic. Use the three-node
+scenario below to evaluate coordination.
+
+## Three-node HTTP queue drain
+
+Publish the runtime and build the Release benchmarks driver. Use a fresh
+output directory for every role. The controller needs ports 30120–30123,
+3362–3364 and 6100–6199 on loopback. Keep at least 20 GiB free.
+
+```bash
+python3 .bin/run-admission-backlog.py --runtime artifacts/native/SlimFaas \
+  --mode Strict --messages 1000 --concurrency 32 --output artifacts/backlog/strict
+python3 .bin/run-admission-backlog.py --runtime artifacts/native/SlimFaas \
+  --mode Strict --messages 1000 --concurrency 32 --dlq --deferred --offload \
+  --output artifacts/backlog/deferred
+```
+
+Pass a published `SlimFaas.dll` for managed runs. Keep these separate from
+Native AOT results. The controller starts three persistent nodes and an
+independent HTTP receiver. It holds deliveries until every node reports the
+accepted backlog. If that check times out, the driver keeps the gate closed and records the sample errors and `SeedError` in `feature-results.json`. An acceptance error such as a missing element ID makes the report `FAIL`. A barrier timeout alone leaves it `INCONCLUSIVE`. The fixture records starts and completions in an fsynced
+journal with the request ID, element ID, body length and SHA-256. A deferred
+receipt requires a successful callback. Offload uses a 2 KiB body and 1 KiB
+threshold. An ordinary message carries 128 bytes.
+
+`DrainSeconds` begins at release and includes receipt reconciliation and
+the wait for zero items on all three nodes. Diagnostics refresh every five
+seconds. For subinterval detail inspect the receipt timestamps separately.
+`BeforeDrain` and `AfterDrain` contain cluster sums. Divide the WAL delta
+by three only with three uninterrupted replicas and no snapshot reset.
+The controller raises the snapshot thresholds to one million entries and
+1 GiB for these bounded tests. Inspect the per-node resource boundaries,
+counter resets, failures and journal before interpreting throughput.
+
+## Per-pod admission
+
+See the [streaming and Strict validation](reliability/2026-12-17/admission-streaming.md)
+for first-byte distributions, sustained mixed traffic and the comparison with the
+previous Strict implementation. The [earlier Native AOT comparison](reliability/2026-12-17/admission-final.md)
+records the [peak memory regression](https://github.com/SlimPlanet/SlimFaas/issues/615),
+adaptive scrape measurements and the original evaluation at 16 to 256 clients.
+
+Start the [standard local demo](get-started-local.md) with its built-in [admission scenario](guided-tour.md#share-seven-worker-slots) on `fibonacci2`. Warm each gateway with a call to `/function/fibonacci2/hello/admission`. Run each scenario separately from the repository root. Build the Release driver before measuring.
+
+```bash
+dotnet build benchmarks/SlimFaas.Benchmarks -c Release
+driver=benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0/SlimFaas.Benchmarks.dll
+dotnet "$driver" admission --scenario warm --concurrency 16 --messages 3000 --output artifacts/admission/warm
+dotnet "$driver" admission --scenario sse --concurrency 16 --warmup-messages 2000 --messages 18000 --output artifacts/admission/sse
+dotnet "$driver" admission --scenario chat --concurrency 16 --warmup-messages 2000 --messages 18000 --output artifacts/admission/chat
+dotnet "$driver" admission --scenario mixed --concurrency 16 --messages 240 --output artifacts/admission/mixed
+dotnet "$driver" report --campaign artifacts/admission --output artifacts/admission/export.md
+```
+
+Use `warm` for HTTP, `sse` for generic GET events and `chat` for a streaming chat POST. The demo flushes the first event before a 50 ms delay. Samples record elapsed time to headers in `HeadersMs` and to the first actual body read in `FirstByte`. A 202 can have headers and no body. In the mixed summary the first-byte percentile covers both streaming routes. The raw samples keep every route separate.
+
+For a direct control, add `--direct-url http://127.0.0.1:6100` with the worker's actual address to a single-route run. Keep the gateways up for the same monitoring traffic. Their counters do not measure worker CPU or memory. Compare gateway and direct timings under the same concurrency. The difference includes transport and scheduling. A direct run cannot exercise the durable queue.
+
+The driver rotates requests across ports 30021–30023. Override them with `--node-urls` (comma-separated). The mixed workload sends equal numbers of ordinary HTTP requests, SSE feeds, streaming chat POSTs and durable HTTP enqueues. Each `admission.json` retains per-request latency, status and time to first byte, wait histogram bounds, sample age and bytes, and per-node resource boundaries. Throughput counts successful client responses including accepted enqueues. Resource collection includes the queue drain. The offline report leaves delivery integrity inconclusive without independent receipts. After timing the first bytes, the client checks the final SSE event (`data: done`) and chat event (`data: [DONE]`). A clean but premature end fails the run.
+
+For sustained admission comparisons, `--warmup-messages 1600` sends the same workload through the same client before starting the monitor. The driver drains mixed warm-up work and rejects failed warm-up requests. Receiver rows for that phase have a separate `-warmup-` ID prefix. Keep the warm-up plus measurement and drain within the five-minute driver deadline. Use `--distribution balanced` (the default) for round-robin traffic or `--distribution skewed` for three gateways. Each complete group of 40 mixed requests sends eight of each route to the first node and one to each of the others. All three remain in the resource measurements.
+
+Each sample records the zero-based gateway index, the start offset in milliseconds and the time until response headers. `FirstByte` measures the first body byte and is absent on empty 202 responses. Use `HeadersMs` for those submissions. Use `StartedUtc` and `StartedMs` to align outliers with independent profiles.
+
+The JSON, CSV and Markdown campaign exports distinguish response p95 and p99 from time to first byte (TTFB p99) and the upper bounds of the admission wait histogram (p95 and p99). Each value is in milliseconds. Older runs without these measurements show missing values.
+
+Use a fresh output directory for each run. The admission driver checks for an existing `admission.json` before sending traffic and refuses to overwrite a result published by another process.
+
+For repeated admission runs, pass `--repetition 1 --build <commit> --mode Strict` and increment the repetition for each new output directory. Set `arguments.repetitions` in the parent `parameters.json`. The report checks for gaps and duplicates separately for each build, mode, scenario and concurrency. The backlog launcher writes `status.json` with `passed=false` before starting the cluster. Only a successful exit and verified receiver evidence change it to true. An interrupted sibling keeps an otherwise complete campaign inconclusive.
+
+For a per-message check of the mixed workload, set
+`Fibonacci__ReceiptDirectory` in the `fibonacci2` worker environment to
+a fresh absolute directory on the same host. Pass that path to the driver.
+The sample writes one journal per process only when this option is enabled.
+Only benchmark calls bearing an `X-Chaos-Id` are recorded.
+
+```bash
+dotnet "$driver" admission --scenario mixed --concurrency 16 --messages 240 \
+  --receipts "$PWD/artifacts/admission/receipts" --output artifacts/admission/verified
+```
+
+The driver compares starts and completions against each successful 202,
+the element ID returned on enqueue and the expected payload length and
+SHA-256. Missing, duplicate or corrupt deliveries fail the run. Use the same
+worker, receipt setting and driver on both sides of a comparison. The
+journal adds two synchronous file flushes per queued execution.
+
+Use the regular driver for the isolated grant and peer transport probes.
+
+```bash
+dotnet "$driver" queue-drain --mode Strict --messages 10000 --concurrency 32 --grants true
+for mode in poll h2 duplex duplex h2 poll
+do
+  dotnet "$driver" peer-probe --mode "$mode" --rounds 24 --speedup 10
+done
+for samples in 5000 10000
+do
+  dotnet "$driver" peer-probe --samples "$samples" --rounds 8
+done
+for expired in 1000 2000
+do
+  dotnet "$driver" peer-probe --expired "$expired" --rounds 8
+  dotnet "$driver" peer-probe --siblings "$expired" --rounds 8
+done
+for pods in 100 200
+do
+  dotnet "$driver" peer-probe --blocked-pods "$pods" --rounds 10
+  dotnet "$driver" peer-probe --leader-pods "$pods" --rounds 64
+  for workers in 1 8
+  do
+    dotnet "$driver" peer-probe --saturated "$pods" --workers "$workers" --rounds 64
+  done
+done
+```
+
+The expiration probe checks a full pass over 1,000 or 2,000 expired last attempts with outstanding strict returns. It compares a linear slot search per item with looking up committed return contracts directly and resuming in pages of 32. Both paths must protect every attempt. Each block reports slot inspections, indexed lookups, pages, elapsed microseconds and allocated bytes per full scan. The fixture and serialized state setup are outside the timed block.
+
+The blocked-pod probe polls 100 or 200 pods from 128 Local waiters for ten rounds. Each pod has a fresh sample with a closed rule. It reports allocations after discovery and warm-up, along with time per waiter poll. The additional queue rows compare the old scan order and the current eligibility check for 100 filtered queues with 2,000 unrelated active Stream deliveries. The control explicitly decodes those deliveries before checking the rules. Both passes use the same frozen inputs. These are selection probes and do not send HTTP requests.
+
+The sibling probe applies an ordered run of 1,000 or 2,000 strict HTTP successes with an equal number of protected timeouts on a queue with a disabled DLQ policy. It compares one contiguous run with groups of at most 128. It sums visits, elapsed time and allocations over the complete drain and requires zero visits to unchanged protected deadlines in both layouts. It times the interpreter including budget decode, mutation and publication. The `contractsDecoded` count covers individual contract and transport lookups. The `bytesRewritten` count covers newly encoded header and row values, excluding dictionary keys, queue entries and Raft framing. After each run it verifies the individual replies, queue, remaining slots and pending contracts. The fixture, command encoding, verification, replication and network are outside the measurement.
+
+The same command reports a separate `reservations` row for each quarantine size. It submits 32 filtered proposals to one pod with one available slot. The first must reserve the ready item and the other 31 must be refused. A control scan verifies the expiry counter against every quarantined item before timing. Each measured round includes budget decoding and the accepted commit. It must visit zero expired items. The reservation fixture retains callback contracts without active strict transports.
+
+The leader probe runs the budget read and configuration comparison for 100 and 200 pods with ten slots per pod. It compares fresh decoding, repeated reads of a shared view and alternating committed values with different owners at the same policy revision. Every pass checks the owner and requires zero configuration proposals. The output includes allocations and elapsed microseconds per pass.
+
+The saturated follower probe holds ten claims per pod on peers. All selections must reject before consensus. It runs the original per-pod lookup (`legacy`), a fresh decode per selection (`decode`) and repeated polls of the same committed value (`shared`). A single-reader control (`changed`) alternates two slot owners at the same policy revision and checks each decoded owner. After warmup, the blocks run in forward and reverse order. One and eight callers report p50 and p99 microseconds including contention and allocated bytes per selection.
+
+The grant probe checks commits and requires zero outstanding claims after release.
+The transport probe runs two reporters and a Kestrel endpoint on loopback.
+It compares pooled HTTP/1.1 POSTs, pooled h2c POSTs and one duplex h2c
+stream per reporter with the same deltas and adaptive delays. The example
+divides only those delays by ten. Each reporter measures connection setup
+through its first valid ACK separately. Warm percentiles exclude these
+first pages. The probe checks the server protocol and connection reuse.
+It reports `poolLifetime` as `infinite` to keep one connection per reporter
+even for long runs. Production keeps its two-minute pool lifetime.
+Wire bytes count Kestrel transport reads and writes including discovery,
+headers and framing. They exclude TCP/IP overhead. CPU and allocations
+cover both ends in the same process. The sample probe runs in memory and checks cursor progress and
+sample order while a second thread updates a separate pod once per page.
+It measures reader allocations inside the leader exchange, publication
+latency and sample age through receipt of each page. The first refresh
+warms the runtime. These probes leave the production Raft transport unchanged.
+
+For a fixed control, set all three `ScrapeMs` values to 250. Compare the same binary and workload against the adaptive intervals. To check the disabled path, remove the entire `SlimFaas/Admission` annotation from `fibonacci2` on both revisions.
+
+For real failover on a POSIX host with HTTP/2-capable curl, stop the tour and use fresh output directories. Pass a published Native AOT executable and the published sample to the fault test. It starts its own cluster and suspends the elected gateway while seven streams occupy the worker.
+
+```bash
+python3 .bin/test-admission-local.py --runtime artifacts/native/SlimFaas --worker artifacts/function/Fibonacci.dll --output artifacts/admission-faults
+```
+
+On a disposable Linux VM with root access, unshare, iproute2 and iptables,
+the following control drops only Raft traffic on loopback inside a new
+network namespace. It checks Strict for a 503 without a worker
+execution and successful HTTP and SSE after restoring connectivity.
+
+```bash
+bash .bin/run-local-network-chaos.sh --admission --runtime artifacts/native/SlimFaas \
+  --worker artifacts/function/Fibonacci.dll --output artifacts/admission-partition
+```
+
 ## CPU, RAM and throughput
 
 The application benchmarks already export these measurements. Unit tests check

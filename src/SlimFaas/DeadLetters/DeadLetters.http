@@ -1,6 +1,15 @@
 @baseUrl = http://127.0.0.1:30020
 @function = fibonacci1
 @messageId = replace-with-dlq-entry-id
+@elementId = replace-with-quarantined-element-id
+@version = replace-with-quarantine-version
+
+### Inspect unresolved delivery attempts, including functions with DLQ capture disabled
+GET {{baseUrl}}/data/dead-letters/{{function}}/quarantine?limit=100
+
+### Check backend receipts first. Replay only if CanReplay is true and repeating the operation is safe.
+POST {{baseUrl}}/data/dead-letters/{{function}}/quarantine/{{elementId}}/requeue
+If-Match: "{{version}}"
 
 ### Requires a trusted caller, or explicit Public DLQ visibility in a local demo.
 GET {{baseUrl}}/data/dead-letters?limit=100

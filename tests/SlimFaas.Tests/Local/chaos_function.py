@@ -15,6 +15,7 @@ from pathlib import Path
 import threading
 import time
 import uuid
+from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.parse import parse_qs, urlsplit
 
@@ -116,6 +117,13 @@ def handler(journal, repair):
                        "http_version": self.request_version,
                        "connection": f"{self.server.server_address}|{self.client_address}",
                        "pod_ip": os.environ.get("POD_IP")}
+            gate = os.environ.get("CHAOS_RELEASE_FILE")
+            if gate:
+                deadline = time.monotonic() + 300
+                while not Path(gate).exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Backlog release deadline exceeded")
+                    time.sleep(.025)
             journal.append(receipt)
             delay = float(query.get("delay", [os.environ.get("CHAOS_DELAY_SECONDS", "0")])[0])
             if delay:
@@ -123,6 +131,29 @@ def handler(journal, repair):
             fail = query.get("fail", ["0"])[0]
             failed = (fail == "always" and not repair.exists()) or (fail.isdigit() and attempt < int(fail))
             status = 422 if digest != expected else 500 if failed else int(query.get("status", ["200"])[0])
+            callback = os.environ.get("CHAOS_CALLBACK_URL")
+            if callback and status == 200:
+                self.respond(202, receipt)
+                self.wfile.flush()
+                token = self.headers.get("SlimFaas-Producer-Token")
+                headers = {"SlimFaas-Producer-Token": token} if token else {}
+                request = Request(callback + "/" + receipt["element_id"] + "/success",
+                                  method="POST", data=b"", headers=headers)
+                # The worker may still be committing the original 202. Only
+                # retry a rejected callback and keep its exact attempt proof.
+                for retry in range(10):
+                    time.sleep(.1)
+                    try:
+                        with journal.http.open(request, timeout=30) as reply:
+                            status = reply.status
+                        break
+                    except HTTPError as error:
+                        error.close()
+                        if error.code != 409 or retry == 9:
+                            raise
+                        journal.append(receipt | {"event": "callback-rejected", "status": 409})
+                journal.append(receipt | {"event": "completed", "status": status})
+                return
             receipt |= {"event": "completed", "status": status}
             journal.append(receipt)
             try:

@@ -205,12 +205,9 @@ public sealed class DatabaseMockService : IDatabaseService
 
     public Task<IList<QueueData>> ListCountElementAsync(string key, IList<CountType> countTypes, int maximum = Int32.MaxValue)
     {
-        if (!queue.TryGetValue(key, out var list))
-        {
-            return Task.FromResult<IList<QueueData>>(new List<QueueData>());
-        }
-
-
+        // This in-memory queue removes items on pop. Everything left is ready.
+        if (!countTypes.Contains(CountType.Available) || !queue.TryGetValue(key, out var list))
+            return Task.FromResult<IList<QueueData>>([]);
         return Task.FromResult<IList<QueueData>>(list);
     }
 

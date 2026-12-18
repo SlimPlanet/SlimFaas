@@ -51,6 +51,11 @@ kube create --dry-run=client -f demo/deployment-functions.yml -o json |
                          .metadata.name == "fibonacci3") |
       if .kind == "Deployment" then
         .spec.replicas = 2 |
+        .spec.template.metadata.annotations["SlimFaas/Admission"] = ({
+          Shared:{MaxConcurrencyQuery:"max(application_max_concurrency)"},
+          Sync:{Mode:"Strict", MaxWaitSeconds:15}, Async:{UseMetrics:true}
+        } | tojson) |
+        .spec.template.spec.containers[0].env += [{name:"AdmissionTour", value:"true"}] |
         .spec.template.metadata.annotations["SlimFaas/MinIdleReplicas"] = "2" |
         .spec.template.spec.containers[0] += {
           image: $image, imagePullPolicy: "Never", command: ["dotnet", "/function/Fibonacci.dll"], workingDir: "/function"
@@ -110,6 +115,10 @@ publish() {
   wait_json "$path" '.Items | length == 2 and all(.[]; .Outcome == "Acknowledged")'
 }
 publish replica-check
+for node in "${nodes[@]}"; do
+  body=$(curl -fsS --max-time 25 "$node/function/fibonacci3/tour/events?delay=10")
+  [[ "$body" == $'event: ready\ndata: hello\n\ndata: done' ]]
+done
 wait_json "$path" '.Items | all(.[]; .State == "Acknowledged") and (map(.Replica) | unique | length) == 2'
 # Readiness probes use HTTP/1.1. Verify actual function traffic also exercised the h2c port.
 for node in "${nodes[@]}"; do

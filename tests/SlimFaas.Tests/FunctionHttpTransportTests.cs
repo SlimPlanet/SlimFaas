@@ -518,6 +518,25 @@ public sealed class FunctionHttpTransportTests
 
     private static string Connection(HttpResponseMessage response) => response.Headers.GetValues("X-Connection").Single();
 
+    [Fact]
+    public async Task Invalid_transport_does_not_mark_a_strict_claim_as_sent()
+    {
+        await using var target = Server(http2: false);
+        target.MapGet("/run", () => Results.Ok());
+        await target.StartAsync();
+        using var http = Client(target, http2: false);
+        var sender = Sender(http, target.Urls.Single());
+        var context = Get(CancellationToken.None);
+        var lease = new DispatchLease(null, "A", new());
+        context.Features.Set(lease);
+        await Assert.ThrowsAsync<HttpRequestException>(() => sender.SendHttpRequestSync(context, "worker", "run", "",
+            new() { Transport = new() { Protocol = FunctionHttpProtocol.Http2 } }));
+        Assert.False(lease.TransportStarted);
+        using var response = await sender.SendHttpRequestSync(context, "worker", "run", "", new());
+        Assert.True(lease.TransportStarted);
+        Assert.True(response.IsSuccessStatusCode);
+    }
+
     private static DefaultHttpContext Get(CancellationToken token)
     {
         var context = new DefaultHttpContext { RequestAborted = token };

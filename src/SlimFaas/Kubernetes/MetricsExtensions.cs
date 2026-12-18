@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace SlimFaas.Kubernetes;
 
@@ -67,25 +68,36 @@ public static class MetricsExtensions
     }
 
     // Pod -> liste d’URLs /metrics (0 ou 1 URL selon annotations)
-    public static IList<string> GetMetricsTargets(this PodInformation pod)
+    public static IList<string> GetMetricsTargets(this PodInformation pod) =>
+        pod.MetricsTarget() is { } target ? [target] : [];
+
+    // Discovery publishes immutable observations. A record copy (even for
+    // the same UID) must resolve its own endpoint, including a missing target.
+    private sealed record Endpoint(string? Url);
+    private static readonly ConditionalWeakTable<PodInformation, Endpoint> Targets = new();
+
+    internal static string? MetricsTarget(this PodInformation pod) =>
+        Targets.GetValue(pod, static observed => new(ResolveTarget(observed))).Url;
+
+    private static string? ResolveTarget(PodInformation pod)
     {
         if (string.IsNullOrWhiteSpace(pod.Ip) || pod.Ready == false)
-            return new List<string>();
+            return null;
 
         var annotations = pod.Annotations;
 
         // STRICT : nécessite scrape=true ET port annoté
         if (!IsScrapeEnabled(annotations))
-            return new List<string>();
+            return null;
 
         var port = ResolvePort(annotations);
         if (port is null)
-            return new List<string>();
+            return null;
 
         var scheme = ResolveScheme(annotations);
         var path = ResolvePath(annotations);
 
-        return new List<string> { $"{scheme}://{pod.Ip}:{port}{path}" };
+        return $"{scheme}://{pod.Ip}:{port}{path}";
     }
 
     private static List<string> GetMetricsTargetsForPods(IEnumerable<PodInformation> pods)

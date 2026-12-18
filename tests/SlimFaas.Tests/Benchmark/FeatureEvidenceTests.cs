@@ -9,6 +9,36 @@ namespace SlimFaas.Tests.Benchmark;
 public sealed class FeatureEvidenceTests
 {
     [Theory]
+    [InlineData("warm", 0, "hello/admission")]
+    [InlineData("sse", 1, "tour/events?delay=50")]
+    [InlineData("chat", 2, "v1/chat/completions?delay=50")]
+    public void Isolated_routes_use_the_same_worker_path_as_mixed(string scenario, int position, string path)
+    {
+        var mixed = AdmissionRunner.Routes("mixed", "worker", false);
+        Assert.Equal("function/worker/" + path, mixed[position]);
+        Assert.Equal(mixed[position], Assert.Single(AdmissionRunner.Routes(scenario, "worker", false)));
+        Assert.Equal(path, Assert.Single(AdmissionRunner.Routes(scenario, "worker", true)));
+    }
+
+    [Fact]
+    public void Direct_requests_cannot_bypass_durable_delivery() =>
+        Assert.Throws<ArgumentException>(() => AdmissionRunner.Routes("mixed", "worker", true));
+
+    [Fact]
+    public void Admission_load_skews_each_route_without_dropping_a_gateway()
+    {
+        for (int route = 0; route < 4; route++)
+        {
+            int[] targets = Enumerable.Range(0, 10)
+                .Select(i => AdmissionRunner.NodeIndex(i * 4 + route, 3, true)).ToArray();
+            Assert.Equal(8, targets.Count(n => n == 0));
+            Assert.Single(targets, n => n == 1);
+            Assert.Single(targets, n => n == 2);
+        }
+        Assert.Equal([0, 1, 2, 0], Enumerable.Range(0, 4).Select(i => AdmissionRunner.NodeIndex(i, 3, false)));
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(200)]
     [InlineData(2000)]
@@ -40,6 +70,59 @@ public sealed class FeatureEvidenceTests
         Assert.Equal(bytes.Length, length);
         Assert.Equal(bytes, destination.ToArray());
         Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), hash);
+    }
+
+    [Fact]
+    public async Task A_missing_acceptance_header_and_a_fully_committed_backlog_remain_a_failure()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            using var client = new HttpClient(new HttpMessageHandlerStub((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent("slimdata_state_queue_items 2\n") })));
+            FeatureSample[] samples = [new("one", 0, 1, null, "id", null),
+                new("two", 0, 1, null, null, "Missing SlimFaas-Element-Id")];
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            Assert.False(await FeatureRunner.VerifySeedAsync(client, [new Uri("http://gateway/")], samples,
+                directory, "http-async", 128, 2, 1, 1, null, deadline.Token));
+            Assert.False(File.Exists(Path.Combine(directory, "release")));
+            using var raw = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "feature-results.json")));
+            Assert.Contains("deadline", raw.RootElement.GetProperty("SeedError").GetString());
+            Assert.Contains("SlimFaas-Element-Id", raw.RootElement.GetProperty("Samples")[1].GetProperty("Error").GetString());
+            await CampaignReport.WriteAsync(directory, Path.Combine(directory, "report.md"));
+            using var report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(directory, "report.json")));
+            Assert.Equal("FAIL", report.RootElement.GetProperty("Verdict").GetString());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Admission_rejects_reuse_before_traffic_and_preserves_a_racing_failure()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string path = Path.Combine(directory, "admission.json");
+            const string failed = """{"Failures":1,"Integrity":false}""";
+            await File.WriteAllTextAsync(path, failed);
+            await Assert.ThrowsAsync<ArgumentException>(() => AdmissionRunner.RunAsync(
+                CommandArguments.Parse(["--output", directory, "--node-urls", "http://127.0.0.1:1"])));
+            await Assert.ThrowsAsync<IOException>(() => AdmissionRunner.PublishAsync(path, "{}", CancellationToken.None));
+            Assert.Equal(failed, await File.ReadAllTextAsync(path));
+            Assert.Single(Directory.GetFiles(directory));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public void Default_replay_rejects_deferred_callbacks_before_sending_an_immediate_ack(string dlq)
+    {
+        var error = Assert.Throws<ArgumentException>(() => QueueDrainProbe.Run(
+            CommandArguments.Parse(["--mode", "Default", "--dlq", dlq, "--deferred", "true"])));
+        Assert.Contains("immediate", error.Message);
     }
 
     [Fact]
@@ -101,10 +184,138 @@ public sealed class FeatureEvidenceTests
             File.WriteAllText(Path.Combine(directory, "receipts.jsonl"), receipt + receipt.Replace("expected", "corrupted", StringComparison.Ordinal));
             result = FeatureRunner.ReadReceipts(directory, samples, "streams", ["a"], 4, "expected");
             Assert.Empty(result.Missing);
-            Assert.Single(result.Duplicates);
+            Assert.Equal(["(id, a, started)", "(id, a, completed)"], result.Duplicates);
             Assert.Equal(2, result.Corrupt.Count);
         }
         finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public void Http_receiver_reconciliation_detects_duplicate_start_and_misassociated_completion()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string start = """{"id":"id","event":"started","function":"a","utc":1,"bytes":4,"sha256":"expected","element_id":"queue"}""" + "\n";
+            string end = """{"id":"id","event":"completed","function":"a","utc":2,"bytes":4,"sha256":"expected","element_id":"other","status":200}""" + "\n";
+            File.WriteAllText(Path.Combine(directory, "receipts.jsonl"), start + start + end);
+            FeatureSample[] samples = [new("id", 0, 1, null, "queue", null)];
+
+            var result = FeatureRunner.ReadReceipts(directory, samples, "http-async", ["a"], 4, "expected");
+
+            Assert.Equal(["(id, a, started)"], result.Duplicates);
+            Assert.Equal(["id: wrong element ID"], result.Corrupt);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(null, "INCONCLUSIVE")]
+    [InlineData(true, "OBSERVED")]
+    [InlineData(false, "FAIL")]
+    public async Task Admission_report_requires_explicit_receiver_evidence(bool? integrity, string verdict)
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory, "admission.json"), JsonSerializer.Serialize(new
+            {
+                Scenario = "mixed", Failures = 0, Concurrency = 16, RequestsPerSecond = 123, P95Ms = 19, P99Ms = 31,
+                TtfbP99Ms = 12.5, WaitP95UpperMs = 4, WaitP99UpperMs = 8,
+                Resources = new { CpuMillisecondsPerMessage = 1, CpuSeconds = 2, PeakWorkingSetBytes = 1048576 },
+                Integrity = integrity
+            }));
+            string output = Path.Combine(directory, "export.md");
+            Assert.Equal(0, await CampaignReport.WriteAsync(directory, output));
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            var row = report.RootElement.GetProperty("Rows")[0];
+            Assert.Equal(verdict, row.GetProperty("Verdict").GetString());
+            Assert.Equal(19, row.GetProperty("P95Milliseconds").GetDouble());
+            Assert.Equal(31, row.GetProperty("P99Milliseconds").GetDouble());
+            Assert.Equal(12.5, row.GetProperty("TtfbP99Milliseconds").GetDouble());
+            Assert.Equal(4, row.GetProperty("WaitP95UpperMilliseconds").GetDouble());
+            Assert.Equal(8, row.GetProperty("WaitP99UpperMilliseconds").GetDouble());
+            string[] csv = await File.ReadAllLinesAsync(Path.ChangeExtension(output, ".csv"));
+            Assert.EndsWith(",ttfb_p99_ms,wait_p95_upper_ms,wait_p99_upper_ms", csv[0]);
+            Assert.Contains("\"19\",\"31\"", csv[1]);
+            Assert.EndsWith("\"12.5\",\"4\",\"8\"", csv[1]);
+            string markdown = await File.ReadAllTextAsync(output);
+            Assert.Contains("| 19 | 31 |", markdown);
+            Assert.Contains("| 12.5 | 4 | 8 |", markdown);
+            Assert.Equal(JsonValueKind.Null, row.GetProperty("DeliveredPerSecond").ValueKind);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Admission_stream_requires_the_complete_trailer_across_reads(bool chat)
+    {
+        byte[] prefix = "data: partial\n\n"u8.ToArray();
+        byte[] buffer = new byte[64];
+        prefix.CopyTo(buffer, 0);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            AdmissionRunner.ValidateStreamAsync(Stream.Null, buffer, prefix.Length, chat, CancellationToken.None));
+        byte[] marker = chat ? "data: [DONE]\n\n"u8.ToArray() : "data: done\n\n"u8.ToArray();
+        for (int split = 1; split < marker.Length; split++)
+        {
+            prefix.CopyTo(buffer, 0);
+            marker[..split].CopyTo(buffer, prefix.Length);
+            using var remaining = new MemoryStream(marker[split..]);
+            await AdmissionRunner.ValidateStreamAsync(remaining, buffer, prefix.Length + split, chat, CancellationToken.None);
+        }
+    }
+
+    [Theory]
+    [InlineData(2, "candidate", "Strict", "OBSERVED")]
+    [InlineData(1, "candidate", "Strict", "INCONCLUSIVE")]
+    [InlineData(0, "candidate", "Strict", "INCONCLUSIVE")]
+    [InlineData(2, "base", "Strict", "INCONCLUSIVE")]
+    [InlineData(2, "candidate", "Local", "INCONCLUSIVE")]
+    public async Task Admission_repetitions_must_be_complete_per_build_and_mode(int second, string build, string mode, string expected)
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(directory, "parameters.json"), """{"arguments":{"repetitions":2}}""");
+            await WriteRunAsync(directory, "one", 1, "candidate", "Strict");
+            if (second > 0) await WriteRunAsync(directory, "two", second, build, mode);
+            string output = Path.Combine(directory, "export.md");
+            Assert.Equal(0, await CampaignReport.WriteAsync(directory, output));
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            Assert.Equal(expected, report.RootElement.GetProperty("Verdict").GetString());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Interrupted_backlog_run_remains_visible_beside_complete_results()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            await WriteRunAsync(directory, "one", 1, "candidate", "Strict");
+            string interrupted = Directory.CreateDirectory(Path.Combine(directory, "interrupted")).FullName;
+            await File.WriteAllTextAsync(Path.Combine(interrupted, "status.json"), """{"passed":false}""");
+            string output = Path.Combine(directory, "export.md");
+            await CampaignReport.WriteAsync(directory, output);
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            Assert.Equal("INCONCLUSIVE", report.RootElement.GetProperty("Verdict").GetString());
+            Assert.Contains("interrupted", report.RootElement.GetProperty("Gaps")[0].GetString());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    private static Task WriteRunAsync(string root, string name, int repetition, string build, string mode)
+    {
+        string directory = Directory.CreateDirectory(Path.Combine(root, name)).FullName;
+        return File.WriteAllTextAsync(Path.Combine(directory, "admission.json"), JsonSerializer.Serialize(new
+        {
+            Scenario = "mixed", Repetition = repetition, Build = build, Mode = mode,
+            Failures = 0, Concurrency = 16, RequestsPerSecond = 123, Integrity = true,
+            Resources = new { CpuSeconds = 2, PeakWorkingSetBytes = 1048576 }
+        }));
     }
 
     [Fact]

@@ -26,7 +26,8 @@ public class ScaleReplicasWorker(
             try
             {
                 await Task.Delay(_delay, stoppingToken);
-                bool isMaster = masterService.IsMaster;
+                var original = cluster?.LeadershipToken ?? CancellationToken.None;
+                bool isMaster = masterService.IsMaster && !original.IsCancellationRequested;
                 diagnostics?.SetLeadership(isMaster);
                 if (!isMaster)
                 {
@@ -34,9 +35,9 @@ public class ScaleReplicasWorker(
                 }
 
                 // Cancellation ends the diagnostic session immediately, even during an in-flight replica write.
-                using var leadership = (cluster?.LeadershipToken ?? CancellationToken.None)
-                    .Register(() => diagnostics?.SetLeadership(false));
-                await replicasService.CheckScaleAsync(_namespace);
+                using var leadership = original.Register(() => diagnostics?.SetLeadership(false));
+                using var pass = CancellationTokenSource.CreateLinkedTokenSource(original, stoppingToken);
+                await replicasService.CheckScaleAsync(_namespace, pass.Token);
             }
             catch (Exception e)
             {

@@ -47,7 +47,7 @@ public sealed class SlimDataExpirationCleaner
 
         var keyValues = payload.KeyValues ?? ImmutableDictionary<string, ReadOnlyMemory<byte>>.Empty;
         var hashsets  = payload.Hashsets ?? ImmutableDictionary<string, ImmutableDictionary<string, ReadOnlyMemory<byte>>>.Empty;
-        var queues    = payload.Queues ?? ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty;
+        var queues    = payload.Indexes ?? ImmutableDictionary<string, IndexedQueue>.Empty;
 
         var nowTicks = DateTime.UtcNow.Ticks;
 
@@ -329,11 +329,11 @@ public sealed class SlimDataExpirationCleaner
     }
 
     internal static HashSet<string> BuildActiveQueueIds(
-        ImmutableDictionary<string, ImmutableArray<QueueElement>> queues)
+        ImmutableDictionary<string, IndexedQueue> queues)
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var queue in queues.Values)
-            foreach (var elem in queue)
+            foreach (var elem in queue.Items)
                 ids.Add(elem.Id);
         return ids;
     }

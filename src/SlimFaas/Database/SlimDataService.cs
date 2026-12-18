@@ -1,3 +1,4 @@
+using MemoryPack;
 using ZLinq;
 using System.Buffers;
 using System.Collections.Immutable;
@@ -17,7 +18,7 @@ using SlimFaas.Options;
 namespace SlimFaas.Database;
 
 #pragma warning disable CA2252 // DotNext preview APIs (IAsyncBinaryReader, static abstract members)
-public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
+public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncDisposable
 {
     private const string UnifiedBatchKind = "commands";
     private const string UnifiedBatchResource = "SlimData/CommandBatch";
@@ -336,6 +337,13 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
         _ = await EnqueueMutationAsync(mutation, latencySensitive: true).ConfigureAwait(false);
     }
 
+    public Task<SlimDataBatchOperationResult> ExecuteHttpAdmissionAsync(HttpAdmissionMutation mutation)
+    {
+        var operation = NewOperation(SlimDataBatchOperationKind.HttpAdmission, "Queue:" + mutation.Function);
+        operation.Value = MemoryPackPayload.Serialize(mutation);
+        return EnqueueMutationAsync(operation, latencySensitive: true);
+    }
+
     public async Task<FileAdmissionResult> ExecuteFileAdmissionAsync(FileAdmissionMutation mutation)
     {
         var operation = NewOperation(SlimDataBatchOperationKind.FileAdmission, FileAdmissionStore.IndexKey);
@@ -610,9 +618,28 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
             not BatchQueueFullException;
     }
 
-    private async Task WaitForReadBarrierAsync()
+    async Task<long[]> IActivityReader.ReadActivityAsync(IReadOnlyList<string> functions, CancellationToken token)
     {
-        using var timeout = new CancellationTokenSource(ReadBarrierTimeout);
+        if (functions.Count == 0) return [];
+        await WaitForReadBarrierAsync(token).ConfigureAwait(false);
+        var data = SimplePersistentState.Invoke();
+        long now = DateTime.UtcNow.Ticks;
+        var ticks = new long[functions.Count];
+        for (int i = 0; i < ticks.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            string key = "TicksLastCall:" + functions[i];
+            if (data.KeyValues.TryGetValue(key, out var value) &&
+                (!TryReadExpireAtFromKeyValues(data, key, out long expiry) || expiry > now))
+                ticks[i] = MemoryPackSerializer.Deserialize<long>(value.Span);
+        }
+        return ticks;
+    }
+
+    private async Task WaitForReadBarrierAsync(CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(ReadBarrierTimeout);
         try
         {
             await GetAndWaitForLeader(timeout.Token).ConfigureAwait(false);
@@ -636,7 +663,7 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
             throw new SlimDataUnavailableException(
                 "Raft quorum is unavailable for a linearizable read.", ex);
         }
-        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
         {
             throw new SlimDataUnavailableException(
                 "Raft read barrier or leader lease timed out.", ex);
@@ -645,7 +672,7 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
 
     private async Task<byte[]?> DoGetAsync(string key)
     {
-        await WaitForReadBarrierAsync().ConfigureAwait(false);
+        await WaitForReadBarrierAsync(CancellationToken.None).ConfigureAwait(false);
         var data = SimplePersistentState.Invoke();
         if (TryReadExpireAtFromKeyValues(data, key, out var expireAt) &&
             expireAt <= DateTime.UtcNow.Ticks)
@@ -660,7 +687,7 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
 
     private async Task<IDictionary<string, byte[]>> DoHashGetAllAsync(string key)
     {
-        await WaitForReadBarrierAsync().ConfigureAwait(false);
+        await WaitForReadBarrierAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
         if (TryReadExpireAtFromHashsets(data, key, out var expireAt) &&
@@ -691,8 +718,8 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
         await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
-        if (!data.Queues.TryGetValue(key, out var value) ||
-            value.IsDefaultOrEmpty ||
+        var value = data.Queue(key).Items.ToImmutableArray();
+        if (value.IsDefaultOrEmpty ||
             countTypes.Count == 0)
         {
             return [];
@@ -728,14 +755,13 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
         await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
         var data = SimplePersistentState.Invoke();
-        if (!data.Queues.TryGetValue(key, out var value) ||
-            value.IsDefaultOrEmpty ||
-            countTypes.Count == 0)
-        {
-            return 0;
-        }
-
-        return CountQueueElements(value, countTypes, maximum, DateTime.UtcNow.Ticks);
+        var queue = data.Queue(key);
+        if (queue.Count == 0 || countTypes.Count == 0) return 0;
+        long now = DateTime.UtcNow.Ticks;
+        var (available, waiting) = queue.Counts(now, ProtectedBudget(data, key, now, _serviceProvider));
+        return (countTypes.Contains(CountType.Available) ? Math.Clamp(maximum, 0, available) : 0) +
+            (countTypes.Contains(CountType.Running) ? queue.Running(now) : 0) +
+            (countTypes.Contains(CountType.WaitingForRetry) ? waiting : 0);
     }
 
     internal static long CountQueueElements(
@@ -776,10 +802,29 @@ public sealed class SlimDataService : IDatabaseService, IAsyncDisposable
         await GetAndWaitForLeader(CancellationToken.None).ConfigureAwait(false);
         await WaitForLocalApplyAsync(CancellationToken.None).ConfigureAwait(false);
 
-        var data = SimplePersistentState.Invoke();
-        if (!data.Queues.TryGetValue(key, out var queue) || queue.IsDefaultOrEmpty)
-            return QueueDispatchState.Empty;
-        return BuildQueueDispatchState(queue, DateTime.UtcNow.Ticks);
+        return BuildQueueDispatchState(SimplePersistentState.Invoke(), key, DateTime.UtcNow.Ticks, _serviceProvider);
+    }
+
+    private static HttpBudget? ProtectedBudget(SlimDataPayload data, string key, long now, IServiceProvider? services)
+    {
+        if (!data.Queue(key).HasExpired(now) || !key.StartsWith("Queue:", StringComparison.Ordinal)) return null;
+        string function = key["Queue:".Length..];
+        if (!data.KeyValues.ContainsKey(HttpAdmissionStore.Prefix + function) ||
+            HttpAdmissionStore.CaptureEnabled(data, function)) return null;
+        return services?.GetService<AdmissionState>()?.Load(function).ReadBudget(data, function)?.Budget ??
+            HttpAdmissionStore.Read(data, function);
+    }
+
+    internal static QueueDispatchState BuildQueueDispatchState(SlimDataPayload data, string key, long now,
+        IServiceProvider? services = null)
+    {
+        var queue = data.Queue(key);
+        if (queue.Count == 0) return QueueDispatchState.Empty;
+        var (available, waiting) = queue.Counts(now, ProtectedBudget(data, key, now, services));
+        List<QueueRunningReservation> reservations = [];
+        foreach (var item in queue.RunningItems(now))
+            reservations.Add(new(item.Id, item.GetLastReservedIp()));
+        return new(available, reservations.Count, waiting, reservations);
     }
 
     internal static QueueDispatchState BuildQueueDispatchState(

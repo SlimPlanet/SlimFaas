@@ -83,6 +83,18 @@ public static partial class DurableStreamStore
     internal static bool CanReserve(SlimDataPayload payload, string function, string replica, int maximum, int perReplica, long now)
     {
         var running = ReservationRunning(payload, function, replica, now);
+        if (HttpAdmissionStore.Read(payload, function) is { } budget)
+        {
+            if (budget.Maximum > 0)
+            {
+                var policy = budget.Pods.FirstOrDefault(p => p.Target == replica);
+                if (policy is not { Async: true }) return false;
+                maximum = Math.Min(maximum, budget.Maximum);
+                perReplica = Math.Min(perReplica, policy.Capacity);
+            }
+            running.Total += budget.Slots.Count(slot => slot.CountsAt(now));
+            running.Replica += budget.Slots.Count(slot => slot.CountsAt(now) && slot.Target == replica);
+        }
         return running.Total < maximum && running.Replica < perReplica;
     }
 

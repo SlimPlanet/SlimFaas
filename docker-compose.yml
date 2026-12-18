@@ -8,7 +8,7 @@ x-demo-function: &demo-function
   # Docker discovery selects the highest exposed port for invocations.
   expose:
     - "5002"
-  environment:
+  environment: &demo-environment
     Kestrel__Endpoints__Function__Url: http://+:5002
     Kestrel__Endpoints__Function__Protocols: Http2
     Kestrel__Endpoints__Http__Url: http://+:5000
@@ -197,9 +197,39 @@ services:
 
   fibonacci2:
     <<: *demo-function
+    environment:
+      <<: *demo-environment
+      AdmissionTour: "true"
+      SlimFaas__FunctionName: fibonacci2
     labels:
       <<: *demo-labels
       app: fibonacci2
+      SlimFaas/NumberParallelRequestPerPod: "10"
+      SlimFaas/Scale: |
+        {
+          "ReplicaMax": 2,
+          "ScrapeIntervalMilliseconds": 1000,
+          "Triggers": [
+            {"MetricType":"AverageValue","MetricName":"demo_kv_cache_blocks","Query":"max(demo_kv_cache_blocks)","Threshold":75}
+          ],
+          "Behavior": {
+            "ScaleUp":{"Policies":[{"Type":"Pods","Value":1,"PeriodSeconds":1}]},
+            "ScaleDown":{"StabilizationWindowSeconds":3,"Policies":[{"Type":"Pods","Value":1,"PeriodSeconds":5}]}
+          }
+        }
+      SlimFaas/Admission: |
+        {
+          "Shared": {
+            "MaxConcurrencyQuery": "max(application_max_concurrency)",
+            "Rules": [
+              {"Query":"max(worker_queue_depth)","StopAt":7,"ResumeAt":1},
+              {"Query":"max(demo_kv_cache_blocks)","StopAt":80,"ResumeAt":30}
+            ],
+            "ScrapeMs": {"Idle":5000,"Active":1000,"Pressure":250}
+          },
+          "Sync": {"Mode":"Strict","MaxPendingPerGateway":128,"MaxWaitSeconds":120},
+          "Async": {"UseMetrics":false}
+        }
       SlimFaas/DependsOn: fibonacci1
       SlimFaas/TimeoutSecondBeforeSetReplicasMin: "8"
       SlimFaas/SubscribeStream: "Public:orders"

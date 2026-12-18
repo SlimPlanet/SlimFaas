@@ -8,6 +8,7 @@ namespace SlimFaas.Kubernetes;
 /// </summary>
 public sealed class CompiledPromQlQuery
 {
+    internal bool HasRangeSelector { get; init; }
     internal ValueNode Root { get; }
 
     /// <summary>
@@ -34,10 +35,10 @@ public static class PromQlQueryCompiler
     /// <exception cref="FormatException">The query is syntactically invalid.</exception>
     public static CompiledPromQlQuery Compile(string query)
     {
-        var root = PromQlParser.Parse(query);
+        var root = PromQlParser.Parse(query, out bool hasRange);
         var names = new HashSet<string>(StringComparer.Ordinal);
         root.CollectMetricNames(names);
-        return new CompiledPromQlQuery(root, names);
+        return new CompiledPromQlQuery(root, names) { HasRangeSelector = hasRange };
     }
 
     /// <summary>
@@ -68,12 +69,15 @@ internal sealed class PromQlParser
 
     private PromQlParser(string s) => _s = s;
 
-    public static ValueNode Parse(string s)
+    private bool _hasRange;
+
+    public static ValueNode Parse(string s, out bool hasRange)
     {
         var p = new PromQlParser(s);
         var node = p.ParseExpr();
         p.SkipWs();
         if (!p.Eof) throw new FormatException("Unexpected trailing characters in query");
+        hasRange = p._hasRange;
         return node;
     }
 
@@ -362,6 +366,7 @@ internal sealed class PromQlParser
         var sel = ParseOptionalSelectorAfterKnownName(metricName);
         SkipWs();
         Expect("[");
+        _hasRange = true;
         var win = ParseDuration();
         Expect("]");
         return (sel, win);

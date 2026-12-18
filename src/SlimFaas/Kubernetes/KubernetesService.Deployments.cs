@@ -172,7 +172,8 @@ public partial class KubernetesService
                         resources,
                         metadata.SubscribeStreams,
                         metadata.StreamMaxAgeSeconds,
-                        metadata.StreamMaxLength
+                        metadata.StreamMaxLength,
+                        Admission: metadata.Admission
                     );
                     deploymentInformationList.Add(deploymentInformation);
                 }
@@ -416,7 +417,8 @@ public partial class KubernetesService
                         resources,
                         metadata.SubscribeStreams,
                         metadata.StreamMaxAgeSeconds,
-                        metadata.StreamMaxLength);
+                        metadata.StreamMaxLength,
+                        Admission: metadata.Admission);
 
                     deploymentInformationList.Add(deploymentInformation);
                 }

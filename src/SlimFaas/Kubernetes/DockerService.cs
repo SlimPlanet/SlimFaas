@@ -414,8 +414,9 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
     var present = new HashSet<string>(StringComparer.Ordinal);
     bool complete = true;
     // 1) On récupère TOUTES les fonctions (incluant les templates !) pour ne pas perdre les déploiements à 0
-    List<ContainerSummary> containers = await ListContainersByLabelsAsync(
+    List<ContainerSummary>? containers = await TryListContainersByLabelsAsync(
         new Dictionary<string, string?> { [Function] = null, [NamespaceLabel] = kubeNamespace }, true);
+    if (containers is null) return previousDeployments;
 
     // Filtre "Function:true" (tolérant)
     containers = containers.Where(c =>
@@ -574,7 +575,8 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
             Resources: resources,
             SubscribeStreams: metadata.SubscribeStreams,
             StreamMaxAgeSeconds: metadata.StreamMaxAgeSeconds,
-            StreamMaxLength: metadata.StreamMaxLength
+            StreamMaxLength: metadata.StreamMaxLength,
+            Admission: metadata.Admission
         );
 
         deployments.Add(di);
@@ -588,7 +590,7 @@ public async Task<ReplicaRequest?> ScaleAsync(ReplicaRequest request)
     return new DeploymentsInformations(deployments, slimfaasInfo, allPods)
     {
         ObservedAtTicks = complete ? observedAt : 0,
-        PresentReplicaIds = present
+        PresentReplicaIds = complete ? present : null
     };
 }
 
@@ -1281,6 +1283,10 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
 
 
         private async Task<List<ContainerSummary>> ListContainersByLabelsAsync(
+            Dictionary<string, string?> labels, bool all) =>
+            await TryListContainersByLabelsAsync(labels, all) ?? [];
+
+        private async Task<List<ContainerSummary>?> TryListContainersByLabelsAsync(
             Dictionary<string, string?> labels, bool all)
         {
             var list = new List<string>(labels.Count);
@@ -1294,7 +1300,7 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
             string filterJson = JsonSerializer.Serialize(filters, DockerJson.Default.FiltersLabelArray);
             string url = $"{_apiPrefix}/containers/json?all={(all ? 1 : 0)}&filters={WebUtility.UrlEncode(filterJson)}";
 
-            return await GetAsync(url, DockerJson.Default.ListContainerSummary) ?? new List<ContainerSummary>();
+            return await GetAsync(url, DockerJson.Default.ListContainerSummary);
         }
 
 

@@ -106,7 +106,7 @@ public class CollectionPipelineBenchmarks : IDisposable
         WebSocketFunctionRepository.CreateDeployment("virtual", _configuration, _connectionIds);
 
     [Benchmark]
-    public SlimDataState StageManagedQueue() => DeadLetterStateMachine.StageQueue(_queueState, "Queue:benchmark");
+    public SlimDataState StageManagedQueue() => _queueState.Fork();
 
     private sealed class EmptyVirtualFunctions : IWebSocketFunctionRepository
     {

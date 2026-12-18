@@ -92,6 +92,38 @@ jobs:
           dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll help
           dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll micro --list flat
           dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll micro --extended --filter '*RoutingQuery*' --list flat
+      - name: Verify saturated follower polling, invalidation and mass expiry
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          mkdir -p artifacts/local-chaos/saturation
+          for mode in poll h2 duplex duplex h2 poll; do
+            dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+              --mode "$mode" --rounds 24 --speedup 10 | \
+              tee -a "artifacts/local-chaos/saturation/transport-$mode.jsonl"
+          done
+          for expired in 1000 2000; do
+            dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+              --siblings "$expired" --rounds 8 | \
+              tee "artifacts/local-chaos/saturation/siblings-$expired.jsonl"
+            dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+              --expired "$expired" --rounds 8 | \
+              tee "artifacts/local-chaos/saturation/expired-$expired.jsonl"
+          done
+          for pods in 100 200; do
+            dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+              --blocked-pods "$pods" --rounds 10 | \
+              tee "artifacts/local-chaos/saturation/blocked-$pods.jsonl"
+            dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+              --leader-pods "$pods" --rounds 64 | \
+              tee "artifacts/local-chaos/saturation/leader-$pods.jsonl"
+            for workers in 1 8; do
+              dotnet artifacts/benchmark-driver/SlimFaas.Benchmarks.dll peer-probe \
+                --saturated "$pods" --workers "$workers" --rounds 64 | \
+                tee "artifacts/local-chaos/saturation/p$pods-w$workers.jsonl"
+            done
+          done
       - name: Reject accumulated kernel socket memory after cancelled Raft uploads
         if: runner.os == 'Linux'
         run: |

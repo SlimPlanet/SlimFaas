@@ -12,7 +12,7 @@ public record DeploymentsInformations(
     Dictionary<string, bool>? LocalProcesses = null)
 {
     // Complete inventory, including unready instances that could not be mapped to a routing endpoint.
-    [JsonIgnore]
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     internal HashSet<string>? PresentReplicaIds { get; init; }
     [JsonIgnore]
     internal long ObservedAtTicks { get; init; } = DateTime.UtcNow.Ticks;
@@ -77,7 +77,8 @@ public record DeploymentInformation(
     ResourcesConfiguration? Resources = null,
     IList<SubscribeStream>? SubscribeStreams = null,
     int StreamMaxAgeSeconds = 86400,
-    int StreamMaxLength = 100000
+    int StreamMaxLength = 100000,
+    AdmissionPolicy? Admission = null
 );
 
 public record PodInformation(

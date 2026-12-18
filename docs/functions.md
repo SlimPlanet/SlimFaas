@@ -221,6 +221,58 @@ Every section is optional. When a section or property is omitted, SlimFaas appli
 }
 ```
 
+### Per-pod admission
+
+A Ready pod may have a full worker pool. Omit `SlimFaas/Admission` to keep existing routing and queue behavior. To bound waiting and share a pool across gateways, apply these annotations to the function workload. Set the scrape port to the worker's metrics port.
+
+```yaml
+metadata:
+  annotations:
+    SlimFaas/NumberParallelRequest: "100"
+    SlimFaas/NumberParallelRequestPerPod: "10"
+    prometheus.io/scrape: "true"
+    prometheus.io/path: "/metrics"
+    prometheus.io/port: "8080"
+    SlimFaas/Admission: |
+      {
+        "Shared": {
+          "MaxConcurrencyQuery": "max(application_max_concurrency)",
+          "Rules": [{"Query":"max(worker_queue_depth)","StopAt":5,"ResumeAt":1}],
+          "ScrapeMs": {"Idle":5000,"Active":1000,"Pressure":250}
+        },
+        "Sync": {"Mode":"Strict","MaxPendingPerGateway":128,"MaxWaitSeconds":120},
+        "Async": {"UseMetrics":true}
+      }
+```
+
+| Sync.Mode | HTTP and SSE | Async when UseMetrics is false (default) |
+| --- | --- | --- |
+| `Default` (default) | Wait for readiness and use the existing least-connections proxy | Existing queue limits |
+| `Local` | Apply rules and capacity at each gateway independently. Several gateways may exceed the cap together. | Existing queue limits |
+| `Strict` | Reserve one function and pod slot atomically in SlimData | Share static and dynamic limits, skip rules |
+
+In `Strict`, SlimData can apply adjacent claims and releases for the same function in one committed batch. Each operation keeps its own validation and result. A gateway reserves only the slot needed for the current request. A lower capacity pauses new work until enough slots become available. Batching needs no configuration.
+
+When strict requests compete for capacity, each gateway gives its oldest waiting requests priority. The function limit (`NumberParallelRequest`) bounds the group that can try for a slot at once. Cancelling a request removes it from the group. Requests can still complete out of order and gateways do not enforce a global arrival order.
+
+Set `Async.UseMetrics` to `true` in any mode to apply both the rules and the capacity query to [durable HTTP delivery](async-functions.md#retry-and-concurrency). Pod selection needs directly addressable replicas. For Kubernetes keep `{pod_ip}` in the function URL. With a service URL, SlimFaas logs the name of each function that requires pod selection and excludes it from routing. Discovery continues for other functions. For static limits alone omit `Shared` and the scrape annotations. For example, `SlimFaas/Admission: '{"Sync":{"Mode":"Strict"}}'` needs no admission scrapes.
+
+Use instant PromQL expressions over a single scrape of one pod, for example `max(worker_queue_depth)`. Range selectors such as `[30s]` are rejected. Use the existing autoscaler history for time windows. After a change of leader, pod identity or rule, a new evaluator keeps the rule closed until it observes a value at or below `ResumeAt`.
+
+The capacity gauge reports a nonnegative integer **total**. With five busy slots, a report of seven allows two more admissions. A report of twelve is capped at ten. A drop to four or zero pauses new calls while existing work continues. Each rule closes at or above `StopAt`, reopens at or below `ResumeAt` and keeps its state in between. All required rules must allow dispatch. Missing, invalid or expired required data blocks that pod. A sample expires two scrape intervals after collection. Gateways discard samples produced with a previous capacity query, rule set or scrape interval. A change to the metrics URL immediately invalidates the old capacity on the leader and followers, even when the pod UID stays the same. Admission waits for a valid sample from the new URL.
+
+A non-finite or malformed selected series invalidates its metric family for admission. Examples include an unquoted label value such as `depth{worker=b} 9` and duplicate label names such as `slots{worker="a",worker="b"} 10`. For example, `slots 7` remains usable for async capacity when a sync-only `latency` rule reads `NaN` and `Async.UseMetrics` is false. An invalid `slots` value blocks every path requiring that capacity. All selected series that fit the configured scrape limits participate in the evaluation.
+
+The leader speeds up collection for a waiting function or a pressured pod. It compares locally tracked calls on that pod with its reported capacity. Remote execution counts contribute to function activity. A gateway never attributes the entire function's traffic to each individual pod.
+
+The pending limit defaults to 128 **per function per gateway**. Zero disables waiting. A full waiting list returns 429. The wait budget begins with readiness or capacity waiting and defaults to `DefaultSync.HttpTimeout` (normally 120 seconds). Expiry returns 503. Waiting leaves request bodies in the bounded HTTP transport. Disconnecting removes the waiter. The wait budget ends at dispatch. The proxy forwards the upstream status, end-to-end headers and body, including SSE bytes, and aborts a truncated response. It never injects events or replays the stream.
+
+Scaling and `/debug/scaling/simulate` use the same HTTP demand calculation. A waiting request can wake a function. Running HTTP requests, open streams, committed queue deliveries and incomplete gateway reports prevent unsafe reductions. A new leader reads queue work from the replicated snapshot on its first pass.
+
+Even without an annotation, the gateway rechecks the policy after protocol discovery. When Default starts tracking HTTP demand during discovery, the gateway counts the call through the end of the response. If a pod selection policy becomes active during readiness or discovery, the gateway returns 503 before sending. A new request uses the new policy. When a second replica becomes ready during protocol discovery, an existing strict request can still use its own charged slot on the original eligible pod.
+
+Upgrade every gateway before enabling strict admission. Its guarantee covers committed limits. A partition or leader change can delay dispatch. A disconnected caller after dispatch can leave the backend outcome unknown. Such a strict reservation stays occupied until confirmed completion or removal of that pod incarnation. The sync wait limit includes cleartext protocol discovery. At transport handoff, the gateway rechecks the selected pod, current admission mode, required samples and any strict claim. Every mode rejects samples from a previous leader term. A timeout before dispatch returns HTTP 503 and releases the reservation. After dispatch, the wait limit no longer applies to the response stream. Disabling strict admission stops new claims. A metric-filtered queue counts retained claims and running durable streams when choosing among pods. SlimData rechecks both limits at commit. Before retiring claims for missing pods, the leader requires a complete inventory started after it took leadership. It also checks the observation against the grant at commit time. Native Local dates topology at the start of the supervisor request. A desired scale-down hides a replica from routing immediately. Its reservation stays charged until the supervisor confirms process exit. Docker discovery keeps the previous snapshot on a failed list and withholds retirement evidence on incomplete inspections. The leader continues tracking unresolved exchanges on live pods and releases their capacity after confirmed pod replacement. When a deployment disappears from a complete inventory, the leader retires its budget while preserving any live reservations and outstanding callback proofs. A stale lease alone cannot free it. Request cleanup normally waits up to 50 ms for a release. During shutdown the gateway joins outstanding confirmed releases for up to two seconds, including releases already running in the background. If the batch queue rejects the release before publication, one background task retries the same claim with backoff. The claim continues to count until the release commits or the pod incarnation disappears. Monitor [admission metrics](opentelemetry.md#http-admission) and try the Guided Tour to [share worker slots](guided-tour.md#share-seven-worker-slots) and [route inference streams by KV cache pressure](guided-tour.md#route-streaming-inference-by-kv-cache-pressure).
+
 ### HTTP versions and streaming
 
 Configure the two sides of the proxy independently. The [application listener](get-started.md#http-listeners) accepts client connections. SlimFaas uses `Auto` for outgoing requests by default. It applies to synchronous calls, queued deliveries, Pub/Sub and Durable Streams. No annotation is required.

@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
+using SlimData;
 using SlimFaas.Jobs;
 using SlimFaas.Kubernetes;
 using SlimFaas.Local;
@@ -45,7 +46,7 @@ public static class SyncFunctionEndpoints
             .AddEndpointFilter<HostPortEndpointFilter>();
     }
 
-    private static async Task<IResult> HandleSyncFunction(
+    internal static async Task<IResult> HandleSyncFunction(
         string functionName,
         string? functionPath,
         HttpContext context,
@@ -100,6 +101,9 @@ public static class SyncFunctionEndpoints
             FunctionEndpointsHelpers.HasLocalWorkloadIdentity(context)
                 ? FunctionEndpointsHelpers.GetLocalWorkloadToken(context)
                 : string.Empty, replicasService);
+        HttpAdmission? admission = null;
+        DispatchLease? lease = null;
+        bool consumed = false;
         var requestInId = activityTracker.Record(
             NetworkActivityTracker.EventTypes.RequestIn,
             activityCaller.Actor,
@@ -135,14 +139,26 @@ public static class SyncFunctionEndpoints
                     sourcePod: activityCaller.SourcePod, correlationId: requestInId);
             }
 
-            if (!functionWasReady)
+            if (function.Admission is not null)
             {
-                function = await WaitForAnyPodStartedAsync(
-                    logger,
-                    context,
-                    replicasService,
-                    functionName,
-                    function);
+                admission = context.RequestServices.GetRequiredService<HttpAdmission>();
+                lease = await admission.EnterAsync(function, ct);
+                if (lease.Error != 0) return Results.StatusCode(lease.Error);
+            }
+            else
+            {
+                // Both readiness and discovery can outlive an admission change.
+                var clock = context.RequestServices?.GetService<TimeProvider>() ?? TimeProvider.System;
+                var deadline = new QueueDispatchDeadline(clock, TimeSpan.FromSeconds(syncConfiguration.HttpTimeout).Ticks,
+                    clock.GetTimestamp());
+                if (!functionWasReady)
+                {
+                    function = await WaitForAnyPodStartedAsync(logger, context, replicasService, functionName, deadline);
+                    if (function is null || function.Admission is { Sync.Mode: not AdmissionMode.Default })
+                        return Results.StatusCode(503);
+                }
+                admission = context.RequestServices?.GetService<HttpAdmission>();
+                lease = DispatchLease.Default(functionName, replicasService, admission, deadline, track: false);
             }
 
             if (!functionWasReady)
@@ -154,14 +170,16 @@ public static class SyncFunctionEndpoints
                     sourcePod: activityCaller.SourcePod, correlationId: requestInId);
             }
 
-            var proxy = new Proxy(replicasService, functionName, function);
+            var proxy = lease.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
+            ct.ThrowIfCancellationRequested();
+            context.Features.Set(lease);
             using var responseMessage = await sendClient.SendHttpRequestSync(
                 context,
                 functionName,
                 functionPath,
                 context.Request.QueryString.ToUriComponent(),
                 syncConfiguration,
-                null,
+                lease.BaseUrl,
                 proxy,
                 NetworkActivityTracker.Actors.SlimFaas,
                 activityCaller.SourcePod, requestInId).ConfigureAwait(false);
@@ -172,6 +190,7 @@ public static class SyncFunctionEndpoints
             await context.Response.StartAsync(ct).ConfigureAwait(false);
             var stream = await responseMessage.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await stream.CopyToAsync(context.Response.Body, ct).ConfigureAwait(false);
+            consumed = true;
 
             return Results.Empty;
         }
@@ -187,6 +206,8 @@ public static class SyncFunctionEndpoints
         }
         finally
         {
+            if (lease is not null && admission is not null)
+                await admission.FinishAsync(functionName, lease, lease.TransportStarted && !consumed);
             if (function?.Namespace != "websocket-virtual")
             {
                 historyHttpService.EndActiveCall(functionName);
@@ -318,14 +339,9 @@ public static class SyncFunctionEndpoints
         HttpContext context,
         IReplicasService replicasService,
         string functionName,
-        DeploymentInformation initialFunction)
+        QueueDispatchDeadline deadline)
     {
-        var function = initialFunction;
-
-        var timeout = TimeSpan.FromSeconds(function.Configuration.DefaultSync.HttpTimeout);
-        var clock = context.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System;
-        var started = clock.GetTimestamp();
-
+        DeploymentInformation? function = null;
         var basePoll = TimeSpan.FromMilliseconds(100);
 
         try
@@ -346,17 +362,17 @@ public static class SyncFunctionEndpoints
                     logger.LogPodReadyIP(pod.Name, pod.Ready, pod.Ip);
                 }
 
-                var remaining = timeout - clock.GetElapsedTime(started);
+                var remaining = deadline.Remaining;
                 if (remaining <= TimeSpan.Zero)
                 {
-                    logger.LogWaitForAnyPodStartedAsyncTimeoutAtteintPour(timeout.TotalSeconds, functionName);
+                    logger.LogWaitForAnyPodStartedAsyncTimeoutAtteintPour(TimeSpan.FromTicks(deadline.Ticks).TotalSeconds, functionName);
                     return function;
                 }
 
                 if (context.RequestAborted.IsCancellationRequested) return function;
 
                 var delay = remaining <= basePoll ? remaining : basePoll;
-                await Task.Delay(delay, clock, context.RequestAborted);
+                await Task.Delay(delay, deadline.Clock, context.RequestAborted);
             }
         }
         catch (OperationCanceledException)

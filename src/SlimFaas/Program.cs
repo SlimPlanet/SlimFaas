@@ -122,6 +122,7 @@ serviceCollectionStarter.AddSingleton<INamespaceProvider, NamespaceProvider>();
 serviceCollectionStarter.AddSingleton<FunctionProtocolDiscovery>();
 serviceCollectionStarter.AddSingleton<IReplicasService, ReplicasService>();
 serviceCollectionStarter.AddSingleton<StreamDemandStore>();
+serviceCollectionStarter.AddSingleton<AdmissionState>();
 serviceCollectionStarter.AddSingleton<HistoryHttpMemoryService, HistoryHttpMemoryService>();
 serviceCollectionStarter.AddSingleton<ISlimFaasPorts, SlimFaasPorts>();
 serviceCollectionStarter.AddSingleton<FunctionStatusCache>();
@@ -287,7 +288,9 @@ serviceCollectionSlimFaas.AddSingleton<ScalingDiagnosticsStore>(sp =>
     serviceProviderStarter.GetRequiredService<ScalingDiagnosticsStore>());
 serviceCollectionSlimFaas.AddSingleton<AutoScaler>(sp =>
     serviceProviderStarter.GetRequiredService<AutoScaler>());
-serviceCollectionSlimFaas.AddHostedService<SlimQueuesWorker>();
+serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<AdmissionState>());
+serviceCollectionSlimFaas.AddHostedService<AdmissionWorker>();
+serviceCollectionSlimFaas.AddSingleton<HttpAdmission>();
 serviceCollectionSlimFaas.AddHostedService<SlimScheduleJobsWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimJobsWorker>();
 serviceCollectionSlimFaas.AddHostedService<SlimJobsConfigurationWorker>();
@@ -358,6 +361,8 @@ serviceCollectionSlimFaas.AddSingleton<StatusLeader>();
 serviceCollectionSlimFaas.AddSingleton<ScalingSimulationService>();
 serviceCollectionSlimFaas.AddSingleton<ScalingLeaderClient>();
 serviceCollectionSlimFaas.AddSingleton<IScalingLeaderClient>(sp => sp.GetRequiredService<ScalingLeaderClient>());
+serviceCollectionSlimFaas.AddHttpClient(AdmissionWorker.ClientName)
+    .ConfigurePrimaryHttpMessageHandler(static () => AdmissionWorker.CreateHandler());
 serviceCollectionSlimFaas.AddHttpClient(ScalingLeaderClient.HttpClientName)
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
 serviceCollectionSlimFaas.AddHttpClient("ActivitySync")
@@ -595,6 +600,11 @@ serviceCollectionSlimFaas.AddHostedService(sp =>
 builder.Configuration.AddInMemoryCollection(slimDataConfiguration!);
 builder.Host.JoinCluster();
 
+// Hosted services stop in reverse order. Drain delivery outcomes and releases
+// while the ordered publisher and Raft transport are still available.
+serviceCollectionSlimFaas.AddHostedService(sp => sp.GetRequiredService<HttpAdmission>());
+serviceCollectionSlimFaas.AddHostedService<SlimQueuesWorker>();
+
 Uri uri = new(publicEndPoint);
 var slimfaasPorts = serviceProviderStarter.GetRequiredService<ISlimFaasPorts>();
 var functionListeners = FunctionListeners.Create(slimFaasOptions, slimfaasPorts.Ports, uri.Port);
@@ -721,6 +731,7 @@ app.MapDeadLetterEndpoints();
 app.MapStreamEndpoints();
 app.MapDebugRoutes();
 app.MapScalingEndpoints();
+AdmissionWorker.Map(app);
 
 // Map SlimFaas endpoints (remplace SlimProxyMiddleware)
 app.MapSlimFaasEndpoints();

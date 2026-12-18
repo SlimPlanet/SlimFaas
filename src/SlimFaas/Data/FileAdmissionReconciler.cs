@@ -150,9 +150,9 @@ public sealed class FileAdmissionReconciler(IDatabaseService database, ISupplier
         if (FileAdmissionStore.Find(payload, id) is not null) return null;
         if (metadata.Tags?.TryGetValue("QueueElementId", out string? owner) == true && !string.IsNullOrEmpty(owner))
         {
-            foreach (var queue in payload.Queues.Values)
-            foreach (var item in queue)
-                if (item.Id == owner) return (id, metadata);
+            if (payload.Indexes is { } queues)
+                foreach (var queue in queues.Values)
+                    if (queue.Find(owner) is not null) return (id, metadata);
             foreach (string root in DeadLetterKeys.GetPayloadOwnerIds(payload))
                 if (root == owner) return (id, metadata);
             return null;

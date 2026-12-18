@@ -15,12 +15,12 @@ from pathlib import Path
 BASE_URL = "http://127.0.0.1:30020"
 
 
-def request(route, method="GET", data=None, *, timeout=120):
+def request(route, method="GET", data=None, *, timeout=120, base_url=BASE_URL):
     headers = {}
     if isinstance(data, dict):
         data = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(BASE_URL + route, data=data, method=method, headers=headers)
+    req = urllib.request.Request(base_url + route, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.status, response.read()
 
@@ -87,6 +87,21 @@ def check_http_protocols():
     assert samples.get(b'slimfaas_slimdata_http_requests_total{operation="raft",protocol="HTTP/2"}', 0) == 0, samples
 
 
+def wait_for_broadcast_replicas():
+    # The first dispatcher freezes the target set. A single entrypoint read
+    # can land on a gateway that discovered the second replica before its peers.
+    deadline = time.monotonic() + 90
+    while True:
+        ready = {port: json.loads(request("/status-function/fibonacci3", timeout=10,
+                                          base_url=f"http://127.0.0.1:{port}")[1])["NumberReady"]
+                 for port in (30021, 30022, 30023)}
+        if all(count == 2 for count in ready.values()):
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Expected two ready fibonacci3 replicas on each gateway. Last counts {ready}")
+        time.sleep(.25)
+
+
 def exercise_broadcast():
     def wait(route, ready):
         deadline = time.monotonic() + 90
@@ -98,7 +113,7 @@ def exercise_broadcast():
         raise TimeoutError(f"{route} did not reach expected state. Last response {value}")
 
     assert request("/function/fibonacci3/hello/broadcast")[1] == b"Hello broadcast!"
-    wait("/status-function/fibonacci3", lambda item: item["NumberReady"] == 2)
+    wait_for_broadcast_replicas()
     for stream, mode in (("replica-check", "BroadcastAll"), ("agent-responses", "BroadcastAny")):
         wait(f"/data/streams/{stream}/functions/fibonacci3",
              lambda item: item["Active"] and item["DeliveryMode"] == mode)
