@@ -245,6 +245,12 @@ metadata:
       }
 ```
 
+The `Shared.ScrapeMs` values above are the defaults. With [adaptive scraping](autoscaling.md#adaptive-scraping),
+the leader checks an idle worker every 5 s and an active one every second. If one
+worker reports a queue depth of 5, the rule stops new calls to that worker and
+the leader checks it every 250 ms. The rule reopens at a depth of 1 or less.
+If calls are waiting for the function, all its ready workers get the faster checks.
+
 | Sync.Mode | HTTP and SSE | Async when UseMetrics is false (default) |
 | --- | --- | --- |
 | `Default` (default) | Wait for readiness and use the existing least-connections proxy | Existing queue limits |

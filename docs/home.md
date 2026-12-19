@@ -46,6 +46,7 @@ The [Guided Tour](guided-tour.md) takes you through the core features with copya
 | Execute a task once or on a schedule | [Jobs](jobs.md) |
 | Store small state, counters or temporary artifacts | [Data Sets](data-sets.md) and [Data Files](data-files.md) |
 | Reduce idle replicas or scale out under load | [Autoscaling](autoscaling.md) |
+| Reduce metrics traffic on idle workers and react to capacity pressure | [Adaptive scraping](autoscaling.md#adaptive-scraping) |
 | Connect a worker over WebSocket | [Official clients](clients.md) |
 | Wake consumers from Kafka lag | [Kafka connector](kafka.md) |
 | Show a wake-up experience in a frontend | [Planet Saver](planet-saver.md) |

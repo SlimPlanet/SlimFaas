@@ -10,6 +10,12 @@
 
 # SlimFaas: The Slimmest, Simplest & Autoscaling-First Function-as-a-Service
 
+Scale idle functions to zero and cut polling overhead for the pods you keep warm.
+Enable [adaptive scraping for per-pod admission](docs/autoscaling.md#adaptive-scraping)
+to check idle workers every 5 seconds. For 100 pods with one metrics endpoint each,
+that's about **20 scrapes/s** compared with **400 scrapes/s** at a fixed 250 ms.
+When requests wait for capacity, SlimFaas switches to 250 ms for that function.
+
 <div align="center">
 
 [![Live Stream dashboard showing a cold start, queued work and two kinds of message delivery](docs/media/live-stream/preview.gif)](https://slimfaas.dev/#live-stream-dashboard)
@@ -87,9 +93,9 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
     - Configure scale-up/scale-down policies and stabilization windows inspired by HPA/KEDA.
 
 - **Integrated metrics scraping**
+    - With [per-pod admission](docs/functions.md#per-pod-admission), SlimFaas can check a pod nearing its limit every 250 ms while its active peers stay at 1 s. Try [routing inference streams by KV cache pressure](docs/guided-tour.md#route-streaming-inference-by-kv-cache-pressure).
     - SlimFaas scrapes annotated pod endpoints and explicitly configured external HTTP/HTTPS OpenMetrics sources.
-    - It stores only the **metric keys that are requested** in autoscaling triggers or debug queries.
-    - A single designated node scrapes and persists metrics; all other nodes read from the same store.
+    - The leader can use one HTTP request when admission and autoscaling checks are due on the same URL. The autoscaler stores only the metrics requested by triggers or debug queries.
 
 - **Debug-friendly**
     - `POST /debug/promql/eval` – evaluate a PromQL expression against the internal store and see the scalar result.

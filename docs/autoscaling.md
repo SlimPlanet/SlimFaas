@@ -21,6 +21,7 @@ Passive history and dashboard reads create no demand.
 5. [Configuring `N → M` scale (Prometheus AutoScaler)](#configuring-n--m-scale-prometheus-autoscaler)
 6. [PromQL support & current limitations](#promql-support--current-limitations)
 7. [Metrics scraping internals](#metrics-scraping-internals)
+   - [Adaptive scraping](#adaptive-scraping)
 8. [Debug HTTP endpoints](#debug-http-endpoints)
 9. [Decision algorithm details](#decision-algorithm-details)
 10. [Configuration examples](#configuration-examples)
@@ -724,26 +725,77 @@ promtool test rules tests/SlimFaas.Tests/Kubernetes/Fixtures/promql-conformance.
 
 ## Metrics scraping internals
 
-SlimFaas does not talk directly to Prometheus. Instead, it has its own lightweight
-scraping and storage pipeline that is optimized for autoscaling signals.
+The SlimFaas leader fetches metrics directly from HTTP endpoints. The autoscaler
+uses a history of regular samples to decide how many replicas to run.
+[Per-pod admission](functions.md#per-pod-admission) uses the latest reading from
+each worker to decide whether it can accept another request.
 
-At a high level:
+### Adaptive scraping
 
-- Only the **metrics HTTP endpoint** is called on your pods.
-- SlimFaas keeps in memory **only the metric keys that have been requested at least once**.
-- A single SlimFaas node is responsible for scraping and persisting metrics.
-- All nodes evaluate PromQL against a **shared, synchronized store** with a **30-minute retention window**.
-- Instant selectors ignore a series after it has missed **three configured scrape intervals**.
-  Explicit range selectors such as `[1m]` continue to use their own window.
+Each time SlimFaas checks capacity, the worker generates a metrics response
+and the leader downloads and parses it. If you keep workers warm between bursts,
+adaptive scraping saves network traffic and processing work by spacing out
+those checks. SlimFaas checks more often as capacity runs low.
 
----
+**How much traffic can you avoid?** Consider one function with 100 ready pods
+and one metrics endpoint per pod. Polling every 250 ms would generate 400
+requests per second. The default admission intervals target **95% fewer scrapes at idle**.
 
-### Scraping cycle (every 5 seconds)
+| Function state | Admission interval per target | Estimated scrapes/s |
+| --- | --- | ---: |
+| Scaled to zero | No pod to scrape | 0 |
+| Idle, no pressure | `Idle` · 5 s | 20 |
+| Serving requests, no pressure | `Active` · 1 s | 100 |
+| One pod at capacity, 99 active, no callers waiting | `Pressure` · 250 ms on one pod, 1 s on the rest | 103 |
+| Requests waiting for capacity | `Pressure` · 250 ms on all ready pods | 400 |
 
-Every 5 seconds, a background worker (`MetricsScrapingWorker`) runs on the
-**designated scraping node** and performs the following steps:
+Estimate each group's rate as `targets × 1000 / interval_ms`. One saturated pod
+adds three checks per second to an otherwise active function when no calls are waiting.
+These estimates cover admission alone. Response time, jitter, backoff after
+failures and the concurrency limit affect actual rates.
 
-1. Discover pods that:
+Try the [streaming inference demo](guided-tour.md#route-streaming-inference-by-kv-cache-pressure).
+A single prompt fills most of one worker's simulated KV cache while six of its
+seven request slots are still free. SlimFaas checks that worker more frequently,
+keeps its stream open and routes new calls to a second replica. The demo runs
+on a CPU.
+
+#### Configure the intervals
+
+Start with the [annotated workload](functions.md#per-pod-admission).
+In `SlimFaas/Admission`, set `Sync.Mode` to `Local` or `Strict`, or enable
+`Async.UseMetrics`. Supply a `Shared.MaxConcurrencyQuery` or at least one
+`Shared.Rules` entry. Static limits alone require no admission scrapes.
+Tune `Shared.ScrapeMs` in milliseconds within
+`50 ≤ Pressure ≤ Active ≤ Idle ≤ 300000`. A longer idle interval saves work
+between bursts but can leave the first request with an older capacity reading.
+
+Admission works without a scaling trigger. If the autoscaler also needs the
+same URL, the leader can share one GET when both checks are due. A faster
+regular scrape interval can limit the savings. Admission-only samples stay
+out of the autoscaler's history. At zero replicas, an independent
+[external wake-up source](#external-metrics-and-opt-in-wake-up) can still be polled.
+
+#### Measure the trade-off
+
+In the [mixed HTTP and streaming benchmark](reliability/2026-12-17/admission-final.md#local-and-metric-freshness)
+with `Local` admission, adaptive scraping reduced **scrape response bytes by 9.2%**
+compared with fixed 250 ms polling. Mean sample age at dispatch rose from
+157.1 ms to 195.6 ms. The more time workers spend under pressure, the closer
+the polling rate gets to the fixed baseline.
+
+Run the [admission benchmark](benchmarking.md#per-pod-admission) with the defaults,
+then repeat the same workload with all three intervals set to `250`. Compare
+[`scrape_bytes`, `sample_age` and `wait`](opentelemetry.md#http-admission)
+alongside worker CPU usage and network traffic before choosing intervals.
+
+### Regular autoscaling scrapes
+
+`MetricsScrapingWorker` follows `SlimFaas:MetricsScraping:ScrapeIntervalMilliseconds`
+(5 s in the shipped configuration) unless a function overrides it. The leader
+uses the following process for regular pod scrapes.
+
+1. It discovers pods that:
     - are part of your SlimFaas workloads, and
     - expose Prometheus-compatible HTTP metrics via annotations.
 
@@ -760,7 +812,7 @@ Every 5 seconds, a background worker (`MetricsScrapingWorker`) runs on the
    <scheme>://<pod-ip>:<port><path>
    ```
 
-3. It sends a **single HTTP GET** to the metrics endpoint of each such pod and
+3. It sends a **single HTTP GET** to each due metrics endpoint and
    parses the standard Prometheus exposition format:
 
    ```text
@@ -832,35 +884,11 @@ becomes requested.
 
 ### Scraping node, master node, and database synchronization
 
-In a SlimFaas cluster there are two important roles:
-
-- The **master node**
-  Responsible for orchestration and scaling decisions:
-    - runs `ReplicasService.CheckScaleAsync`,
-    - runs `ScaleReplicasWorker`,
-    - applies scaling changes to Kubernetes.
-
-- The **designated scraping node** (not the master)
-  Responsible for metrics ingestion:
-    - runs `MetricsScrapingWorker`,
-    - calls the metrics endpoints on your pods every 5 seconds,
-    - updates the in-memory `IMetricsStore`,
-    - periodically serializes the metrics store to the SlimFaas database
-      (for example under the key `metrics:store`).
-
-All **other** SlimFaas nodes, including the master, do **not** scrape your pods.
-Instead, they:
-
-1. Periodically read the serialized metrics store from the SlimFaas database.
-2. Hydrate their local `IMetricsStore` from this binary snapshot.
-3. Evaluate PromQL queries locally against this hydrated store
-   (for autoscaler triggers or debug requests).
-
-This architecture:
-
-- avoids hammering your functions with multiple scrapers,
-- keeps network traffic and CPU overhead low,
-- still allows every node to have a consistent view of recent metrics.
+The leader handles both scraping and scaling decisions. Adding gateways therefore
+does not multiply the number of scrapes against each worker. The leader updates
+the in-memory `IMetricsStore` and periodically saves a snapshot under `metrics:store`.
+Followers load the snapshot for local queries. Admission samples travel separately
+and retain their original collection time.
 
 ---
 
@@ -873,6 +901,8 @@ in seconds. On each scrape:
 - older buckets that fall outside the retention window are removed.
 
 By default, SlimFaas keeps **only 30 minutes of data** in the store.
+Instant selectors ignore a series after it has missed **three configured scrape intervals**.
+Explicit range selectors such as `[1m]` use their own window.
 
 Practical implications:
 
@@ -891,7 +921,8 @@ replacement.
 
 ### Admission and demand
 
-[Per-pod admission](functions.md#per-pod-admission) reuses the leader's target discovery, query evaluator and HTTP fetch when scaling and admission are both due. It can run without a scaling trigger. Sleeping pods have no scrape. Ready targets use idle, active and pressure intervals in milliseconds (defaults 5000, 1000, 250). Set `50 ≤ Pressure ≤ Active ≤ Idle ≤ 300000`. Near a threshold or while work waits, collection accelerates. Jitter, per-target backoff and bounded parallelism limit repeated polling. Fast samples stay separate from the scaler's regular history.
+The leader uses function demand and individual pod readings to set the
+[adaptive scraping](#adaptive-scraping) interval.
 
 For modes selecting a sync pod, gateways report disjoint waiting and executing counts. Ready and running durable work comes from the shared queue once. The worker moves each committed reservation from waiting to executing before fetching the body or visiting another function. This protects the serving replica from scale-down during a slow dispatch. Delayed retries enter demand when eligible. Pending requests remain visible even if every pod is blocked. Running streams protect active work during scale-down.
 
