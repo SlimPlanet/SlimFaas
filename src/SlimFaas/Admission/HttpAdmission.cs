@@ -51,6 +51,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     Task IHostedService.StartAsync(CancellationToken cancellationToken)
     {
         state.ReadQueues = data.Invoke;
+        state.ReadTerm = () => cluster.AuditTrail.Term;
         return Task.CompletedTask;
     }
 

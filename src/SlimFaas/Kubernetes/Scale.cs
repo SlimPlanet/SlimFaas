@@ -2,6 +2,9 @@ using System.Text.Json.Serialization;
 
 namespace SlimFaas.Kubernetes;
 
+[JsonConverter(typeof(JsonStringEnumConverter<HttpDemandMode>))]
+public enum HttpDemandMode { Auto, Static, Disabled }
+
 [JsonConverter(typeof(JsonStringEnumConverter<ScaleMetricType>))]
 public enum ScaleMetricType
 {
@@ -71,6 +74,9 @@ public record ScaleConfig
 
     // Si l'annotation n'est pas définie -> reste null (comportement demandé)
     public int? ReplicaMax { get; init; }
+
+    // Applies only to the built-in HTTP trigger of functions using per-pod admission.
+    public HttpDemandMode HttpDemand { get; init; } = HttpDemandMode.Auto;
 
     // Optional per-function metrics scrape interval. Null keeps the global value.
     public int? ScrapeIntervalMilliseconds { get; init; }

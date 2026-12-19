@@ -301,6 +301,27 @@ When strict requests compete for capacity, each gateway gives its oldest waiting
 
 Set `Async.UseMetrics` to `true` in any mode to apply both the rules and the capacity query to [durable HTTP delivery](async-functions.md#retry-and-concurrency). Pod selection needs directly addressable replicas. For Kubernetes keep `{pod_ip}` in the function URL. With a service URL, SlimFaas logs the name of each function that requires pod selection and excludes it from routing. Discovery continues for other functions. For static limits alone omit `Shared` and the scrape annotations. For example, `SlimFaas/Admission: '{"Sync":{"Mode":"Strict"}}'` needs no admission scrapes.
 
+To reuse a scaling expression, give the local trigger a unique `MetricName`
+and reference it in the admission rule. This example adapts the [inference demo](guided-tour.md#route-streaming-inference-by-kv-cache-pressure).
+Add both annotations alongside the worker's scrape settings.
+
+```yaml
+SlimFaas/Scale: |
+  {"Triggers":[{"MetricName":"kv","Query":"max(demo_kv_cache_blocks)","Threshold":75}]}
+SlimFaas/Admission: |
+  {
+    "Sync":{"Mode":"Strict"},
+    "Shared":{"Rules":[{"ScaleMetric":"kv","StopAt":80,"ResumeAt":30}]}
+  }
+```
+
+Choose either `Query` or `ScaleMetric` in each rule. The name is case-sensitive
+and must identify one local trigger on the same function. A named external
+source or a range query cannot serve as a pod reading. Scaling evaluates the
+expression across the function on its regular schedule. Admission evaluates
+it per pod with independent thresholds and adaptive intervals. Upgrade all
+gateways before deploying the new reference syntax.
+
 Use instant PromQL expressions over a single scrape of one pod, for example `max(worker_queue_depth)`. Range selectors such as `[30s]` are rejected. Use the existing autoscaler history for time windows. After a change of leader, pod identity or rule, a new evaluator keeps the rule closed until it observes a value at or below `ResumeAt`.
 
 The capacity gauge reports a nonnegative integer **total**. With five busy slots, a report of seven allows two more admissions. A report of twelve is capped at ten. A drop to four or zero pauses new calls while existing work continues. Each rule closes at or above `StopAt`, reopens at or below `ResumeAt` and keeps its state in between. All required rules must allow dispatch. Missing, invalid or expired required data blocks that pod. A sample expires two scrape intervals after collection. Gateways discard samples produced with a previous capacity query, rule set or scrape interval. A change to the metrics URL immediately invalidates the old capacity on the leader and followers, even when the pod UID stays the same. Admission waits for a valid sample from the new URL.
@@ -311,7 +332,7 @@ The leader speeds up collection for a waiting function or a pressured pod. It co
 
 The pending limit defaults to 128 **per function per gateway**. Zero disables waiting. A full waiting list returns 429. The wait budget begins with readiness or capacity waiting and defaults to `DefaultSync.HttpTimeout` (normally 120 seconds). Expiry returns 503. Waiting leaves request bodies in the bounded HTTP transport. Disconnecting removes the waiter. The wait budget ends at dispatch. The proxy forwards the upstream status, end-to-end headers and body, including SSE bytes, and aborts a truncated response. It never injects events or replays the stream.
 
-Scaling and `/debug/scaling/simulate` use the same HTTP demand calculation. A waiting request can wake a function. Running HTTP requests, open streams, committed queue deliveries and incomplete gateway reports prevent unsafe reductions. A new leader reads queue work from the replicated snapshot on its first pass.
+Scaling and `/debug/scaling/simulate` use the same [HTTP demand calculation](autoscaling.md#http-demand). By default, sustained waiting can request extra replicas using these pod limits. A waiting request can wake a function. Running HTTP requests, open streams, committed queue deliveries and incomplete gateway reports prevent unsafe reductions. A new leader reads queue work from the replicated snapshot on its first pass.
 
 Even without an annotation, the gateway rechecks the policy after protocol discovery. When Default starts tracking HTTP demand during discovery, the gateway counts the call through the end of the response. If a pod selection policy becomes active during readiness or discovery, the gateway returns 503 before sending. A new request uses the new policy. When a second replica becomes ready during protocol discovery, an existing strict request can still use its own charged slot on the original eligible pod.
 

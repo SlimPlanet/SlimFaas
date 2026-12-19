@@ -41,6 +41,7 @@ public class ReplicasService(
     private readonly bool _isTurnOnByDefault = slimFaasOptions.Value.PodScaledUpByDefaultWhenInfrastructureHasNeverCalled;
 
     private readonly Func<DateTime> _nowProvider = nowProvider ?? (() => DateTime.UtcNow);
+    private IReadOnlyDictionary<string, HttpScalingDemand>? _lastHttp;
 
     // On part du principe que DeploymentsInformations est (quasi) immuable.
     private DeploymentsInformations _deployments = new(
@@ -195,6 +196,7 @@ public class ReplicasService(
                 (missingEvaluation ??= new(StringComparer.Ordinal)).Add(name);
         }
         var environment = CaptureEnvironment(currentDeployments, nowUtc);
+        Volatile.Write(ref _lastHttp, environment.Http);
         long maximumTicks = environment.HttpTicks.Values.DefaultIfEmpty(0).Max();
         var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, environment.Work());
         diagnostics?.Retain(currentDeployments.Functions.AsValueEnumerable()
@@ -397,8 +399,10 @@ public class ReplicasService(
         var activity = historyHttpService.View;
         var peers = deployments.Functions.Any(f => f.Admission?.SelectPod == true)
             ? admission?.CapturePeers(deployments) : null;
+        var previous = Volatile.Read(ref _lastHttp);
         var http = peers is null ? null : deployments.Functions.Where(f => f.Admission?.SelectPod == true)
-            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
+            .ToDictionary(f => f.Deployment, f => HttpScalingDemand.Capture(f, admission!, peers,
+                previous?.GetValueOrDefault(f.Deployment)), StringComparer.Ordinal);
         HashSet<string>? blocked = null;
         var ticks = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var f in deployments.Functions)
@@ -414,7 +418,7 @@ public class ReplicasService(
                 if (f.DependsOn is { } dependencies) blocked.UnionWith(dependencies);
             }
             if (http?.TryGetValue(f.Deployment, out var observed) == true)
-                last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.RecentTicks));
+                last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.Demand.RecentTicks));
             ticks.Add(f.Deployment, last);
         }
         return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true, activity, blocked);
