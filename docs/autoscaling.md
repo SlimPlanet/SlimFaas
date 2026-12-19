@@ -21,7 +21,7 @@ Passive history and dashboard reads create no demand.
 5. [Configuring `N → M` scale (Prometheus AutoScaler)](#configuring-n--m-scale-prometheus-autoscaler)
 6. [PromQL support & current limitations](#promql-support--current-limitations)
 7. [Metrics scraping internals](#metrics-scraping-internals)
-   - [Adaptive scraping](#adaptive-scraping)
+   - [Adaptive scraping and per-pod routing](#adaptive-scraping)
 8. [Debug HTTP endpoints](#debug-http-endpoints)
 9. [Decision algorithm details](#decision-algorithm-details)
 10. [Configuration examples](#configuration-examples)
@@ -53,6 +53,10 @@ SlimFaas combines **two complementary autoscaling systems**:
     - an `AutoScaler` that computes the desired number of replicas based on metrics.
 
    Existing triggers run when `replicas > 0`. Triggers referencing an external source can also run at zero when `ScaleFromZero: true`.
+
+You can also use a Prometheus metric to decide **which running pods can take
+the next request**. [Adaptive scraping](#adaptive-scraping) refreshes those
+per-pod readings more often as workers approach their limits.
 
 After an election or loss of consensus, SlimFaas defers reductions until the
 leader has [synchronized activity](how-it-works.md#synchronizing-function-activity)
@@ -732,33 +736,25 @@ each worker to decide whether it can accept another request.
 
 ### Adaptive scraping
 
-Each time SlimFaas checks capacity, the worker generates a metrics response
-and the leader downloads and parses it. If you keep workers warm between bursts,
-adaptive scraping saves network traffic and processing work by spacing out
-those checks. SlimFaas checks more often as capacity runs low.
+**Keep using available capacity while a busy pod recovers.** Choose a Prometheus
+gauge that reflects the resource your application runs out of first. For example,
+one long inference request can fill a pod's KV cache even when the pod has
+several free request slots.
 
-**How much traffic can you avoid?** Consider one function with 100 ready pods
-and one metrics endpoint per pod. Polling every 250 ms would generate 400
-requests per second. The default admission intervals target **95% fewer scrapes at idle**.
+The [streaming inference demo](guided-tour.md#route-streaming-inference-by-kv-cache-pressure)
+uses the same PromQL expression, `max(demo_kv_cache_blocks)`, for two decisions.
+It simulates the cache on a CPU.
 
-| Function state | Admission interval per target | Estimated scrapes/s |
-| --- | --- | ---: |
-| Scaled to zero | No pod to scrape | 0 |
-| Idle, no pressure | `Idle` · 5 s | 20 |
-| Serving requests, no pressure | `Active` · 1 s | 100 |
-| One pod at capacity, 99 active, no callers waiting | `Pressure` · 250 ms on one pod, 1 s on the rest | 103 |
-| Requests waiting for capacity | `Pressure` · 250 ms on all ready pods | 400 |
+| Decision | Scope | What happens when one worker reports 90 blocks |
+| --- | --- | --- |
+| Which pod can serve a new call? | `SlimFaas/Admission` evaluates each pod separately | At 80 blocks, that pod stops receiving new synchronous calls. Its open stream continues. Other eligible pods can take new calls. |
+| How many pods should run? | `SlimFaas/Scale` evaluates the maximum across the function | With a target of 75 blocks, `ceil(90 / 75)` requests two replicas. |
 
-Estimate each group's rate as `targets × 1000 / interval_ms`. One saturated pod
-adds three checks per second to an otherwise active function when no calls are waiting.
-These estimates cover admission alone. Response time, jitter, backoff after
-failures and the concurrency limit affect actual rates.
-
-Try the [streaming inference demo](guided-tour.md#route-streaming-inference-by-kv-cache-pressure).
-A single prompt fills most of one worker's simulated KV cache while six of its
-seven request slots are still free. SlimFaas checks that worker more frequently,
-keeps its stream open and routes new calls to a second replica. The demo runs
-on a CPU.
+As the first pod approaches the threshold, the leader checks it more often.
+Once a sample shows 30 blocks or fewer, the cache rule reopens and the pod can
+take work again if its other limits allow it. Leave enough headroom for usage
+to grow between samples. A threshold on a sampled gauge cannot enforce a hard
+memory limit.
 
 #### Configure the intervals
 
@@ -775,6 +771,23 @@ same URL, the leader can share one GET when both checks are due. A faster
 regular scrape interval can limit the savings. Admission-only samples stay
 out of the autoscaler's history. At zero replicas, an independent
 [external wake-up source](#external-metrics-and-opt-in-wake-up) can still be polled.
+
+#### Estimate polling overhead
+
+For 100 ready pods with one endpoint each, fixed 250 ms polling targets 400
+scrapes per second. At idle, the default admission intervals target **95% fewer
+scrapes**. The estimates below cover admission alone.
+
+| Function state | Admission interval per target | Estimated scrapes/s |
+| --- | --- | ---: |
+| Scaled to zero | No pod to scrape | 0 |
+| Idle, no pressure | `Idle` · 5 s | 20 |
+| Serving requests, no pressure | `Active` · 1 s | 100 |
+| One pod at capacity, 99 active, no callers waiting | `Pressure` · 250 ms on one pod, 1 s on the rest | 103 |
+| Requests waiting for capacity | `Pressure` · 250 ms on all ready pods | 400 |
+
+Estimate each group's rate as `targets × 1000 / interval_ms`. Response time,
+jitter, backoff after failures and the concurrency limit affect actual rates.
 
 #### Measure the trade-off
 
