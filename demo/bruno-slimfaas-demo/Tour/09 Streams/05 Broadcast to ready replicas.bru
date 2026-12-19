@@ -17,7 +17,8 @@ body:json {
 script:pre-request {
   const base = bru.getEnvVar("baseUrl");
   const read = path => bru.sendRequest({ method: "GET", url: base + path });
-  await read("/function/fibonacci3/hello/broadcast");
+  const wake = await bru.sendRequest({ method: "POST", url: base + "/wake-function/fibonacci3" });
+  if (wake.status !== 204) throw new Error("Could not wake fibonacci3: HTTP " + wake.status);
   const deadline = Date.now() + 120000;
   while ((await read("/status-function/fibonacci3")).data.NumberReady !== 2) {
     if (Date.now() > deadline) throw new Error("Expected two ready fibonacci3 replicas");
