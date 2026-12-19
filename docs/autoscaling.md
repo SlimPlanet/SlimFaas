@@ -326,6 +326,9 @@ Main fields:
 - `ReplicaMax`
   Maximum number of pods SlimFaas may ever scale this function to. `null` means no hard cap.
 
+- [`HttpDemand`](#http-demand)
+  Optional mode for the built-in HTTP trigger when admission selects pods.
+
 - `ScrapeIntervalMilliseconds`
   Optional scrape cadence for this function, from `1000` to `300000` milliseconds.
   When omitted, the global `SlimFaas:MetricsScraping:ScrapeIntervalMilliseconds`
@@ -931,6 +934,44 @@ rates, quantiles and queue peaks, without trying to be a full Prometheus
 replacement.
 
 ---
+
+### HTTP demand
+
+With `Sync.Mode` set to `Local` or `Strict`, or with `Async.UseMetrics` enabled,
+SlimFaas adds an `http_demand` trigger. It works even if you omit `SlimFaas/Scale`.
+The trigger uses the existing admission samples and gateway reports.
+
+Suppose a pod has a configured ceiling of ten requests. It reports four slots,
+four calls are running and three are waiting. **The default mode requests a
+second replica** when the shortage persists for two scaling passes. If a
+second worker already has three free slots, the waiting calls fit.
+
+| `SlimFaas/Scale` field | HTTP replica recommendation |
+| --- | --- |
+| `"HttpDemand":"Auto"` (default) | Use observed limits for waiting work on paths that use admission metrics. Use the static calculation at zero, without applicable metrics or without waiting work. |
+| `"HttpDemand":"Static"` | Keep the previous `ceil((waiting + executing) / NumberParallelRequestPerPod)` calculation. In the example this gives one replica. |
+| `"HttpDemand":"Disabled"` | Omit the built-in HTTP trigger. Explicit triggers, activity wake-up, dependency handling and protection for active calls remain in effect. |
+
+For example, set `SlimFaas/Scale: '{"HttpDemand":"Static","ReplicaMax":8}'`
+to keep the previous HTTP calculation and limit scaling to eight replicas.
+
+In `Auto`, a ready worker contributes its reported total capped by
+`NumberParallelRequestPerPod`. A closed rule contributes zero on the path it
+protects. The leader counts shared slots once, allows for executing work and
+limits additional demand to the remaining function concurrency budget.
+For a sustained deficit, it divides the missing slots by the mean positive
+worker limit and rounds up. It waits for additional capacity before using a
+larger replica count as the basis for another increase. If all workers are
+blocked, it tries one extra replica. A persistent zero cannot cause a new
+increase on every pass.
+
+During startup, incomplete gateway reports or missing, expired or invalid
+required samples, the capacity calculation holds the current replica count.
+Other triggers can still increase it. The largest recommendation goes through
+the usual replica bounds, policies and stabilization. Inspect `http_demand` in
+`POST /debug/scaling/simulate`. Its `Value` is total demand, `Threshold` is the
+static per-pod ceiling, and `Detail` explains any capacity-based `RawTarget`.
+Previews do not count as scaling passes.
 
 ### Admission and demand
 

@@ -72,12 +72,12 @@ public sealed class ScalingSimulationService(IReplicasService replicas, AutoScal
                 Triggers = result.Triggers.Select(t => t with
                 {
                     Simulated = overrides.TryGetValue(t.Index, out var change) && change.Value.HasValue,
-                    Detail = t.State == "InvalidMetric" ? "No usable matching data, an invalid value or an invalid query. Only already collected metrics are available." : null
+                    Detail = t.State == "InvalidMetric" ? "No usable matching data, an invalid value or an invalid query. Only already collected metrics are available." : t.Detail
                 }).ToArray()
             };
             return new(new DateTimeOffset(now).ToUnixTimeMilliseconds(), current with { Application = "Preview" },
                 result with { Application = "Preview" },
-                ["One decision only; dependency readiness, HTTP activity and histories are frozen at capture time.",
+                ["One decision only. Dependency readiness, HTTP activity, observed pod capacity and histories are frozen at capture time.",
                  "Queries use already collected metrics. No exporter is contacted and no metric is registered.",
                  "Preview targets are not sent to the orchestrator; future scheduling success is not predicted."]);
         }

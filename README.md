@@ -16,6 +16,8 @@ slots, [per-pod admission](docs/functions.md#which-pod-gets-the-next-request)
 can send the next five requests to the second pod.
 [Adaptive scraping](docs/autoscaling.md#adaptive-scraping) checks busy pods
 more often so they can accept new work as capacity returns.
+If requests keep waiting, [HTTP scaling](docs/autoscaling.md#http-demand)
+uses those same pod limits to size the function. No extra query is required.
 
 <div align="center">
 

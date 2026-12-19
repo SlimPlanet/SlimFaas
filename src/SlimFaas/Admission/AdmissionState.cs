@@ -65,6 +65,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     internal IEnumerable<KeyValuePair<string, FunctionLoad>> Loads => _loads;
     private readonly ConcurrentDictionary<(string Function, string Pod), PodSample> _samples = new();
     internal Func<SlimDataPayload>? ReadQueues { get; set; }
+    internal Func<long>? ReadTerm { get; set; }
     private long _sequence;
     internal TimeProvider Clock { get; } = timeProvider ?? TimeProvider.System;
     internal long Now => Clock.GetUtcNow().ToUnixTimeMilliseconds();
@@ -77,31 +78,35 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         (!string.IsNullOrEmpty(pod.EndpointUrl) || !string.IsNullOrEmpty(pod.Ip) && pod.Ports is { Count: > 0 });
 
     internal sealed record PeerView(bool Incomplete, ImmutableDictionary<string, HttpDemand>[] Values,
-        SlimDataPayload? Queues, long NowTicks);
+        SlimDataPayload? Queues, long NowTicks, long Term);
     internal PeerView CapturePeers(DeploymentsInformations? inventory = null)
     {
         lock (_publication)
         {
             long now = Now;
+            long term = ReadTerm?.Invoke() ?? _term;
             bool changed = inventory is not null && !ReferenceEquals(inventory, _retained) &&
                 (inventory.SlimFaas.Pods.Any(p => p.IsTerminating) ||
                  !_membership.SetEquals(inventory.SlimFaas.Pods.Select(p => (p.Name, p.Uid))));
             bool incomplete = changed || _draining || _expected.Any(node => !_peers.TryGetValue(node, out var peer) ||
-                peer.Term != _term || !peer.Complete || now - peer.ScanStarted >= LifetimeMs);
-            return new(incomplete, _peers.Values.Where(p => p.Term == _term && now - p.Seen < LifetimeMs)
-                .Select(p => p.Values).ToArray(), ReadQueues?.Invoke(), Clock.GetUtcNow().Ticks);
+                peer.Term != term || !peer.Complete || now - peer.ScanStarted >= LifetimeMs);
+            return new(incomplete, _peers.Values.Where(p => p.Term == term && now - p.Seen < LifetimeMs)
+                .Select(p => p.Values).ToArray(), ReadQueues?.Invoke(), Clock.GetUtcNow().Ticks, term);
         }
     }
 
-    internal HttpDemand Demand(string name, PeerView? view = null)
+    internal HttpDemand Demand(string name, PeerView? view = null) => Demand(name, view ?? CapturePeers(), out _);
+
+    internal HttpDemand Demand(string name, PeerView view, out int queuedWaiting)
     {
-        view ??= CapturePeers();
+        queuedWaiting = 0;
         var local = Load(name).Snapshot();
         int waiting = local.Waiting, running = local.Executing;
         // The committed queue survives elections and is counted once per view.
         if (view.Queues is { } data && data.Queue("Queue:" + name) is { Count: > 0 } queue)
         {
-            waiting += queue.Counts(view.NowTicks, includeProtected: false).Available;
+            queuedWaiting = queue.Counts(view.NowTicks, includeProtected: false).Available;
+            waiting += queuedWaiting;
             running += queue.Running(view.NowTicks);
         }
         long recent = 0;
@@ -269,6 +274,10 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             ? sample : null;
 
     internal int Limit(DeploymentInformation f, PodInformation pod, bool asyncPath, out PodSample? sample)
+        => ObservedLimit(f, pod, asyncPath, out sample) ?? 0;
+
+    // Unknown telemetry closes admission, but is not evidence that a worker is saturated.
+    internal int? ObservedLimit(DeploymentInformation f, PodInformation pod, bool asyncPath, out PodSample? sample)
     {
         sample = null;
         int limit = f.NumberParallelRequestPerPod;
@@ -276,7 +285,9 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
             return limit;
         sample = Sample(f.Deployment, Identity(pod));
         if (sample is null || sample.Policy != config.Shared.Version || sample.MetricsUrl != pod.MetricsTarget() ||
-            config.UsesRules(asyncPath) && sample.Eligible != true) return 0;
+            config.UsesRules(asyncPath) && sample.Eligible is null ||
+            config.UsesCapacity(asyncPath) && sample.Capacity is null) return null;
+        if (config.UsesRules(asyncPath) && sample.Eligible == false) return 0;
         return config.UsesCapacity(asyncPath) ? Math.Min(sample.Capacity ?? 0, limit) : limit;
     }
 }
