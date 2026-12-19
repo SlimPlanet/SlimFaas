@@ -26,7 +26,8 @@ internal interface IScalerProvider
     ValueTask<ScalerResult> GetAsync(ScalerContext context, CancellationToken cancellationToken);
 }
 
-internal sealed record ScalerTriggerResult(ScaleTrigger Trigger, ScalerResult Result, int Index = -1);
+internal sealed record ScalerTriggerResult(ScaleTrigger Trigger, ScalerResult Result, int Index = -1,
+    int? CapacityTarget = null, string? Detail = null);
 
 internal sealed record ScalerEvaluation(IReadOnlyList<ScalerTriggerResult> Triggers)
 {

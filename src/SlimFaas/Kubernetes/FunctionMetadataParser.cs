@@ -103,6 +103,7 @@ public static class FunctionMetadataParser
             annotations,
             FunctionAnnotationNames.DefaultVisibility,
             FunctionVisibility.Public);
+        var scale = ParseScale(annotations);
 
         return new FunctionMetadata(
             ParseConfiguration(annotations),
@@ -127,14 +128,14 @@ public static class FunctionMetadataParser
                 FunctionVisibility.Public,
                 static (value, itemVisibility) => new PathVisibility(value, itemVisibility)),
             ParseEnum(annotations, FunctionAnnotationNames.DefaultTrust, FunctionTrust.Trusted),
-            ParseScale(annotations),
+            scale,
             ParseInt(annotations, FunctionAnnotationNames.NumberParallelRequestPerPod, 10, minimum: 1),
             ParseStreams(annotations, visibility),
             ParseStreamMaxAge(annotations),
             ParseInt(annotations, FunctionAnnotationNames.StreamMaxLength, 100000, minimum: 1),
             annotations.ContainsKey(FunctionAnnotationNames.Admission)
                 ? (ParseOptionalJson(annotations, FunctionAnnotationNames.Admission, AdmissionPolicyJson.Default.AdmissionPolicy)
-                    ?? throw new FormatException("SlimFaas/Admission requires a JSON object.")).Validate()
+                    ?? throw new FormatException("SlimFaas/Admission requires a JSON object.")).Validate(scale)
                 : null);
     }
 
@@ -240,6 +241,8 @@ public static class FunctionMetadataParser
     public static ScaleConfig NormalizeScaleConfig(ScaleConfig? scale)
     {
         scale ??= new ScaleConfig();
+        if (!Enum.IsDefined(scale.HttpDemand))
+            throw new FormatException("SlimFaas/Scale.HttpDemand must be Auto, Static or Disabled.");
         if (scale.ScrapeIntervalMilliseconds is { } scrapeInterval &&
             scrapeInterval is < ScaleConfig.MinimumScrapeIntervalMilliseconds or
                 > ScaleConfig.MaximumScrapeIntervalMilliseconds)
