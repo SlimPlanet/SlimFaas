@@ -10,6 +10,13 @@
 
 # SlimFaas: The Slimmest, Simplest & Autoscaling-First Function-as-a-Service
 
+**Route requests to pods with spare capacity using the Prometheus metrics you choose.**
+If one pod is full with two requests and another is using three of its eight
+slots, [per-pod admission](docs/functions.md#which-pod-gets-the-next-request)
+can send the next five requests to the second pod.
+[Adaptive scraping](docs/autoscaling.md#adaptive-scraping) checks busy pods
+more often so they can accept new work as capacity returns.
+
 <div align="center">
 
 [![Live Stream dashboard showing a cold start, queued work and two kinds of message delivery](docs/media/live-stream/preview.gif)](https://slimfaas.dev/#live-stream-dashboard)
@@ -65,6 +72,20 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
 
 ## Why Use SlimFaas?
 
+### Make the most of each pod
+
+Choose a Prometheus metric that reflects your workload's bottleneck. SlimFaas
+evaluates your PromQL expression separately for each pod. You can set a dynamic
+concurrency limit, pause new requests at a threshold, or combine both.
+
+In the [streaming inference demo](docs/guided-tour.md#route-streaming-inference-by-kv-cache-pressure),
+one long prompt uses 90 simulated KV cache blocks while six of seven request
+slots are still free. The rule on `max(demo_kv_cache_blocks)` pauses new
+synchronous calls to that pod at 80 blocks. **A second pod handles the next three prompts while the first
+keeps streaming.** At 30 blocks or less, the first pod can accept work again.
+
+[Configure routing with your own metrics](docs/functions.md#per-pod-admission) · [Tune adaptive scraping](docs/autoscaling.md#adaptive-scraping)
+
 ### 🚀 Autoscaling that actually understands your traffic
 
 - **Scale-to-zero & wake-up**
@@ -87,9 +108,9 @@ It’s designed to be **fast**, **simple**, and **extremely slim** — with a ve
     - Configure scale-up/scale-down policies and stabilization windows inspired by HPA/KEDA.
 
 - **Integrated metrics scraping**
+    - By default, adaptive scraping checks a pod under pressure every 250 ms, active pods every second and idle pods every 5 seconds.
     - SlimFaas scrapes annotated pod endpoints and explicitly configured external HTTP/HTTPS OpenMetrics sources.
-    - It stores only the **metric keys that are requested** in autoscaling triggers or debug queries.
-    - A single designated node scrapes and persists metrics; all other nodes read from the same store.
+    - The leader can use one HTTP request when admission and autoscaling checks are due on the same URL. The autoscaler stores only the metrics requested by triggers or debug queries.
 
 - **Debug-friendly**
     - `POST /debug/promql/eval` – evaluate a PromQL expression against the internal store and see the scalar result.

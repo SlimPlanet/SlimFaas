@@ -223,11 +223,26 @@ Every section is optional. When a section or property is omitted, SlimFaas appli
 
 ### Per-pod admission
 
-A Ready pod may have a full worker pool. Omit `SlimFaas/Admission` to keep existing routing and queue behavior. To bound waiting and share a pool across gateways, apply these annotations to the function workload. Set the scrape port to the worker's metrics port.
+**Decide which pods can take the next request using your own Prometheus metrics.**
+A Ready pod may have a full worker pool. SlimFaas evaluates instant PromQL
+expressions against each pod's own `/metrics` response, so a busy pod can finish
+its work while other replicas keep accepting calls.
+
+| What the worker reports | How to use it |
+| --- | --- |
+| Total requests it can run concurrently | Set `Shared.MaxConcurrencyQuery` to `max(application_max_concurrency)`. Each pod can advertise a different limit and change it over time. |
+| A resource approaching saturation | Use `Shared.Rules` to pause and resume new work based on a gauge such as `max(worker_queue_depth)` or [KV cache usage](guided-tour.md#route-streaming-inference-by-kv-cache-pressure). |
+
+Use either mechanism or combine them. The example below applies both to HTTP
+requests, SSE streams and queued HTTP deliveries. Replace the gauge names with
+metrics your workers expose and set the scrape port accordingly. On Kubernetes,
+place this `metadata` block under the workload's `spec.template`. Omit
+`SlimFaas/Admission` to keep existing routing and queue behavior.
 
 ```yaml
 metadata:
   annotations:
+    SlimFaas/Function: "true"
     SlimFaas/NumberParallelRequest: "100"
     SlimFaas/NumberParallelRequestPerPod: "10"
     prometheus.io/scrape: "true"
@@ -244,6 +259,35 @@ metadata:
         "Async": {"UseMetrics":true}
       }
 ```
+
+#### Which pod gets the next request?
+
+Suppose five requests arrive together and three ready pods report these values
+with the configuration above.
+
+| Pod | In flight | Reported limit | Queue depth | New requests it can take |
+| --- | ---: | ---: | ---: | --- |
+| A | 2 | 2 | 0 | 0 · All slots are in use |
+| B | 3 | 8 | 1 | **5** · The rule is open and five slots are free |
+| C | 1 | 10 | 5 | 0 · The queue has reached `StopAt` |
+
+**Pod B gets the next request**, even though it already has the most calls in
+flight. If the reported limits and queue depths hold, it can take all five
+additional requests. Pod C keeps its existing call and can take new ones
+once its queue falls to `ResumeAt` (1) or below.
+
+The metrics determine eligibility and capacity. For synchronous calls in
+`Local` and `Strict` modes, the gateway selects an eligible pod with the fewest
+active calls it tracks. In `Strict` mode it also reserves a slot against the
+shared pod and function limits. If every pod is full, synchronous calls can
+wait within the configured limits and queued deliveries stay queued.
+
+[Adaptive scraping](autoscaling.md#adaptive-scraping) lets the leader detect
+when capacity returns. With the defaults above, it checks a pod under pressure
+every 250 ms. When calls wait for the function, it checks all its ready pods
+at that rate.
+
+#### Choose how gateways share capacity
 
 | Sync.Mode | HTTP and SSE | Async when UseMetrics is false (default) |
 | --- | --- | --- |

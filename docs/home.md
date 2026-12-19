@@ -2,6 +2,11 @@
 
 Bring an HTTP application, call it when you need it, and let idle workloads scale down. SlimFaas provides routing, wake-up, asynchronous queues, events, jobs and temporary data APIs in a native .NET application.
 
+**Use the capacity of each pod.** Choose the Prometheus metrics that tell you when
+a worker is full. [Per-pod admission](functions.md#per-pod-admission) routes new
+requests to workers with room to spare. [Adaptive scraping](autoscaling.md#adaptive-scraping)
+checks saturated workers more often to detect when capacity returns.
+
 - [Get Started with **Kubernetes**](get-started-kubernetes.md)
   Deploy beside your workloads with a persistent three-node cluster.
 - [Get Started **in Local**](get-started-local.md)
@@ -46,6 +51,7 @@ The [Guided Tour](guided-tour.md) takes you through the core features with copya
 | Execute a task once or on a schedule | [Jobs](jobs.md) |
 | Store small state, counters or temporary artifacts | [Data Sets](data-sets.md) and [Data Files](data-files.md) |
 | Reduce idle replicas or scale out under load | [Autoscaling](autoscaling.md) |
+| Route requests by queue depth, concurrency or KV cache usage | [Per-pod admission](functions.md#per-pod-admission) |
 | Connect a worker over WebSocket | [Official clients](clients.md) |
 | Wake consumers from Kafka lag | [Kafka connector](kafka.md) |
 | Show a wake-up experience in a frontend | [Planet Saver](planet-saver.md) |
