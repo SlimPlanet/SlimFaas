@@ -82,6 +82,14 @@ public class OpenApiSchemaExpander(JsonElement root, int maxDepth = 64)
         if (depth > _maxDepth)
             return new Dictionary<string, object> { ["$ref"] = "#", ["truncated"] = true };
 
+        // ----- Boolean schemas (OpenAPI 3.1) -----------------------------
+        // true accepts anything and false accepts nothing: keep them as the empty schema and { "not": {} }
+        // instead of the generic object stub below.
+        if (schema.ValueKind == JsonValueKind.True)
+            return new Dictionary<string, object>();
+        if (schema.ValueKind == JsonValueKind.False)
+            return new Dictionary<string, object> { ["not"] = new Dictionary<string, object>() };
+
         // ----- $ref ------------------------------------------------------
         if (schema.TryGetProperty("$ref", out var refProp))
         {
@@ -130,6 +138,9 @@ public class OpenApiSchemaExpander(JsonElement root, int maxDepth = 64)
 
                 if (expanded is Dictionary<string, object> dict)
                 {
+                    // A boolean schema has no type: drop the object stub so that true is not narrowed to objects.
+                    if (FollowRefs(resolved, depth + 1) is { ValueKind: JsonValueKind.True or JsonValueKind.False })
+                        placeholder.Remove("type");
                     foreach (var kv in dict)
                         placeholder[kv.Key] = kv.Value;
                     MergeSiblingMetadata(schema, placeholder);
@@ -330,6 +341,115 @@ public class OpenApiSchemaExpander(JsonElement root, int maxDepth = 64)
         // If really empty, return a generic stub
         MergeSiblingMetadata(schema, resultDict);
         return resultDict.Count > 0 ? resultDict : new Dictionary<string, object> { ["type"] = type ?? "object" };
+    }
+
+    /// <summary>
+    /// True when a JSON object is a valid value for the schema. Follows local $ref, anyOf/oneOf (any member) and
+    /// allOf (every member), and reads OpenAPI 3.1 type unions such as ["string", "object"]. A schema without a
+    /// type is unconstrained unless it has object keywords.
+    /// </summary>
+    public bool AllowsObject(JsonElement schema) => AllowsObject(schema, 0);
+
+    private bool AllowsObject(JsonElement schema, int depth)
+    {
+        if (schema.ValueKind == JsonValueKind.True) return true;
+        if (schema.ValueKind != JsonValueKind.Object) return false;
+        // Too deep or unresolvable: do not reject what we cannot prove invalid.
+        if (depth > _maxDepth) return true;
+
+        if (schema.TryGetProperty("$ref", out var refProp) && refProp.ValueKind == JsonValueKind.String)
+        {
+            try
+            {
+                return AllowsObject(ResolveRef(refProp.GetString()!), depth + 1);
+            }
+            catch (ArgumentException)
+            {
+                return true;
+            }
+        }
+
+        if (schema.TryGetProperty("type", out var type))
+        {
+            var allowed = type.ValueKind switch
+            {
+                JsonValueKind.String => type.GetString() == "object",
+                JsonValueKind.Array => type.EnumerateArray()
+                    .Any(t => t.ValueKind == JsonValueKind.String && t.GetString() == "object"),
+                _ => true
+            };
+            if (!allowed) return false;
+        }
+        else if (schema.TryGetProperty("enum", out var enumValues) && enumValues.ValueKind == JsonValueKind.Array)
+        {
+            if (!enumValues.EnumerateArray().Any(v => v.ValueKind == JsonValueKind.Object)) return false;
+        }
+
+        if (schema.TryGetProperty("anyOf", out var anyOf) && anyOf.ValueKind == JsonValueKind.Array &&
+            !anyOf.EnumerateArray().Any(item => AllowsObject(item, depth + 1)))
+            return false;
+
+        if (schema.TryGetProperty("oneOf", out var oneOf) && oneOf.ValueKind == JsonValueKind.Array &&
+            !oneOf.EnumerateArray().Any(item => AllowsObject(item, depth + 1)))
+            return false;
+
+        if (schema.TryGetProperty("allOf", out var allOf) && allOf.ValueKind == JsonValueKind.Array &&
+            !allOf.EnumerateArray().All(item => AllowsObject(item, depth + 1)))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// The members of an OpenAPI 3.1 type union such as ["object", "null"], following local $ref, or null when the
+    /// schema declares a single type or none. ExpandSchema keeps only one member of the union.
+    /// </summary>
+    public string[]? TypeUnion(JsonElement schema)
+    {
+        if (FollowRefs(schema, 0) is not { ValueKind: JsonValueKind.Object } target ||
+            !target.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.Array)
+            return null;
+
+        var members = type.EnumerateArray()
+            .Where(t => t.ValueKind == JsonValueKind.String)
+            .Select(t => t.GetString()!)
+            .ToArray();
+        return members.Length > 1 ? members : null;
+    }
+
+    /// <summary>
+    /// The enum values of the schema as declared, following local $ref, or null when it has none. ExpandSchema turns
+    /// them into strings and drops null.
+    /// </summary>
+    public object[]? DeclaredEnum(JsonElement schema)
+    {
+        if (FollowRefs(schema, 0) is not { ValueKind: JsonValueKind.Object } target ||
+            !target.TryGetProperty("enum", out var values) || values.ValueKind != JsonValueKind.Array)
+            return null;
+
+        return values.EnumerateArray().Select(value => (object)value.Clone()).ToArray();
+    }
+
+    // The schema a chain of local $ref leads to, or null when a reference cannot be resolved or the chain is too deep.
+    private JsonElement? FollowRefs(JsonElement schema, int depth)
+    {
+        for (; depth <= _maxDepth; depth++)
+        {
+            if (schema.ValueKind != JsonValueKind.Object ||
+                !schema.TryGetProperty("$ref", out var refProp) || refProp.ValueKind != JsonValueKind.String)
+                return schema;
+
+            try
+            {
+                schema = ResolveRef(refProp.GetString()!);
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     private static string UnescapeJsonPointer(string token) =>
