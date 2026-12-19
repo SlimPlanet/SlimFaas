@@ -51,6 +51,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     Task IHostedService.StartAsync(CancellationToken cancellationToken)
     {
         state.ReadQueues = data.Invoke;
+        state.ReadTerm = () => cluster.AuditTrail.Term;
         return Task.CompletedTask;
     }
 
@@ -347,24 +348,14 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         // The common saturated sync path needs neither a boxed enumerator nor
         // a per-pod dictionary. Every synchronous claim counts immediately.
         if (budget.Grants.Count >= budget.Maximum) return empty;
-        var byUid = new Dictionary<string, int>(StringComparer.Ordinal);
-        int occupied = 0;
-        foreach (var slot in budget.Slots)
-        {
-            if (!slot.CountsAt(now)) continue;
-            if (++occupied >= budget.Maximum) return empty;
-            byUid[slot.Incarnation] = byUid.GetValueOrDefault(slot.Incarnation) + 1;
-        }
-        var targets = DurableStreamStore.CountRunning(payload, function, out int streams);
-        var queue = payload.Queue("Queue:" + function);
-        int remaining = budget.Maximum - occupied - streams - queue.Running(now);
+        var occupancy = HttpOccupancy.Capture(payload, function, budget, now);
+        int remaining = budget.Maximum - occupancy.Total();
         if (remaining <= 0) return empty;
         HashSet<(string Uid, string Target)> eligible = [];
         foreach (var policy in budget.Pods)
         {
             if (!(asyncPath ? policy.Async : policy.Sync)) continue;
-            int used = byUid.GetValueOrDefault(policy.Incarnation) + targets.GetValueOrDefault(policy.Target) +
-                queue.Running(now, policy.Target);
+            int used = occupancy.OnPod(policy.Incarnation, policy.Target);
             if (used >= policy.Capacity) continue;
             available += Math.Min(remaining - available, policy.Capacity - used);
             eligible.Add((policy.Incarnation, policy.Target));
@@ -417,24 +408,13 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         {
             // Queue snapshots omit durable streams and live sync slots left
             // behind after disabling Strict. Count them once for all targets.
-            var streams = DurableStreamStore.CountRunning(payload, f.Deployment, out int occupied);
-            var reservations = payload.Queue("Queue:" + f.Deployment);
-            occupied += Math.Max(running.Count, reservations.Running(now));
-            var slots = new Dictionary<string, int>(StringComparer.Ordinal);
-            if (budget is not null)
-                foreach (var slot in budget.Slots)
-                    if (slot.CountsAt(now))
-                    {
-                        occupied++;
-                        slots[slot.Incarnation] = slots.GetValueOrDefault(slot.Incarnation) + 1;
-                    }
-            count = Math.Min(count, f.NumberParallelRequest - occupied);
+            var occupancy = HttpOccupancy.Capture(payload, f.Deployment, budget, now);
+            count = Math.Min(count, f.NumberParallelRequest - occupancy.Total(running.Count));
             if (count <= 0) return [];
             foreach (var candidate in f.Pods)
             {
                 string key = Proxy.RoutingTarget(candidate);
-                counts[key] = Math.Max(counts.GetValueOrDefault(key), reservations.Running(now, key)) +
-                    streams.GetValueOrDefault(key) + slots.GetValueOrDefault(AdmissionState.Identity(candidate));
+                counts[key] = occupancy.OnPod(AdmissionState.Identity(candidate), key, counts.GetValueOrDefault(key));
             }
         }
         foreach (var pod in f.Pods.Where(AdmissionState.Ready)

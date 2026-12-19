@@ -64,6 +64,63 @@ public sealed class AdmissionTests
             new Dictionary<string, string> { ["SlimFaas/Admission"] = json }, "worker"));
 
     [Fact]
+    public void Scale_metric_reuses_the_query_and_keeps_independent_pod_thresholds()
+    {
+        var annotations = new Dictionary<string, string>
+        {
+            ["SlimFaas/Scale"] = """{"Triggers":[{"MetricName":"kv","Query":"max(blocks)","Threshold":75}]}""",
+            ["SlimFaas/Admission"] = """{"Sync":{"Mode":"Local"},"Shared":{"Rules":[{"ScaleMetric":"kv","StopAt":80,"ResumeAt":30}]}}"""
+        };
+        var metadata = FunctionMetadataParser.Parse(annotations, "worker");
+        var shared = metadata.Admission!.Shared;
+        var inline = new SharedAdmission { Rules = [new("max(blocks)", 80, 30)] };
+        Assert.Equal(inline.Version, shared.Version);
+        Assert.Equal(75, Assert.Single(metadata.Scale!.Triggers).Threshold);
+        var evaluator = new PodEvaluator(shared);
+        bool? Eligible(int blocks) => evaluator.Evaluate("worker", "A", 1, 1, 10000, 250,
+            new Dictionary<string, double> { ["blocks"] = blocks }).Eligible;
+        Assert.True(Eligible(30));
+        Assert.True(Eligible(76));
+        Assert.False(Eligible(80));
+        Assert.False(Eligible(40));
+        Assert.True(Eligible(30));
+
+        annotations["SlimFaas/Scale"] = """{"Triggers":[{"MetricName":"kv","Query":"max(other)","Threshold":75}]}""";
+        Assert.NotEqual(shared.Version, FunctionMetadataParser.Parse(annotations, "worker").Admission!.Shared.Version);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("""{"Triggers":[{"MetricName":"other","Query":"max(blocks)"}]}""")]
+    [InlineData("""{"Triggers":[{"MetricName":"kv","Query":"max(x)"},{"MetricName":"kv","Query":"max(y)"}]}""")]
+    [InlineData("""{"Triggers":[{"MetricName":"kv","Query":"max(blocks)","Source":"external"}]}""")]
+    [InlineData("""{"Triggers":[{"MetricName":"kv","Query":"max_over_time(blocks[30s])"}]}""")]
+    [InlineData("""{"Triggers":[{"MetricName":"kv","Query":""}]}""")]
+    public void Scale_metric_requires_one_local_instant_query(string scale)
+    {
+        var annotations = new Dictionary<string, string>
+        {
+            ["SlimFaas/Scale"] = scale,
+            ["SlimFaas/Admission"] = """{"Shared":{"Rules":[{"ScaleMetric":"kv","StopAt":80,"ResumeAt":30}]}}"""
+        };
+        Assert.Throws<FormatException>(() => FunctionMetadataParser.Parse(annotations, "worker"));
+    }
+
+    [Theory]
+    [InlineData("""{"Shared":{"Rules":[{"ScaleMetric":"kv","Query":"max(x)","StopAt":80,"ResumeAt":30}]}}""")]
+    [InlineData("""{"Shared":{"Rules":[{"ScaleMetric":"","StopAt":80,"ResumeAt":30}]}}""")]
+    [InlineData("""{"Shared":{"Rules":[{"StopAt":80,"ResumeAt":30}]}}""")]
+    public void Admission_rules_require_exactly_one_query_or_named_metric(string admission)
+    {
+        var annotations = new Dictionary<string, string>
+        {
+            ["SlimFaas/Scale"] = """{"Triggers":[{"MetricName":"kv","Query":"max(blocks)","Threshold":75},{"Query":"max(x)","Threshold":2}]}""",
+            ["SlimFaas/Admission"] = admission
+        };
+        Assert.Throws<FormatException>(() => FunctionMetadataParser.Parse(annotations, "worker"));
+    }
+
+    [Fact]
     public void Rules_recover_independently_and_invalid_capacity_never_reuses_history()
     {
         var evaluator = new PodEvaluator(new()
@@ -177,6 +234,28 @@ public sealed class AdmissionTests
         Assert.Equal(new HttpDemand(4, 9), state.Demand("worker"));
         clock.Now += 3001;
         Assert.Equal(new HttpDemand(3, 7), state.Demand("worker"));
+    }
+
+    [Fact]
+    public void Queued_attempt_transfers_its_charge_to_the_transport_at_the_deadline()
+    {
+        long start = new Clock().GetUtcNow().Ticks;
+        long deadline = start + TimeSpan.TicksPerSecond;
+        var queue = IndexedQueue.Empty.Set(new QueueElement(default, "job", start, 1, [],
+            [new(start, "pop", reservedIp: Pod.Ip)], []));
+        var payload = new SlimData.Commands.SlimDataPayload
+        {
+            Indexes = System.Collections.Immutable.ImmutableDictionary<string, IndexedQueue>.Empty.Add("Queue:worker", queue)
+        };
+        var budget = new HttpBudget { Maximum = 4 };
+        budget.SetTransport(new("", "A", Pod.Ip, "proof", CountFromTicks: deadline));
+        foreach (long now in new[] { deadline - 1, deadline })
+        {
+            var occupancy = HttpOccupancy.Capture(payload, "worker", budget, now);
+            Assert.Equal(1, occupancy.Total());
+            Assert.Equal(1, occupancy.OnPod("A", Pod.Ip));
+            Assert.Equal(0, occupancy.OnPod("B", "10.0.0.2"));
+        }
     }
 
     [Fact]

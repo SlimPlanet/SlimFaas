@@ -172,6 +172,7 @@ spec:
         SlimFaas/Scale: |
           {
             "ReplicaMax": 2,
+            "HttpDemand": "Static",
             "ScrapeIntervalMilliseconds": 1000,
             "Triggers": [
               {"MetricType":"AverageValue","MetricName":"demo_kv_cache_blocks","Query":"max(demo_kv_cache_blocks)","Threshold":75}
@@ -187,7 +188,7 @@ spec:
               "MaxConcurrencyQuery": "max(application_max_concurrency)",
               "Rules": [
                 {"Query":"max(worker_queue_depth)","StopAt":7,"ResumeAt":1},
-                {"Query":"max(demo_kv_cache_blocks)","StopAt":80,"ResumeAt":30}
+                {"ScaleMetric":"demo_kv_cache_blocks","StopAt":80,"ResumeAt":30}
               ],
               "ScrapeMs": {"Idle":5000,"Active":1000,"Pressure":250}
             },

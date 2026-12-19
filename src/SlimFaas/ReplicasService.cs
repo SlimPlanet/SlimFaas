@@ -41,6 +41,7 @@ public class ReplicasService(
     private readonly bool _isTurnOnByDefault = slimFaasOptions.Value.PodScaledUpByDefaultWhenInfrastructureHasNeverCalled;
 
     private readonly Func<DateTime> _nowProvider = nowProvider ?? (() => DateTime.UtcNow);
+    private IReadOnlyDictionary<string, HttpPressure>? _lastHttp;
 
     // On part du principe que DeploymentsInformations est (quasi) immuable.
     private DeploymentsInformations _deployments = new(
@@ -195,6 +196,7 @@ public class ReplicasService(
                 (missingEvaluation ??= new(StringComparer.Ordinal)).Add(name);
         }
         var environment = CaptureEnvironment(currentDeployments, nowUtc);
+        Dictionary<string, HttpPressure>? pressures = null;
         long maximumTicks = environment.HttpTicks.Values.DefaultIfEmpty(0).Max();
         var dependencyDemand = GetExternalDependencyDemand(currentDeployments, evaluations, environment.Work());
         diagnostics?.Retain(currentDeployments.Functions.AsValueEnumerable()
@@ -212,7 +214,9 @@ public class ReplicasService(
                         + TimeSpan.FromSeconds(context.TimeoutSeconds) - TimeSpan.FromTicks(nowUtc.Ticks));
             int currentScale = deploymentInformation.Replicas;
             evaluations.TryGetValue(deploymentInformation.Deployment, out var evaluation);
-            (context, evaluation) = environment.Include(context, evaluation);
+            (context, evaluation) = environment.Include(context, evaluation, out var pressure);
+            if (pressure is not null)
+                (pressures ??= new(StringComparer.Ordinal)).Add(deploymentInformation.Deployment, pressure);
             MetricsScalingDecision? metrics = null;
             if (ScalingDecisionCalculator.NeedsMetrics(context, evaluation))
                 metrics = autoScaler.ComputeDecision(context.Function, nowUnixSeconds, evaluation!, recordDecision: false);
@@ -247,6 +251,8 @@ public class ReplicasService(
                     deploymentInformation, leadership));
         }
 
+        // Only a live pass advances confirmation. Previews and rechecks discard their projections.
+        Volatile.Write(ref _lastHttp, pressures);
         if (tasks.Count > 0 || reductions is not null)
         {
             try
@@ -355,7 +361,7 @@ public class ReplicasService(
             {
                 var context = CaptureContext(current, function, now, fresh.HttpTicks, max, dependencies, _isTurnOnByDefault);
                 evaluations.TryGetValue(name, out var evaluation);
-                (context, evaluation) = fresh.Include(context, evaluation);
+                (context, evaluation) = fresh.Include(context, evaluation, out _);
                 // Reuse the preview calculation. No second recommendation or policy debit.
                 var metrics = ScalingDecisionCalculator.NeedsMetrics(context, evaluation)
                     ? ScalingDecisionCalculator.PreviewMetrics(context, evaluation!, autoScaler.CaptureHistory(name)) : null;
@@ -397,8 +403,10 @@ public class ReplicasService(
         var activity = historyHttpService.View;
         var peers = deployments.Functions.Any(f => f.Admission?.SelectPod == true)
             ? admission?.CapturePeers(deployments) : null;
+        var previous = Volatile.Read(ref _lastHttp);
         var http = peers is null ? null : deployments.Functions.Where(f => f.Admission?.SelectPod == true)
-            .ToDictionary(f => f.Deployment, f => admission!.Demand(f.Deployment, peers), StringComparer.Ordinal);
+            .ToDictionary(f => f.Deployment, f => HttpScalingDemand.Capture(f, admission!, peers,
+                previous?.GetValueOrDefault(f.Deployment)), StringComparer.Ordinal);
         HashSet<string>? blocked = null;
         var ticks = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var f in deployments.Functions)
@@ -414,7 +422,7 @@ public class ReplicasService(
                 if (f.DependsOn is { } dependencies) blocked.UnionWith(dependencies);
             }
             if (http?.TryGetValue(f.Deployment, out var observed) == true)
-                last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.RecentTicks));
+                last = Math.Max(last, Math.Min(nowUtc.Ticks, observed.Demand.RecentTicks));
             ticks.Add(f.Deployment, last);
         }
         return new(deployments, ticks, _isTurnOnByDefault, nowUtc, streamDemand?.Capture(), http, peers?.Incomplete == true, activity, blocked);

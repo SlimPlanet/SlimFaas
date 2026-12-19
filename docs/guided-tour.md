@@ -111,6 +111,8 @@ Expect a greeting, a Fibonacci result (`55` for input `10`), a PNG download and 
 
 Keep using the same `BASE_URL` and dashboard. The standard Local, Compose and Kubernetes demos run this exercise on `fibonacci2`. Its worker advertises **seven** slots against a static ceiling of ten. All gateways share that limit in `Strict` mode.
 
+The demo sets `"HttpDemand": "Static"` in `SlimFaas/Scale` so seven streams and one queued task still request one replica (`ceil(8 / 10)`). This lets you watch the task wait for a slot. To try the default `Auto` mode after the tour, remove that setting. With seven observed slots, sustained demand for eight can then start a second worker.
+
 **In Bruno**, run **Tour → 02 Functions → 11–14** in order. These requests also run automatically as part of the full **Tour**. Request 14 opens seven short streams, enqueues one task and checks the queue while the streams finish. Watch `fibonacci2` in the dashboard for about ten seconds. Let the test finish before trying the same steps with cURL.
 
 **With cURL**, first inspect the two finite streams and a worker error. The chat endpoint simulates an OpenAI-compatible response without an API key or model.
@@ -154,7 +156,7 @@ In **Bruno → Tour → 02 Functions**, run **15 Route inference streams by KV c
 
 The chat worker simulates a model server on a CPU. A large prompt can occupy most of its key/value (KV) cache even with six of its seven request slots free. The sample accepts a cost of 1–100 blocks via `kvBlocks`. Its Prometheus gauge `demo_kv_cache_blocks` sums the costs of live chat streams on that worker. Finishing or disconnecting releases the blocks. Omitting `kvBlocks` keeps the short chat example above at zero cost. No model, GPU or API key is required.
 
-SlimFaas uses this gauge in two ways.
+The demo defines `max(demo_kv_cache_blocks)` once in `SlimFaas/Scale`. The admission rule references the trigger by its `MetricName` with `{"ScaleMetric":"demo_kv_cache_blocks","StopAt":80,"ResumeAt":30}`. Each decision evaluates the expression in its own scope.
 
 | Scope | What happens during the long prompt |
 | --- | --- |

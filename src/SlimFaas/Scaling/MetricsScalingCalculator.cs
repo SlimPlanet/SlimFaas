@@ -24,6 +24,8 @@ internal static class MetricsScalingCalculator
             var trigger = item.Trigger;
             var result = item.Result;
             var diagnostic = DescribeTrigger(trigger, result, item.Index >= 0 ? item.Index : i, current);
+            if (diagnostic.RawTarget.HasValue && item.CapacityTarget is { } capacityTarget)
+                diagnostic = diagnostic with { RawTarget = capacityTarget, Detail = item.Detail };
             if (diagnostic.RawTarget is { } target)
             {
                 raw = Math.Max(raw ?? target, target);

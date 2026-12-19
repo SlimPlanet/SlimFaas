@@ -326,6 +326,9 @@ Main fields:
 - `ReplicaMax`
   Maximum number of pods SlimFaas may ever scale this function to. `null` means no hard cap.
 
+- [`HttpDemand`](#http-demand)
+  Optional mode for the built-in HTTP trigger when admission selects pods.
+
 - `ScrapeIntervalMilliseconds`
   Optional scrape cadence for this function, from `1000` to `300000` milliseconds.
   When omitted, the global `SlimFaas:MetricsScraping:ScrapeIntervalMilliseconds`
@@ -931,6 +934,68 @@ rates, quantiles and queue peaks, without trying to be a full Prometheus
 replacement.
 
 ---
+
+### HTTP demand
+
+With `Sync.Mode` set to `Local` or `Strict`, or with `Async.UseMetrics` enabled,
+SlimFaas adds an `http_demand` trigger. It works even if you omit `SlimFaas/Scale`.
+The trigger uses the existing admission samples and gateway reports.
+
+Suppose a pod has a configured ceiling of ten requests. It reports four slots,
+four calls are running and three are waiting. **The default mode requests a
+second replica** when the shortage persists for two scaling passes. If a
+second worker already has three free slots, the waiting calls fit.
+
+| `SlimFaas/Scale` field | HTTP replica recommendation |
+| --- | --- |
+| `"HttpDemand":"Auto"` (default) | Use observed limits for waiting work on paths that use admission metrics. Use the static calculation at zero, without applicable metrics or without waiting work. |
+| `"HttpDemand":"Static"` | Keep the previous `ceil((waiting + executing) / NumberParallelRequestPerPod)` calculation. In the example this gives one replica. |
+| `"HttpDemand":"Disabled"` | Omit the built-in HTTP trigger. Explicit triggers, activity wake-up, dependency handling and protection for active calls remain in effect. |
+
+For example, set `SlimFaas/Scale: '{"HttpDemand":"Static","ReplicaMax":8}'`
+to keep the previous HTTP calculation and limit scaling to eight replicas.
+
+In `Auto`, a ready worker contributes its reported total capped by
+`NumberParallelRequestPerPod`. A closed rule contributes zero on the path it
+protects. The leader applies the concurrency budget in the same scope as
+admission.
+
+- In `Strict` mode, the leader uses the same committed reservations as routing.
+  Running queue attempts, durable stream deliveries and unresolved transports
+  occupy slots. A gateway's report of a running call does not charge its
+  reservation a second time. When the function budget is full, adding a pod
+  cannot admit another call.
+- In `Local` mode, each gateway has its own synchronous budget. The leader
+  takes the largest additional replica count needed by any gateway or by the
+  durable queue. For example, two gateways can each run five calls on a pod
+  reporting five slots. With a limit of ten per gateway, one more waiting
+  call can still request a second pod.
+
+For a sustained deficit, the leader divides the missing slots by the mean
+positive worker limit and rounds up. If all workers are blocked, it tries one
+extra replica. The leader starts from the original replica count and includes
+an added pod in the baseline for the next increase once that pod reports a
+positive limit for the waiting work. The slots can already be in use.
+
+For example, if the first pod drops from four slots to two and a second pod
+starts serving two requests, the baseline increases to two even though the
+total stays at four. If the second pod stays closed, changes in the first
+pod's limit alone cannot raise the baseline. A burst ending resets the
+two-pass confirmation but preserves this safeguard. When a rule blocks only
+synchronous requests, a successful queue delivery cannot reopen that path.
+Strict admission with identical rules shares one probe across both paths.
+
+During startup, incomplete gateway reports or missing, expired or invalid
+required samples, the capacity calculation holds the current replica count.
+Other triggers can still increase it. The largest recommendation goes through
+the usual replica bounds, policies and stabilization. Inspect `http_demand` in
+`POST /debug/scaling/simulate`. Its `Value` is total demand, `Threshold` is the
+static per-pod ceiling, and `Detail` shows the eligible slots, occupancy and
+waiting work. A confirmed shortage also shows the baseline and capacity target.
+Previews do not count as scaling passes. Both decisions use the same frozen
+observations. Setting `CurrentReplicas` to zero previews the static wake-up
+calculation. If a positive override differs from the observed ready count,
+the HTTP trigger holds the simulated replica count.
 
 ### Admission and demand
 
