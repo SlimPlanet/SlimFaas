@@ -88,6 +88,19 @@ test('the Stream tour is independent of DLQ repair and publication does not poll
     assert.doesNotMatch(failure, /\/data\/streams/);
 });
 
+test('the broadcast demo wakes fibonacci3 without invoking a replica directly', async () => {
+    const request = await readFile(path.resolve('../../demo/bruno-slimfaas-demo/Tour/09 Streams/05 Broadcast to ready replicas.bru'), 'utf8');
+    const http = await readFile(path.resolve('../../demo/streams/streams.http'), 'utf8');
+    const guide = await readFile(path.resolve('../../docs/guided-tour.md'), 'utf8');
+    const broadcast = guide.split('### Broadcast to two ready replicas')[1]?.split('\n## ')[0];
+    assert.ok(broadcast);
+    for (const example of [request, http, broadcast]) {
+        assert.doesNotMatch(example, /\/function\/fibonacci3\//);
+        assert.match(example, /POST[^\n]*\/wake-function\/fibonacci3/);
+        assert.match(example, /\/status-function\/fibonacci3/);
+    }
+});
+
 test('search matches all terms and prioritizes titles without interpreting regex syntax', () => {
     const entries = [{ title: 'Data', url: '/data', text: 'A queue callback finishes work.' }, { title: 'Queue callbacks', url: '/functions#callbacks', text: 'Complete deferred work.' }];
     assert.equal(searchDocumentation(entries, ' QUEUE callback ')[0].url, '/functions#callbacks');

@@ -112,7 +112,8 @@ def exercise_broadcast():
             time.sleep(.25)
         raise TimeoutError(f"{route} did not reach expected state. Last response {value}")
 
-    assert request("/function/fibonacci3/hello/broadcast")[1] == b"Hello broadcast!"
+    status, _ = request("/wake-function/fibonacci3", "POST")
+    assert status == 204, status
     wait_for_broadcast_replicas()
     for stream, mode in (("replica-check", "BroadcastAll"), ("agent-responses", "BroadcastAny")):
         wait(f"/data/streams/{stream}/functions/fibonacci3",

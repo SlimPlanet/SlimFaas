@@ -15,8 +15,8 @@ GET {{baseUrl}}/data/streams/orders/messages?limit=100
 ### Independent progress
 GET {{baseUrl}}/data/streams/orders/functions
 
-### Wake the two replicas
-GET {{baseUrl}}/function/fibonacci3/hello/broadcast
+### Wake the two replicas without invoking a function handler
+POST {{baseUrl}}/wake-function/fibonacci3
 
 ### Wait for NumberReady = 2
 GET {{baseUrl}}/status-function/fibonacci3

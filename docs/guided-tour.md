@@ -645,9 +645,12 @@ Stream contract over an outbound consumer connection.
 ### Broadcast to two ready replicas
 
 The fifth request in **Tour / 09 Streams** sends a single publication to both
-ready replicas of `fibonacci3`. For a shell run, set `BASE_URL` to your demo
-URL and use Bash, curl and jq. Waking the function first makes both replicas
-eligible for the initial target set.
+ready replicas of `fibonacci3`. Bruno wakes the function without calling a
+handler and waits for both replicas to be ready before publishing. In **Live
+Stream**, follow `replica-check` to each replica and the acknowledgements back
+to the stream. Both deliveries share one `MessageId`.
+
+For a shell run, set `BASE_URL` to your demo URL and use Bash, curl and jq.
 
 ```bash
 (
@@ -659,7 +662,7 @@ eligible for the initial target set.
     done
     return 1
   }
-  curl -fsS "$BASE_URL/function/fibonacci3/hello/broadcast"
+  curl -fsS -X POST "$BASE_URL/wake-function/fibonacci3"
   wait_for /status-function/fibonacci3 '.NumberReady == 2'
   for stream in replica-check agent-responses; do
     wait_for "/data/streams/$stream/functions/fibonacci3" '.Active'
