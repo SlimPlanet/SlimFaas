@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.93.2](https://github.com/SlimPlanet/SlimFaas/compare/0.93.1...0.93.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **local:** detect IPv6-only and IPv4-only listeners on node ports ([#630](https://github.com/SlimPlanet/SlimFaas/issues/630)) ([989a264](https://github.com/SlimPlanet/SlimFaas/commit/989a2641baea12198f85a8099d7ba147287be8f1))
+* **traffic:** show the replica selected by HTTP admission ([#629](https://github.com/SlimPlanet/SlimFaas/issues/629)) ([0538291](https://github.com/SlimPlanet/SlimFaas/commit/0538291863b7bc89102cf9fb8d40f1aa52ccdb0a))
+
 ## [0.93.1](https://github.com/SlimPlanet/SlimFaas/compare/0.93.0...0.93.1) (2026-12-18)
 
 

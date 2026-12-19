@@ -129,7 +129,7 @@ wheels = [
 
 [[package]]
 name = "slimfaas-client"
-version = "0.93.1" # x-release-please-version
+version = "0.93.2" # x-release-please-version
 source = { editable = "." }
 dependencies = [
     { name = "websockets", version = "16.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
