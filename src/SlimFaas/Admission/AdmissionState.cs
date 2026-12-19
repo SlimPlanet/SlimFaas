@@ -95,12 +95,12 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         }
     }
 
-    internal HttpDemand Demand(string name, PeerView? view = null) => Demand(name, view ?? CapturePeers(), out _);
+    internal HttpDemand Demand(string name, PeerView? view = null) => Demand(name, view ?? CapturePeers(), out _, out _);
 
-    internal HttpDemand Demand(string name, PeerView view, out int queuedWaiting)
+    internal HttpDemand Demand(string name, PeerView view, out int queuedWaiting, out HttpDemand local)
     {
         queuedWaiting = 0;
-        var local = Load(name).Snapshot();
+        local = Load(name).Snapshot();
         int waiting = local.Waiting, running = local.Executing;
         // The committed queue survives elections and is counted once per view.
         if (view.Queues is { } data && data.Queue("Queue:" + name) is { Count: > 0 } queue)

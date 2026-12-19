@@ -237,6 +237,28 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void Queued_attempt_transfers_its_charge_to_the_transport_at_the_deadline()
+    {
+        long start = new Clock().GetUtcNow().Ticks;
+        long deadline = start + TimeSpan.TicksPerSecond;
+        var queue = IndexedQueue.Empty.Set(new QueueElement(default, "job", start, 1, [],
+            [new(start, "pop", reservedIp: Pod.Ip)], []));
+        var payload = new SlimData.Commands.SlimDataPayload
+        {
+            Indexes = System.Collections.Immutable.ImmutableDictionary<string, IndexedQueue>.Empty.Add("Queue:worker", queue)
+        };
+        var budget = new HttpBudget { Maximum = 4 };
+        budget.SetTransport(new("", "A", Pod.Ip, "proof", CountFromTicks: deadline));
+        foreach (long now in new[] { deadline - 1, deadline })
+        {
+            var occupancy = HttpOccupancy.Capture(payload, "worker", budget, now);
+            Assert.Equal(1, occupancy.Total());
+            Assert.Equal(1, occupancy.OnPod("A", Pod.Ip));
+            Assert.Equal(0, occupancy.OnPod("B", "10.0.0.2"));
+        }
+    }
+
+    [Fact]
     public void Strict_waiters_only_propose_as_many_claims_as_free_slots()
     {
         var state = new AdmissionState();

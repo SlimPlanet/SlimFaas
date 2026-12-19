@@ -96,7 +96,7 @@ public sealed class ScalingSimulationService(IReplicasService replicas, AutoScal
             environment.HttpTicks.Values.DefaultIfEmpty(0).Max(), ReplicasService.GetExternalDependencyDemand(deployments, evaluations, environment.Work()),
             environment.TurnOnByDefault);
         evaluations.TryGetValue(function.Deployment, out var evaluation);
-        (context, evaluation) = environment.Include(context, evaluation);
+        (context, evaluation) = environment.Include(context, evaluation, out _);
         function = context.Function;
         var calculation = ScalingDecisionCalculator.NeedsMetrics(context, evaluation)
             ? ScalingDecisionCalculator.PreviewMetrics(context, evaluation!, history) : null;

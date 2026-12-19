@@ -957,21 +957,45 @@ to keep the previous HTTP calculation and limit scaling to eight replicas.
 
 In `Auto`, a ready worker contributes its reported total capped by
 `NumberParallelRequestPerPod`. A closed rule contributes zero on the path it
-protects. The leader counts shared slots once, allows for executing work and
-limits additional demand to the remaining function concurrency budget.
-For a sustained deficit, it divides the missing slots by the mean positive
-worker limit and rounds up. It waits for additional capacity before using a
-larger replica count as the basis for another increase. If all workers are
-blocked, it tries one extra replica. A persistent zero cannot cause a new
-increase on every pass.
+protects. The leader applies the concurrency budget in the same scope as
+admission.
+
+- In `Strict` mode, the leader uses the same committed reservations as routing.
+  Running queue attempts, durable stream deliveries and unresolved transports
+  occupy slots. A gateway's report of a running call does not charge its
+  reservation a second time. When the function budget is full, adding a pod
+  cannot admit another call.
+- In `Local` mode, each gateway has its own synchronous budget. The leader
+  takes the largest additional replica count needed by any gateway or by the
+  durable queue. For example, two gateways can each run five calls on a pod
+  reporting five slots. With a limit of ten per gateway, one more waiting
+  call can still request a second pod.
+
+For a sustained deficit, the leader divides the missing slots by the mean
+positive worker limit and rounds up. If all workers are blocked, it tries one
+extra replica. The leader starts from the original replica count and includes
+an added pod in the baseline for the next increase once that pod reports a
+positive limit for the waiting work. The slots can already be in use.
+
+For example, if the first pod drops from four slots to two and a second pod
+starts serving two requests, the baseline increases to two even though the
+total stays at four. If the second pod stays closed, changes in the first
+pod's limit alone cannot raise the baseline. A burst ending resets the
+two-pass confirmation but preserves this safeguard. When a rule blocks only
+synchronous requests, a successful queue delivery cannot reopen that path.
+Strict admission with identical rules shares one probe across both paths.
 
 During startup, incomplete gateway reports or missing, expired or invalid
 required samples, the capacity calculation holds the current replica count.
 Other triggers can still increase it. The largest recommendation goes through
 the usual replica bounds, policies and stabilization. Inspect `http_demand` in
 `POST /debug/scaling/simulate`. Its `Value` is total demand, `Threshold` is the
-static per-pod ceiling, and `Detail` explains any capacity-based `RawTarget`.
-Previews do not count as scaling passes.
+static per-pod ceiling, and `Detail` shows the eligible slots, occupancy and
+waiting work. A confirmed shortage also shows the baseline and capacity target.
+Previews do not count as scaling passes. Both decisions use the same frozen
+observations. Setting `CurrentReplicas` to zero previews the static wake-up
+calculation. If a positive override differs from the observed ready count,
+the HTTP trigger holds the simulated replica count.
 
 ### Admission and demand
 

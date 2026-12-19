@@ -58,8 +58,9 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
     }
 
     internal (ScalingFunctionContext Context, ScalerEvaluation? Evaluation) Include(
-        ScalingFunctionContext context, ScalerEvaluation? evaluation)
+        ScalingFunctionContext context, ScalerEvaluation? evaluation, out HttpPressure? pressure)
     {
+        pressure = null;
         var (function, combined) = StreamScaling.Include(context.Function, evaluation, StreamDemand);
         string name = function.Deployment;
         context = context with
@@ -77,8 +78,9 @@ internal sealed record ScalingEnvironment(DeploymentsInformations Deployments, I
 
         var trigger = ReplicasService.HttpTrigger(function.NumberParallelRequestPerPod);
         var config = function.Scale ?? new ScaleConfig();
+        var (target, detail) = observed.Recommend(function.Replicas, out pressure);
         var signal = new ScalerTriggerResult(trigger, new(ScalerState.Valid, demand.Total, demand.Total > 0),
-            config.Triggers.Count, observed.Target, observed.Detail);
+            config.Triggers.Count, target, detail);
         return (context with
         {
             Function = function with { Scale = config with { Triggers = [.. config.Triggers, trigger] } }
