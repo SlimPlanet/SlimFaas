@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.94.0](https://github.com/SlimPlanet/SlimFaas/compare/0.93.2...0.94.0) (2026-12-19)
+
+
+### Features
+
+* **scaling:** use observed pod capacity for waiting HTTP requests ([#636](https://github.com/SlimPlanet/SlimFaas/issues/636)) ([a4b5812](https://github.com/SlimPlanet/SlimFaas/commit/a4b5812774cc80dae39dadac93dcb2234f9dc0cc))
+
+
+### Bug Fixes
+
+* **demo:** wake stream replicas without a direct HTTP invocation ([#638](https://github.com/SlimPlanet/SlimFaas/issues/638)) ([951d650](https://github.com/SlimPlanet/SlimFaas/commit/951d650750f3871ef5c08d909e1683aa624c5bd3)), closes [#637](https://github.com/SlimPlanet/SlimFaas/issues/637)
+
 ## [0.93.2](https://github.com/SlimPlanet/SlimFaas/compare/0.93.1...0.93.2) (2026-12-18)
 
 
