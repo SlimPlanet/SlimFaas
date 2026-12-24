@@ -66,8 +66,8 @@
   <!-- Serialization -->
   <ItemGroup>
     <PackageVersion Include="MemoryPack" Version="1.22.0" />
-    <PackageVersion Include="YamlDotNet" Version="18.1.1" />
-    <PackageVersion Include="Vecc.YamlDotNet.Analyzers.StaticGenerator" Version="18.1.1" />
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
+    <PackageVersion Include="Vecc.YamlDotNet.Analyzers.StaticGenerator" Version="18.1.2" />
     <PackageVersion Include="Yaml2JsonNode" Version="3.1.0" />
     <PackageVersion Include="NodaTime" Version="3.3.7" />
   </ItemGroup>

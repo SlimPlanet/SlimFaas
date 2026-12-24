@@ -7,6 +7,69 @@ Both editions use dashboard footage recorded with three SlimFaas nodes in a disp
 | Marketing | [Give your agent tools the night off](../../docs/media/live-stream/marketing.mp4) · 39 seconds, portrait 4:5, English voice and burned-in captions | `python3 demo/live-stream-video/film.py marketing` |
 | Educational | [Live Stream dashboard walkthrough](../../docs/media/live-stream/dashboard.mp4) · 3 min 11 s, widescreen, English voice and selectable captions | `python3 demo/live-stream-video/film.py educational` |
 
+### Can we use the pods we already have? (45 seconds)
+
+In the [animated short](../../src/SlimFaasSite/public/films/penguin.html), the penguin narrates six synchronous HTTP requests. The door is the SlimFaas HTTP proxy. Each lit window is a running Kubernetes pod. Envelopes are calls and check marks are replies.
+
+This simulation shows an app that exposes a Prometheus gauge for its current concurrency limit on each pod. The first request wakes two pods. A reports one slot, B reports two. When each is serving one call, [adaptive scraping](../../docs/autoscaling.md#configure-the-intervals) checks full pod A every 250 ms and B every second. Those are nominal intervals. The dots count scrapes, not scaling decisions.
+
+A then reports a limit of two. SlimFaas sends the next request to A and fills B with the fourth. Two more calls wait at the door. Only after two [scaling passes](../../docs/autoscaling.md#http-demand) with a shortage does SlimFaas request C. The two missing slots divided by the average limit of two give one extra pod. D stays dark. After six replies, the film speeds through the idle timeout.
+
+The example assumes these pod template annotations, with no other scaling triggers. The application serves its own `application_max_concurrency` gauge on port 8080.
+
+```yaml
+metadata:
+  annotations:
+    SlimFaas/Function: "true"
+    SlimFaas/MinIdleReplicas: "0"
+    SlimFaas/MinActiveReplicas: "2"
+    SlimFaas/NumberParallelRequest: "100"
+    SlimFaas/NumberParallelRequestPerPod: "10"
+    prometheus.io/scrape: "true"
+    prometheus.io/path: "/metrics"
+    prometheus.io/port: "8080"
+    SlimFaas/Scale: '{"HttpDemand":"Auto","ReplicaMax":4}'
+    SlimFaas/Admission: |
+      {
+        "Sync": {"Mode":"Strict"},
+        "Shared": {
+          "MaxConcurrencyQuery": "max(application_max_concurrency)",
+          "ScrapeMs": {"Idle":5000,"Active":1000,"Pressure":250}
+        }
+      }
+```
+
+From the repository root, run `python3 -m http.server 8080 --bind 127.0.0.1 --directory src/SlimFaasSite/public` and open [the player](http://127.0.0.1:8080/films/penguin.html). Click Play to start the narrated animation. Use Mute, the slider or the transcript to review a scene. The full site build supplies the documentation links.
+
+The player and encoder share [the frames and captions](../../src/SlimFaasSite/public/films/penguin.mjs) and [the English audio](../../src/SlimFaasSite/public/films/penguin.mp3). The chick artwork comes from [the house film in #553](https://github.com/SlimPlanet/SlimFaas/blob/04440e17b051cd6a24db79331e2d691735c65638/demo/live-stream-video/marketing/house/penguin.html). The US English voice and music are synthetic. The beak follows the voice level sampled before mixing in the music.
+
+To export MP4 and WebVTT, use Node 24 or later, the Inter font and FFmpeg with libx264 and AAC. The site build does not require Sharp or FFmpeg.
+
+```sh
+node --test demo/live-stream-video/penguin.test.mjs
+npm install --prefix artifacts/live-stream-video/tools --no-save sharp@0.35.6
+node demo/live-stream-video/penguin.mjs
+```
+
+The output is `artifacts/live-stream-video/shorts/SlimFaas-penguin-en.mp4` (1080 × 1350, 24 fps) with a sibling `.vtt`. Pass a higher-quality mix with identical timing as the first argument to override the bundled track.
+
+### Three 45-second social clips
+
+The [shorts editor](shorts.py) reuses the narration, captions and animations from [the bilingual film PR](https://github.com/SlimPlanet/SlimFaas/pull/553) and reframes its Kubernetes recording for a 4:5 feed. It reads a pinned Git commit, so the cuts stay in sync even if the current LFS files change. In a clone with the default GitHub remote, run these commands from the repository root with Python 3, FFmpeg (libx264, AAC, drawtext, fontconfig) and the Inter font installed.
+
+```sh
+git fetch --depth=1 origin 04440e17b051cd6a24db79331e2d691735c65638
+python3 demo/live-stream-video/shorts.py
+```
+
+Files are written to `artifacts/live-stream-video/shorts/`. Each MP4 has narration and burned-in captions, plus a separate WebVTT file. Use `--edition` to render a single cut. Each cut runs for 45 seconds at 1080 × 1350 and 24 fps. Playback is retimed to fit, so use the [observations](observed.json) for results, not the playback clock.
+
+| Edition | What the viewer sees |
+| --- | --- |
+| `scale-to-zero` or `scale-to-zero-fr` | Each window is a pod. An idle house goes dark and grows into Versailles as requests arrive. The pod-hour prices are illustrative. |
+| `queue` | The HTTP proxy wakes a worker. A burst of 30 queued calculations scales the deployment to four workers and back to zero. |
+| `agents` | An HTTP broadcast invalidates four local caches. A durable Stream delivers a result to two independent subscriptions. |
+
 ### Build the marketing edition
 
 Install Python 3, Node 26 and FFmpeg with libx264. From the repository root, install the dashboard's Chromium once and render the film.

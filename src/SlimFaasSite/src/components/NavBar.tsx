@@ -13,7 +13,7 @@ export default function NavBar() {
         <Link className="site-header__brand" href="/" onClick={() => setOpen(false)}>
             <Image className="site-header__logo" src="/slimfaas.svg" width="36" height="36" alt="" /> SlimFaas
         </Link>
-        <span className="site-header__tagline">Functions. Less infrastructure.</span>
+        <span className="site-header__tagline">Kubernetes routing and autoscaling</span>
         <Link className="site-header__start" href="/get-started">Get Started →</Link>
         <a className="site-header__link" href="https://github.com/SlimPlanet/SlimFaas">GitHub ↗</a>
         <button ref={toggle} className="site-header__toggle" type="button" aria-expanded={open} aria-controls="mobile-navigation" onClick={() => setOpen(!open)}>Menu</button>

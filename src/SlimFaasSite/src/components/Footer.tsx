@@ -14,7 +14,7 @@ const Footer: React.FC = () => {
 
                 <div className="footer__cncf">
                     <p className="footer__cncf-text">
-                        Proud CNCF Landscape Project.
+                        CNCF Sandbox project.
                     </p>
 
                     <Image
