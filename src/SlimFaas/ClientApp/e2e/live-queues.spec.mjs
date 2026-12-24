@@ -349,3 +349,116 @@ test('pyramids keep names at overview zoom and expose full names by pointer and 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: info.outputPath('pyramids-mobile.png') });
 });
+
+test('HTTP admission follows a pause, redistribution and recovery independently of node batching', async ({ page }, info) => {
+  const data = frame();
+  const fn = makeFixtures(3, 0).functions[0];
+  data.Functions = [fn];
+  data.LiveActivitySamplingRatio = 0.1;
+  fn.Name = 'inference';
+  fn.NumberParallelRequest = 24;
+  fn.Admission = { Mode: 'Strict', Waiting: 0, Remaining: 18, Dispatches: 60, WindowSeconds: 30 };
+  const requests = { CpuMillis: 250, MemoryBytes: 134217728, KnownPods: 1, UnknownPods: 0 };
+  fn.Pods.forEach((pod, i) => Object.assign(pod, { Name: 'inference-' + 'abc'[i], Lifecycle: 'Ready', Requests: requests,
+    Admission: { State: 'Available', InFlight: 2, Limit: 8, Configured: 10, Reported: 8, Usable: 6, Dispatches: 20,
+      Scrape: { Mode: 'Active', Reason: 'Executing', IntervalMs: 1000, AgeMs: 125 } } }));
+  const [a, b, c] = fn.Pods.map(p => p.Admission);
+  Object.assign(data.SlimFaasNodes[0], { IsLocal: true, Requests: requests, Batching: {
+    Mode: 'PartitionedByKey', PartitionCount: 4, RequestsPerSecond: 412.6, FastPathEnabled: true, FastPathActive: false,
+    DelayMs: 100, CoalesceMs: 3, QueueItems: 7, QueueBytes: 14336 } });
+  data.SlimFaasNodes[1].IsLocal = false;
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await viewer(page, data);
+  const dialog = page.getByRole('dialog');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const capture = async (name, bottom) => {
+    const box = await dialog.boundingBox(), last = await bottom.boundingBox();
+    await page.screenshot({ path: info.outputPath(name + '.png'), clip: { ...box, height: last.y + last.height + 16 } });
+  };
+  await button('Actors').click();
+  await button('inference').click();
+  const table = dialog.locator('.replica-table');
+  const counts = table.locator('.dispatch-count strong');
+  await expect(counts).toHaveText(['20', '20', '20']);
+  await expect(table.locator('.dispatch-count span')).toHaveText(['33.3%', '33.3%', '33.3%']);
+  await capture('balanced', table);
+  Object.assign(b, { State: 'Paused', InFlight: 1, Usable: 0, Dispatches: 0, Rule: { Index: 1, Value: 5, StopAt: 5, ResumeAt: 1 } });
+  for (const pod of [a, b, c]) pod.Scrape = { Mode: 'Pressure', Reason: 'Waiting', IntervalMs: 250, AgeMs: 85 };
+  a.Dispatches = c.Dispatches = 30;
+  Object.assign(fn.Admission, { Waiting: 1, Remaining: 12 });
+  await state(page, data);
+  await expect(counts).toHaveText(['30', '0', '30']);
+  await expect(table.locator('.dispatch-count span')).toHaveText(['50%', '0%', '50%']);
+  await expect(table.getByRole('row').filter({ hasText: 'inference-b' })).toContainText('Paused');
+  await capture('redistributed', table);
+  await dialog.getByRole('link', { name: 'inference-b' }).press('Enter');
+  const admission = dialog.getByRole('region', { name: 'HTTP admission' });
+  await expect(admission).toContainText('StopAt ≥ 5 · ResumeAt ≤ 1');
+  await expect(admission).toContainText('Waiting requests speed up scraping for every ready pod');
+  await expect(admission).toContainText('12 shared slots left');
+  await capture('paused', admission);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await admission.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await button('inference').click();
+  Object.assign(b, { State: 'Available', Rule: null, InFlight: 2, Usable: 6 });
+  for (const pod of [a, b, c]) {
+    pod.Dispatches = 24;
+    pod.Scrape = { Mode: 'Active', Reason: 'Executing', IntervalMs: 1000, AgeMs: 110 };
+  }
+  Object.assign(fn.Admission, { Dispatches: 72, Waiting: 0, Remaining: 18 });
+  await state(page, data);
+  await expect(counts).toHaveText(['24', '24', '24']);
+  await expect(table.getByText('Available')).toHaveCount(3);
+  await capture('recovered', table);
+  Object.assign(a, { State: 'NearCapacity', InFlight: 7, Usable: 1 });
+  Object.assign(b, { State: 'Full', InFlight: 8, Usable: 0 });
+  Object.assign(c, { State: 'Stale', Reported: null, Limit: null, Usable: 0, Scrape: { ...c.Scrape, AgeMs: 3000 } });
+  fn.Admission.Remaining = 1;
+  await state(page, data);
+  await expect(table.locator('.capacity strong')).toHaveText(['Near capacity', 'Full', 'Stale sample']);
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await button('Show replicas').click();
+  for (let i = 0; i < 2; i++) await button('Zoom in').click();
+  await expect.poll(() => page.evaluate(() => [...window.__mapLabels])).toEqual(expect.arrayContaining([
+    'Near capacity', '7/8', 'Full', '8/8', 'Stale sample', '2/?',
+  ]));
+  const group = buildTopology([fn], [], [], data.SlimFaasNodes).byId.get('function:inference');
+  const clip = await page.locator('canvas').evaluate((canvas, { x, y, width, height }) => {
+    const view = canvas.getBoundingClientRect(), { k, x: left, y: top } = canvas.__zoom;
+    return { x: view.left + left + x * k - 8, y: view.top + top + y * k - 8, width: width * k + 16, height: height * k + 16 };
+  }, group);
+  await page.screenshot({ path: info.outputPath('capacity-map.png'), clip });
+  await button('Actors').click();
+  await button('slimfaas-0').click();
+  const batching = dialog.getByRole('region', { name: 'SlimData batching' });
+  await expect(batching).toContainText('412.6');
+  await expect(batching).toContainText('7 · 14.0 KiB');
+  await expect(admission).toHaveCount(0);
+  await capture('batching', batching);
+  await page.keyboard.press('Escape');
+  await button('slimfaas-1').click();
+  await expect(batching).toContainText('Only the node serving this dashboard');
+  await expect(batching).not.toContainText('412.6');
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await page.getByRole('button', { name: 'Views' }).click();
+  await page.getByRole('link', { name: 'Overview' }).click();
+  await expect(page.getByRole('row').filter({ hasText: 'inference' })).toContainText('1 shared slot left');
+  await button('inference').click();
+  await expect(table.locator('.capacity strong')).toHaveText(['Near capacity', 'Full', 'Stale sample']);
+  Object.assign(a, { State: 'NotReady', Usable: 0 });
+  Object.assign(b, { State: 'Draining' });
+  Object.assign(c, { State: 'Missing', Scrape: null });
+  fn.Admission.Remaining = 0;
+  await state(page, data);
+  await expect(table.locator('.capacity strong')).toHaveText(['Not ready', 'Draining', 'No sample']);
+  await dialog.getByRole('searchbox').fill('draining');
+  await expect(counts).toHaveText(['24']);
+  await expect(table.locator('.dispatch-count span')).toHaveText(['33.3%']);
+  expect(errors).toEqual([]);
+});

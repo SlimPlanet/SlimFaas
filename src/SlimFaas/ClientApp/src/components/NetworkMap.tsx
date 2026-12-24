@@ -1,3 +1,4 @@
+import { capacityLabel } from '../lib/admission';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { requestLabel } from '../lib/podObservation';
 import type { PodRequests, DataSummary, FunctionStatusDetailed, JobConfigurationStatus, QueueInfo, NetworkActivityEvent, SlimFaasNodeInfo } from '../types.ts';
@@ -112,7 +113,7 @@ export default function NetworkMap(props: Props) {
   const selectedDeadLetters = props.deadLettersFrontEnabled !== false && props.deadLettersAccessible !== false && (node?.kind === 'queue' || node?.kind === 'function')
     ? props.deadLetters?.find(item => item.Function === node.label) : undefined;
   const liveFunction = node?.kind === 'function' && !node.parent ? props.functions.find(fn => fn.Name === node.label) : undefined;
-  const workload = node?.kind === 'job' && !node.parent ? input.jobs.find(job => job.Name === node.label) : liveFunction;
+  const workload = node?.kind === 'job' && !node.parent ? input.jobs.find(job => job.Name === node.label) : liveFunction && input.functions.find(fn => fn.Name === liveFunction.Name);
   const wakeable = useMemo(() => new Set(props.functions.filter(canWake).map(fn => fn.Name)), [props.functions]);
   const journal = paginate(showJournal ? [...activity].reverse() : [], journalPage);
   const observed = input.activity.filter(e => e.ReceivedAt !== undefined && e.ReceivedAt > now - 1000).length;
@@ -209,7 +210,7 @@ export default function NetworkMap(props: Props) {
       </label>
       <div className="table-wrap"><table className="table"><thead className="table__head"><tr><th className="table__th">Actor</th><th className="table__th">Kind</th><th className="table__th">Status</th><th className="table__th">Details</th></tr></thead>
         <tbody>{nodePage.items.map(n => <tr className={`table__row ${selected === n.id ? 'table__row--selected' : ''}`} key={n.id}>
-          <td className="table__td"><button className="table__link" type="button" onClick={() => choose(n.id)}>{n.label}</button></td><td className="table__td">{n.parent ? n.kind === 'job' ? 'Job execution' : 'Replica' : n.kind}</td><td className="table__td">{n.status}</td><td className="table__td table__td--mono">{[n.detail, n.scheduleLabel, n.requestLabel && 'Requests · ' + n.requestLabel].filter(Boolean).join(' · ')}</td></tr>)}</tbody></table></div>
+          <td className="table__td"><button className="table__link" type="button" onClick={() => choose(n.id)}>{n.label}</button></td><td className="table__td">{n.parent ? n.kind === 'job' ? 'Job execution' : 'Replica' : n.kind}</td><td className="table__td">{n.status}{n.admission && <div>{capacityLabel(n.admission)}</div>}</td><td className="table__td table__td--mono">{[n.detail, n.scheduleLabel, n.requestLabel && 'Requests · ' + n.requestLabel].filter(Boolean).join(' · ')}</td></tr>)}</tbody></table></div>
       {nodes.length === 0 && <p className="empty-state">No actors match your search.</p>}
       <Pagination page={nodePage.page} pages={nodePage.pages} total={nodes.length} onPage={setPage} />
     </>}

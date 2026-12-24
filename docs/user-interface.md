@@ -63,6 +63,52 @@ Overview lists functions detected from deployments, statefulsets, daemonsets and
 
 Replica and execution lists support search and pagination instead of expanding every instance into the main page. The side panel supports Escape to close and returns keyboard focus to its trigger.
 
+### Why a ready pod can stop receiving requests
+
+For [per-pod synchronous admission](functions.md#per-pod-admission), select the
+function on the map or in **Overview**. The replica table compares HTTP capacity
+with recent traffic. Select a pod name to open its rules and scrape details.
+The lifecycle circle still shows Kubernetes readiness. At pod zoom the bar shows
+in-flight requests divided by the effective limit. Its label explains whether
+the gateway can dispatch another request.
+
+| HTTP state | What to check |
+| --- | --- |
+| Available or Near capacity | Both can receive work. Amber starts at 80% utilization and only affects the display. |
+| Full or Function full | A pod or the function has exhausted its slots. Check the reported capacity and configured cap. |
+| Paused | A rule stopped admission even if the bar shows spare capacity. Check the first blocking rule by position, its current value and its stop and resume thresholds. |
+| Stale sample or No sample | The gateway needs fresh, valid metrics. An unknown limit is shown as `?`. |
+| Not ready, Draining or Budget pending | Check readiness, rollout progress or the shared reservation state. |
+
+**In flight** uses local counts in `Local` and committed occupancy in `Strict`.
+**Usable** accounts for blockers and remaining function capacity. Several pods
+can compete for the same final slot. Read the function total instead of adding
+their individual values. Waiting requests are local to the gateway serving the
+dashboard.
+
+**Sent · share** counts synchronous dispatch attempts from this gateway to the
+current replicas over 30 one-second buckets, including the current second.
+Shares use all listed replicas, even when searching or paging. A dash means no
+dispatches in the window. Counts are independent of activity sampling and reset
+on gateway restart or pod replacement. Connecting to another gateway changes
+the observation point.
+
+**Adaptive scraping** shows the last sample's age at snapshot time, interval and
+reason. Idle means no demand. Active follows ongoing work. Pressure can mean
+a waiting request anywhere in the function, a previous sample under pressure
+or local work reaching reported capacity. A waiting request speeds up collection
+on every ready pod.
+
+Select the **SlimFaas node** marked **Serving this dashboard** to inspect
+[adaptive batching](slimdata-batch-modes.md#metrics). Local mutation rate, fast
+path, delay, coalescing window and aggregate queue depth describe SlimData writes.
+Peer nodes do not report those values through the current gateway.
+
+The optional `Admission` fields on functions and pods and `Batching` on the local
+node reuse the existing status snapshots. Reading them adds no worker scrape
+or peer request. Service routing, WebSockets and older snapshots can omit these
+fields. A missing observation never implies an idle worker.
+
 ---
 
 ## 3. Wake-Up Actions

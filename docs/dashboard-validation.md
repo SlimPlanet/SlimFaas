@@ -459,3 +459,40 @@ The geometry tests check each straight segment and the full extent of every curv
 against unrelated boxes, including the margin for moving markers. Browser tests
 compare WebSocket delivery and acknowledgement markers with the curved strokes
 around the Files box, then exercise zoom, full names and keyboard focus on a dense map.
+
+## Per-pod HTTP admission and SlimData batching (issue #641)
+
+Run the deterministic routing tests and the production browser fixture from
+the repository root. The browser test uses synthetic SSE snapshots and captures
+the rendered dashboard in `artifacts/traffic-e2e/results/`.
+
+```bash
+dotnet test tests/SlimFaas.Tests -p:SkipClientAppBuild=true \
+  --filter 'FullyQualifiedName~HttpAdmissionGatewayTests|FullyQualifiedName~AdmissionDashboardTests|FullyQualifiedName~BatchingStatusTests'
+cd src/SlimFaas/ClientApp
+npm ci --ignore-scripts
+npm test
+npm run build
+./node_modules/.bin/playwright install chromium
+npm run test:e2e -- --grep 'HTTP admission'
+```
+
+The HTTP tests hold the initial load constant, complete each request before
+starting the next one and compare the transport destinations with the dashboard.
+These are dispatch deltas per gateway in each of `Local` and `Strict`.
+
+| Conditions | A | B | C |
+| --- | ---: | ---: | ---: |
+| Three tied pods | 2 | 2 | 2 |
+| B reaches StopAt 5 | 3 | 0 | 3 |
+| B remains paused at 2 | 1 | 0 | 1 |
+| B resumes at 1 | 2 | 2 | 2 |
+| A at 1/2, B at 2/4, C has no sample | 3 | 3 | 0 |
+| A at 1/2, B at 2/8, C has no sample | 4 | 0 | 0 |
+
+A separate case fills A, pauses B and expires C. With no pending capacity the
+next request receives HTTP 429. Refreshing C lets it handle both calls before
+the other two return. The browser fixture checks the 30-second share, threshold
+explanation, stale and full states, keyboard navigation, mobile width and local
+versus peer batching. Use the production load harness above for the 20,000
+instance canvas check.

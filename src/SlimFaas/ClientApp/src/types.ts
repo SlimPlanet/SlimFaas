@@ -1,7 +1,10 @@
+import type { FunctionAdmission, NodeBatching, PodAdmission } from './lib/admission.ts';
+
 export interface PodRequests { CpuMillis: number; MemoryBytes: number; KnownPods: number; UnknownPods: number }
 interface PodObservation { Lifecycle?: string | null; Requests?: PodRequests | null }
 
 export interface PodStatus extends PodObservation {
+  Admission?: PodAdmission;
   Name: string;
   Status: string;
   Ready: boolean;
@@ -87,6 +90,7 @@ export interface RetryConfig {
 }
 
 export interface FunctionStatusDetailed {
+  Admission?: FunctionAdmission;
   Name: string;
   NumberReady: number;
   NumberRequested: number;
@@ -141,6 +145,8 @@ export interface QueueInfo {
 }
 
 export interface SlimFaasNodeInfo extends PodObservation {
+  IsLocal?: boolean;
+  Batching?: NodeBatching;
   Role?: 'Leader' | 'Follower' | 'Unknown' | null;
   Name: string;
   Status: string;  // "Running", "Starting", "Pending"

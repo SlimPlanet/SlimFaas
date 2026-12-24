@@ -1,3 +1,4 @@
+import { functionAdmission, nodeBatching, podAdmission } from '../lib/admission.ts';
 import { appendActivity } from '../lib/live.ts';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import type { PodRequests, ScaleDownTimeout, DataSummary, FunctionStatusDetailed, QueueInfo, NetworkActivityEvent, StatusStreamPayload, SlimFaasNodeInfo, JobConfigurationStatus } from '../types';
@@ -71,6 +72,7 @@ function normalizeFunctions(raw: unknown): FunctionStatusDetailed[] {
 
     return {
       Name: asString(pick(entry, 'Name', 'name')),
+      Admission: functionAdmission(pick(entry, 'Admission', 'admission')),
       NumberReady: asNumber(pick(entry, 'NumberReady', 'numberReady')),
       NumberRequested: asNumber(pick(entry, 'NumberRequested', 'numberRequested')),
       PodType: asString(pick(entry, 'PodType', 'podType')),
@@ -126,6 +128,7 @@ function normalizeFunctions(raw: unknown): FunctionStatusDetailed[] {
         Status: asString(pick(pod, 'Status', 'status')),
         Ready: Boolean(pick(pod, 'Ready', 'ready')),
         ...observation(pod),
+        Admission: podAdmission(pick(pod, 'Admission', 'admission')),
         Identity: asString(pick(pod, 'Identity', 'identity')),
       })) : null,
     };
@@ -195,10 +198,13 @@ function normalizeActivity(raw: unknown): NetworkActivityEvent[] {
 export function normalizeSlimFaasNodes(raw: unknown): SlimFaasNodeInfo[] {
   return asArray(raw).map((entry) => {
     const role = pick(entry, 'Role', 'role');
+    const local = pick(entry, 'IsLocal', 'isLocal');
     return {
       Name: asString(pick(entry, 'Name', 'name')),
       Status: asString(pick(entry, 'Status', 'status')),
       ...observation(entry),
+      ...(typeof local === 'boolean' && { IsLocal: local }),
+      ...(local === true && { Batching: nodeBatching(pick(entry, 'Batching', 'batching')) }),
       Role: role === 'Leader' || role === 'Follower' ? role : 'Unknown',
     };
   });

@@ -1,3 +1,4 @@
+import type { FunctionAdmission, PodAdmission, NodeBatching } from './admission.ts';
 import { lifecycle, nextSchedule, requestLabel, workloadRequests } from './podObservation.ts';
 import { formatBytes, functionState } from './live.ts';
 import type { DataSummary, FunctionStatusDetailed, JobConfigurationStatus, NetworkActivityEvent, QueueInfo, SlimFaasNodeInfo } from '../types.ts';
@@ -7,7 +8,8 @@ import type { StreamSummary } from './streams.ts';
 export interface MapNode {
   id: string; label: string; kind: 'function' | 'job' | 'slimfaas' | 'queue' | 'external' | 'stream' | 'sets' | 'files';
   lifecycle?: ReturnType<typeof lifecycle>; requestLabel?: string; scheduleLabel?: string;
-  role?: SlimFaasNodeInfo['Role'];
+  role?: SlimFaasNodeInfo['Role']; isLocal?: boolean; batching?: NodeBatching;
+  admission?: PodAdmission; functionAdmission?: FunctionAdmission;
   state?: ReturnType<typeof functionState>; parent: string | null; x: number; y: number; status: string; detail: string;
   queueLength?: number; deadLetterCount?: number;
 }
@@ -85,7 +87,7 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
   }
   create('external', 'external', 'People and external systems', [], 'External callers');
   create('slimfaas', 'slimfaas', `${slimNodes.length} nodes · ${slimNodes.find(n => n.Role === 'Leader')?.Name ?? 'Unknown'} leader`, slimNodes.map(n => ({
-    id: nodeId('node', n.Name), label: n.Name, lifecycle: lifecycle(n.Status, n.Lifecycle), requestLabel: requestLabel(n.Requests), status: `${n.Lifecycle ?? n.Status} · ${n.Role ?? 'Unknown'}`, detail: 'SlimFaas node', role: n.Role,
+    id: nodeId('node', n.Name), label: n.Name, lifecycle: lifecycle(n.Status, n.Lifecycle), requestLabel: requestLabel(n.Requests), status: `${n.Lifecycle ?? n.Status} · ${n.Role ?? 'Unknown'}`, detail: n.IsLocal ? 'Serving this dashboard' : 'SlimFaas node', role: n.Role, isLocal: n.IsLocal, batching: n.Batching,
   })));
   for (const fn of [...functions].sort((a, b) => a.Name.localeCompare(b.Name))) {
     const fnPods = [...(fn.Pods ?? [])].sort((a, b) => a.Name.localeCompare(b.Name));
@@ -96,9 +98,16 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
       if (p.Identity) sourcePods.set(p.Identity, id);
       const state = lifecycle(p.Status, p.Lifecycle ?? (p.Ready ? 'Ready' : undefined));
       return { id, label: p.Name, lifecycle: state, status: state === p.Status ? state : state + ' · ' + p.Status,
+        ...(p.Admission && { admission: p.Admission, functionAdmission: fn.Admission }),
         requestLabel: fn.PodType === 'WebSocket' ? undefined : requestLabel(p.Requests), detail: p.Identity };
     }), fn.PodType);
     group.state = functionState(fn);
+    group.functionAdmission = fn.Admission;
+    // Leave the outer box and dense grids stable. A short row has room for
+    // both the replica name and its share without moving the group routes.
+    if (fn.Admission && group.children.length <= 4) {
+      group.children.forEach((child, i) => { child.x = (i + .5) * group.width / group.children.length; child.y = 115; });
+    }
     if (fn.PodType !== 'WebSocket') group.requestLabel = requestLabel(fn.Pods ? workloadRequests(fnPods) : null);
   }
   for (const fn of observed) {
