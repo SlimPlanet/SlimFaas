@@ -17,8 +17,8 @@ export const DOCUMENTATION_CATALOG = {
         sourcePath: 'docs/home.md',
         route: '/',
         label: 'Home',
-        title: 'SlimFaas: The slimmest and simplest Function as a Service',
-        description: 'Deploy functions effortlessly with SlimFaas, the ultra-light FaaS platform.',
+        title: 'Kubernetes autoscaling and per-pod routing',
+        description: 'Use Prometheus metrics to route requests to Kubernetes pods with spare capacity. SlimFaas scales idle workloads to zero and wakes them on demand.',
     },
     'get-started': {
         sourcePath: 'docs/get-started.md',

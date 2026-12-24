@@ -195,6 +195,29 @@ test('registered public route patterns have an API entry and a Bruno example', a
     }
 });
 
+test('the homepage shows two pod readings and keeps their routing decisions readable without color', async () => {
+    const source = await readFile('../../docs/home.md', 'utf8');
+    const raw = await remark().use(html).process(source);
+    const $ = load((await renderMarkdownWithHighlight(String(raw), 'docs/home.md')).contentHtml);
+    const pods = $('.pod-routing__pod');
+    assert.equal(pods.length, 2);
+    assert.match(pods.first().text(), /Pod A.*New prompts paused.*90 KV blocks.*Streaming/);
+    assert.match(pods.last().text(), /Pod B.*Accepting prompts.*15 KV blocks.*Handling/);
+    assert.deepEqual(pods.find('.pod-routing__gauge[aria-hidden=true]').map((_, bar) =>
+        $(bar).attr('style')).get(), ['--usage: 90%', '--usage: 15%']);
+});
+
+test('pod gauges leave ordinary quotations, links and other pages intact', async () => {
+    const example = '> **Pod A** · 90 KV blocks · Streaming.\n>\n> **Pod B** · 15 KV blocks · Handling.';
+    const home = await remark().use(html).process('> A note.\n\n' + example.replace('Handling.', '[Tour](guided-tour.md)'));
+    const $ = load((await renderMarkdownWithHighlight(String(home), 'docs/home.md')).contentHtml);
+    assert.equal($('blockquote').length, 2);
+    assert.equal($('blockquote a').attr('href'), '/guided-tour');
+    const raw = await remark().use(html).process(example);
+    const other = await renderMarkdownWithHighlight(String(raw), 'docs/functions.md');
+    assert.equal(load(other.contentHtml)('blockquote').length, 1);
+});
+
 test('home film has a static reduced-motion preview, a direct MP4 fallback and English captions', async () => {
     const source = await readFile('../../docs/home.md', 'utf8');
     const raw = await remark().use(html).process(source);
@@ -209,4 +232,12 @@ test('home film has a static reduced-motion preview, a direct MP4 fallback and E
     assert.equal(video.attr('preload'), 'none');
     assert.match(video.find('track[kind=captions][srclang=en]').attr('src')!, /captions\.vtt$/);
     assert.equal($('a[href$="/transcript.txt"]').length, 1);
+    assert.deepEqual($('a[href*="/dashboard.mp4#t="]').map((_, a) =>
+        $(a).attr('href')!.split('#')[1]).get(), ['t=21', 't=52.7', 't=88.6']);
+    for (const film of ['house.mp4', 'house-fr.mp4']) {
+        assert.match($(`a[href$="/${film}"]`).attr('href')!,
+            /^https:\/\/raw\.githubusercontent\.com\/SlimPlanet\/SlimFaas\/[a-f0-9]{40}\/docs\/media\/live-stream\//);
+    }
+    assert.equal($('.start-cards__link').length, 3);
+    assert.equal($('a[href="/guided-tour#route-streaming-inference-by-kv-cache-pressure"]').length, 1);
 });

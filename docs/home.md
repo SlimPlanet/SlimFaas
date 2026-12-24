@@ -1,32 +1,41 @@
-# Run your functions. Let SlimFaas handle the rest.
+# Route by pod capacity. Scale idle apps to zero.
 
-Bring an HTTP application, call it when you need it, and let idle workloads scale down. SlimFaas provides routing, wake-up, asynchronous queues, events, jobs and temporary data APIs in a native .NET application.
+SlimFaas can use the same Prometheus metric to decide [which Kubernetes pod gets the next request](functions.md#per-pod-admission) and [how many pods to run](autoscaling.md). The first HTTP request wakes an idle app.
 
-**Use the capacity of each pod.** Choose the Prometheus metrics that tell you when
-a worker is full. [Per-pod admission](functions.md#per-pod-admission) routes new
-requests to workers with room to spare. [Adaptive scraping](autoscaling.md#adaptive-scraping)
-checks saturated workers more often to detect when capacity returns.
+[**Try SlimFaas locally**](get-started-local.md) · [Watch the demo](#live-stream-dashboard) · [View on GitHub](https://github.com/SlimPlanet/SlimFaas)
 
-- [Get Started with **Kubernetes**](get-started-kubernetes.md)
-  Deploy beside your workloads with a persistent three-node cluster.
-- [Get Started **in Local**](get-started-local.md)
-  Develop with native processes, without Docker or Kubernetes.
-- [Get Started with **Docker Compose**](get-started-docker-compose.md)
-  Explore a complete container-based demo on your computer.
+> **Pod A** · 90 KV blocks · Streaming one long prompt.
+>
+> **Pod B** · 15 KV blocks · Handling the next three prompts.
+
+In this **inference simulation**, pod A has six free slots, but one prompt has pushed its KV cache past the 80-block threshold. SlimFaas routes the next three prompts to pod B. [Run the demo without a GPU](guided-tour.md#route-streaming-inference-by-kv-cache-pressure) or see how [adaptive scraping](autoscaling.md#adaptive-scraping) detects free capacity.
+
+- [**Local processes**](get-started-local.md)
+  Run native processes without Docker or Kubernetes.
+- [**Kubernetes**](get-started-kubernetes.md)
+  Run SlimFaas alongside your HTTP workloads.
+- [**Docker Compose**](get-started-docker-compose.md)
+  Start the demo in containers on your machine.
 
 ## Live Stream dashboard
 
-Watch the HTTP proxy wake a sleeping function and SlimFaas scale it to four pods using queue metrics it collects itself. Follow the requests, queue depth and replicas in Live Stream. The film also covers broadcasts, durable Streams, scheduled jobs, temporary caches and built-in OpenTelemetry export.
+Watch a real Kubernetes deployment wake up, process 30 queued requests on four pods and return to zero.
 
 [![Live dashboard preview showing autoscaling and message delivery](media/live-stream/preview.gif)](media/live-stream/dashboard.mp4)
 
-[Watch the 39-second overview (MP4)](media/live-stream/marketing.mp4) · [Watch the full narrated demo (3 min 11 s)](media/live-stream/dashboard.mp4) · [Read the demo transcript](media/live-stream/transcript.txt)
+[Full demo (3 min 11 s)](media/live-stream/dashboard.mp4) · [Transcript](media/live-stream/transcript.txt) · [Quick overview (39 s)](media/live-stream/marketing.mp4)
+
+Jump to [the first HTTP request](media/live-stream/dashboard.mp4#t=21), [queue-based scaling](media/live-stream/dashboard.mp4#t=52.7) or [two ways to deliver an event](media/live-stream/dashboard.mp4#t=88.6).
+
+**From eight windows to Versailles** · What if each window were a pod? Watch the house light up as traffic grows. The costs in this animation are illustrative.
+
+[English film (1 min 52 s)](https://raw.githubusercontent.com/SlimPlanet/SlimFaas/04440e17b051cd6a24db79331e2d691735c65638/docs/media/live-stream/house.mp4) · [Film en français (2 min 08 s)](https://raw.githubusercontent.com/SlimPlanet/SlimFaas/04440e17b051cd6a24db79331e2d691735c65638/docs/media/live-stream/house-fr.mp4)
 
 ## CNCF & Community
 
 ![CNCF logo](https://www.cncf.io/wp-content/uploads/2022/07/cncf-stacked-color-bg.svg)
 
-**Proud CNCF Landscape Project.** SlimFaas is part of the Cloud Native Computing Foundation landscape. Meet the community, ask questions and help shape the project.
+SlimFaas is a [CNCF Sandbox project](https://www.cncf.io/projects/slimfaas/). Meet the community, ask questions and help shape the project.
 
 - [CNCF Landscape](https://landscape.cncf.io)
 - [CNCF Slack](https://cloud-native.slack.com/archives/C08CRC77VDE)

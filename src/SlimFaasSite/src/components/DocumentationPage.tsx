@@ -14,22 +14,30 @@ export default function DocumentationPage({ id, contentHtml, title, description,
     const next = index >= 0 && index < DOCUMENTATION_ORDER.length - 1 ? DOCUMENTATION_CATALOG[DOCUMENTATION_ORDER[index + 1]] : undefined;
     const route = DOCUMENTATION_CATALOG[id].route;
     const canonical = SITE_ORIGIN + route;
+    const pageTitle = `${title} | SlimFaas`;
     const markdown = markdownRoute(route);
     useEffect(() => {
         const cleanups: (() => void)[] = [];
         const preview = article.current?.querySelector<HTMLAnchorElement>('.dashboard-film__preview');
         const player = article.current?.querySelector<HTMLVideoElement>('.dashboard-film__player');
-        if (preview && player) {
+        if (article.current && preview && player) {
             const play = (event: MouseEvent) => {
                 if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                const link = event.currentTarget as HTMLAnchorElement;
+                const start = Number(link.hash.replace(/^#t=/, ''));
+                if (!Number.isFinite(start) || start < 0) return;
                 event.preventDefault();
                 preview.hidden = true;
                 player.hidden = false;
+                player.currentTime = start;
                 player.focus();
                 void player.play().catch(() => { /* Native controls support manual playback. */ });
             };
-            preview.addEventListener('click', play);
-            cleanups.push(() => preview.removeEventListener('click', play));
+            const chapters = article.current.querySelectorAll<HTMLAnchorElement>('a[href*="/dashboard.mp4#t="]');
+            for (const link of [preview, ...chapters]) {
+                link.addEventListener('click', play);
+                cleanups.push(() => link.removeEventListener('click', play));
+            }
         }
         article.current?.querySelectorAll('pre').forEach(pre => {
             const code = pre.querySelector('code');
@@ -50,14 +58,14 @@ export default function DocumentationPage({ id, contentHtml, title, description,
     }, [contentHtml]);
     return <>
         <Head>
-            <title>{`${title} | SlimFaas`}</title>
+            <title>{pageTitle}</title>
             <meta name="description" content={description} />
             <link rel="canonical" href={canonical} />
             <link rel="alternate" type="text/markdown" href={markdown} />
             <meta property="og:url" content={canonical} />
-            <meta property="og:title" content={title} />
+            <meta property="og:title" content={pageTitle} />
             <meta property="og:description" content={description} />
-            <meta name="twitter:title" content={title} />
+            <meta name="twitter:title" content={pageTitle} />
             <meta name="twitter:description" content={description} />
         </Head>
         <Layout>

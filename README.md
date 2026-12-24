@@ -2,22 +2,22 @@
   <img src="docs/SlimFaas.png" alt="SlimFaas" />
 </div>
 
-<div align="center">
-  <h1>
-    <a href="https://slimfaas.dev">Go to SlimFaas website</a>
-  </h1>
-</div>
+# SlimFaas
 
-# SlimFaas: The Slimmest, Simplest & Autoscaling-First Function-as-a-Service
+**Route by pod capacity. Scale idle apps to zero.**
 
-**Route requests to pods with spare capacity using the Prometheus metrics you choose.**
-If one pod is full with two requests and another is using three of its eight
-slots, [per-pod admission](docs/functions.md#which-pod-gets-the-next-request)
-can send the next five requests to the second pod.
-[Adaptive scraping](docs/autoscaling.md#adaptive-scraping) checks busy pods
-more often so they can accept new work as capacity returns.
-If requests keep waiting, [HTTP scaling](docs/autoscaling.md#http-demand)
-uses those same pod limits to size the function. No extra query is required.
+SlimFaas is an open source HTTP gateway and autoscaler for Kubernetes.
+Choose a Prometheus metric for each workload. SlimFaas can use it both to decide
+[which pod gets the next request](docs/functions.md#which-pod-gets-the-next-request)
+and [how many replicas to run](docs/autoscaling.md).
+When a workload scales to zero, the next HTTP request wakes it.
+
+[Try it locally](docs/get-started-local.md) · [Deploy on Kubernetes](docs/get-started-kubernetes.md) · [Watch the demo](https://slimfaas.dev/#live-stream-dashboard) · [Documentation](https://slimfaas.dev)
+
+In the [streaming inference demo](docs/guided-tour.md#route-streaming-inference-by-kv-cache-pressure),
+one long prompt fills most of a pod's simulated KV cache. SlimFaas sends three shorter
+prompts to a second pod while the first keeps streaming. [Adaptive scraping](docs/autoscaling.md#adaptive-scraping)
+checks for available capacity more often when a pod is under pressure.
 
 <div align="center">
 
@@ -33,9 +33,9 @@ Source builds and the .NET client require **.NET SDK 11.0.101 or a newer stable 
 
 The [precompiled local demo](docs/get-started-local.md) packages the dashboard, functions and jobs without requiring a .NET or Node installation. It requires a release containing the new `SlimFaas-Local-*` bundles; source-based development remains available in [Local Mode](docs/native-local-mode.md).
 
-## 🌥️ Proud CNCF Landscape Project
+## CNCF Sandbox project
 
-SlimFaas is part of the [Cloud Native Computing Foundation (CNCF) landscape](https://landscape.cncf.io).
+SlimFaas is a [Cloud Native Computing Foundation Sandbox project](https://www.cncf.io/projects/slimfaas/).
 
 <img alt="CNCF logo" src="https://www.cncf.io/wp-content/uploads/2022/07/cncf-stacked-color-bg.svg" width="220"/>
 

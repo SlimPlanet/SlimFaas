@@ -1,11 +1,40 @@
 import hljs from 'highlight.js';
-import { load } from 'cheerio';
+import { load, type CheerioAPI } from 'cheerio';
 import path from 'path';
 import { getPublicRouteForSource, legacyDeadLetterTarget } from './documentation-catalog.ts';
 
 export interface DocumentationHeading { id: string; text: string; level: number }
 
 const REPOSITORY_BLOB_URL = 'https://github.com/SlimPlanet/SlimFaas/blob/main';
+
+function renderPodComparison($: CheerioAPI) {
+    // Keep the example readable as plain Markdown on GitHub and in /index.md.
+    $('body > blockquote').each((_, element) => {
+        const quote = $(element);
+        const rows = quote.children('p');
+        if (rows.length !== 2 || quote.children().length !== 2 || rows.find(':not(strong)').length) return;
+        const readings = rows.toArray().map(row =>
+            $(row).text().match(/^(Pod [AB]) · (100|\d{1,2}) KV blocks · (.+)$/));
+        if (readings[0]?.[1] !== 'Pod A' || readings[1]?.[1] !== 'Pod B') return;
+
+        const figure = $('<figure class="pod-routing" aria-label="Simulated inference routing"></figure>');
+        for (const [, pod, blocks, work] of [readings[0], readings[1]]) {
+            const paused = Number(blocks) >= 80;
+            const panel = $('<div class="pod-routing__pod"></div>').appendTo(figure);
+            if (paused) panel.addClass('pod-routing__pod--paused');
+            $('<div class="pod-routing__header"></div>').append(
+                $('<strong></strong>').text(pod),
+                $('<span class="pod-routing__status"></span>').text(paused ? 'New prompts paused' : 'Accepting prompts'),
+            ).appendTo(panel);
+            panel.append(
+                $('<b class="pod-routing__value"></b>').text(blocks), ' KV blocks',
+                $('<span class="pod-routing__gauge" aria-hidden="true"></span>').attr('style', `--usage: ${blocks}%`),
+                $('<span class="pod-routing__work"></span>').text(work),
+            );
+        }
+        quote.replaceWith(figure);
+    });
+}
 
 function isRelativeUrl(value: string): boolean {
     return !/^(?:[a-z][a-z\d+.-]*:|\/\/|#|\/)/i.test(value);
@@ -120,6 +149,7 @@ export async function renderMarkdownWithHighlight(
     });
 
     if (sourcePath === 'docs/home.md') {
+        renderPodComparison($);
         const media = '/documentation-assets/docs/media/live-stream';
         const preview = $(`a[href="${media}/dashboard.mp4"]`).has('img');
         if (preview.length) {

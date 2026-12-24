@@ -7,6 +7,23 @@ Both editions use dashboard footage recorded with three SlimFaas nodes in a disp
 | Marketing | [Give your agent tools the night off](../../docs/media/live-stream/marketing.mp4) · 39 seconds, portrait 4:5, English voice and burned-in captions | `python3 demo/live-stream-video/film.py marketing` |
 | Educational | [Live Stream dashboard walkthrough](../../docs/media/live-stream/dashboard.mp4) · 3 min 11 s, widescreen, English voice and selectable captions | `python3 demo/live-stream-video/film.py educational` |
 
+### Three 45-second social clips
+
+The [shorts editor](shorts.py) reuses the narration, captions and animations from [the bilingual film PR](https://github.com/SlimPlanet/SlimFaas/pull/553) and reframes its Kubernetes recording for a 4:5 feed. It reads a pinned Git commit, so the cuts stay in sync even if the current LFS files change. In a clone with the default GitHub remote, run these commands from the repository root with Python 3, FFmpeg (libx264, AAC, drawtext, fontconfig) and the Inter font installed.
+
+```sh
+git fetch --depth=1 origin 04440e17b051cd6a24db79331e2d691735c65638
+python3 demo/live-stream-video/shorts.py
+```
+
+Files are written to `artifacts/live-stream-video/shorts/`. Each MP4 has narration and burned-in captions, plus a separate WebVTT file. Use `--edition` to render a single cut. Each cut runs for 45 seconds at 1080 × 1350 and 24 fps. Playback is retimed to fit, so use the [observations](observed.json) for results, not the playback clock.
+
+| Edition | What the viewer sees |
+| --- | --- |
+| `scale-to-zero` or `scale-to-zero-fr` | Each window is a pod. An idle house goes dark and grows into Versailles as requests arrive. The pod-hour prices are illustrative. |
+| `queue` | The HTTP proxy wakes a worker. A burst of 30 queued calculations scales the deployment to four workers and back to zero. |
+| `agents` | An HTTP broadcast invalidates four local caches. A durable Stream delivers a result to two independent subscriptions. |
+
 ### Build the marketing edition
 
 Install Python 3, Node 26 and FFmpeg with libx264. From the repository root, install the dashboard's Chromium once and render the film.

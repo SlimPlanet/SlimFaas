@@ -1,7 +1,57 @@
+.doc-content:has(> .pod-routing) > h1 { text-wrap: balance; }
+
+.pod-routing {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+    gap: 1px;
+    margin: 1.5rem 0 1rem;
+    overflow: hidden;
+    border-radius: 12px;
+    background: #394968;
+    color: #fff;
+    line-height: 1.4;
+
+    &__pod {
+        --signal: #61f1cf;
+        padding: clamp(1rem, 2vw, 1.5rem);
+        background: #101d43;
+        font-size: .9rem;
+    }
+    &__pod--paused { --signal: #ffc966; }
+    &__header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: .4rem;
+        margin-bottom: .75rem;
+        font-size: 1.05rem;
+    }
+    &__status {
+        padding: .2rem .55rem;
+        border-radius: 1rem;
+        color: var(--signal);
+        background: color-mix(in srgb, var(--signal) 10%, transparent);
+        font-size: .78rem;
+        font-weight: 600;
+    }
+    &__value { font-size: 2rem; line-height: 1; letter-spacing: -.04em; }
+    &__gauge {
+        display: block;
+        height: .75rem;
+        margin: .55rem 0 .75rem;
+        background: linear-gradient(to right, var(--signal) var(--usage), #394968 var(--usage));
+        mask: repeating-linear-gradient(to right, #000 0 calc(5% - 2px), transparent calc(5% - 2px) 5%);
+    }
+    &__work { color: #e0e9ff; }
+}
+
 .start-cards {
     display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; padding: 0; list-style: none;
-    &__item { border: 1px solid #c4c4ff; border-radius: 12px; padding: 1.25rem; background: linear-gradient(150deg, var(--soft), #fff); font-size: .85rem; }
-    &__link { display: block; font-size: 1rem; font-weight: 700; text-decoration: none; margin-bottom: .6rem; }
+    &__item { position: relative; border: 1px solid #c4c4ff; border-radius: 12px; padding: 1rem; background: linear-gradient(150deg, var(--soft), #fff); font-size: .9rem; }
+    &__item:hover, &__item:focus-within { border-color: var(--color-primary); }
+    &__link { display: block; font-size: 1rem; font-weight: 700; text-decoration: none; margin-bottom: .45rem; }
+    &__link::after { content: ''; position: absolute; inset: 0; border-radius: 12px; }
     @media (max-width: 800px) { grid-template-columns: 1fr; }
 }
 .community {
