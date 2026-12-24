@@ -150,6 +150,21 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  annotation_policy:
+    name: Annotation admission policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the smoke test cleanup guards
+        run: python3 .bin/test-annotation-policy-cleanup.py
+
+      # The runner image provides kind and kubectl.
+      - name: Test demo/slimfaas-annotation-policy.yml on kind
+        run: python3 .bin/test-annotation-policy.py
+
   traffic-e2e:
     name: Native traffic animations (Playwright) and Kubernetes Streams
     runs-on: ubuntu-latest
