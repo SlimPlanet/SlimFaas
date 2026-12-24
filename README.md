@@ -7,17 +7,21 @@
 **Route by pod capacity. Scale idle apps to zero.**
 
 SlimFaas is an open source HTTP gateway and autoscaler for Kubernetes.
-Choose a Prometheus metric for each workload. SlimFaas can use it both to decide
-[which pod gets the next request](docs/functions.md#which-pod-gets-the-next-request)
-and [how many replicas to run](docs/autoscaling.md).
-When a workload scales to zero, the next HTTP request wakes it.
+The first request wakes an idle workload. SlimFaas can use each pod’s reported
+capacity to decide [where to send the next request](docs/functions.md#which-pod-gets-the-next-request)
+and [when to add another pod](docs/autoscaling.md#http-demand).
 
-[Try it locally](docs/get-started-local.md) · [Deploy on Kubernetes](docs/get-started-kubernetes.md) · [Watch the demo](https://slimfaas.dev/#live-stream-dashboard) · [Documentation](https://slimfaas.dev)
+[Try it locally](docs/get-started-local.md) · [Deploy on Kubernetes](docs/get-started-kubernetes.md) · [Watch the penguin send six HTTP requests (45 s)](https://slimfaas.dev/films/penguin.html) · [Documentation](https://slimfaas.dev)
 
-In the [streaming inference demo](docs/guided-tour.md#route-streaming-inference-by-kv-cache-pressure),
-one long prompt fills most of a pod's simulated KV cache. SlimFaas sends three shorter
-prompts to a second pod while the first keeps streaming. [Adaptive scraping](docs/autoscaling.md#adaptive-scraping)
-checks for available capacity more often when a pod is under pressure.
+In the animation, the first request wakes two pods. After the second request,
+pod A uses its only slot and pod B uses one of two. [Adaptive scraping](docs/autoscaling.md#configure-the-intervals)
+checks A every 250 ms and B every second. SlimFaas detects A’s new second slot
+with the Prometheus query `max(application_max_concurrency)`.
+
+With `Strict` admission, the next two requests fill the free slots on A and B.
+Two more callers wait through two scaling passes. With `HttpDemand` set to
+`Auto`, SlimFaas requests a third pod, which handles both calls. All six
+callers get a reply. After the idle timeout, the app returns to zero pods.
 
 <div align="center">
 
@@ -80,13 +84,13 @@ Choose a Prometheus metric that reflects your workload's bottleneck. SlimFaas
 evaluates your PromQL expression separately for each pod. You can set a dynamic
 concurrency limit, pause new requests at a threshold, or combine both.
 
-In the [streaming inference demo](docs/guided-tour.md#route-streaming-inference-by-kv-cache-pressure),
-one long prompt uses 90 simulated KV cache blocks while six of seven request
-slots are still free. The rule on `max(demo_kv_cache_blocks)` pauses new
-synchronous calls to that pod at 80 blocks. **A second pod handles the next three prompts while the first
-keeps streaming.** At 30 blocks or less, the first pod can accept work again.
+For example, an HTTP service can report how many requests each worker can
+handle at once. If a pod reports two slots and both are busy, SlimFaas can
+send a new call to another pod with a free slot. When a busy pod reports
+more capacity, the proxy can use it for the next call. Requests already
+in progress stay on their original pods.
 
-[Configure routing with your own metrics](docs/functions.md#per-pod-admission) · [Tune adaptive scraping](docs/autoscaling.md#adaptive-scraping)
+[Configure routing with your own metrics](docs/functions.md#per-pod-admission) · [Tune adaptive scraping](docs/autoscaling.md#configure-the-intervals)
 
 ### 🚀 Autoscaling that actually understands your traffic
 

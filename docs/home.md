@@ -1,14 +1,18 @@
 # Route by pod capacity. Scale idle apps to zero.
 
-SlimFaas can use the same Prometheus metric to decide [which Kubernetes pod gets the next request](functions.md#per-pod-admission) and [how many pods to run](autoscaling.md). The first HTTP request wakes an idle app.
+SlimFaas is an HTTP proxy and autoscaler for Kubernetes. It can use each pod’s Prometheus metrics to [route HTTP requests](functions.md#per-pod-admission) and [decide when to add a pod](autoscaling.md#http-demand).
 
-[**Try SlimFaas locally**](get-started-local.md) · [Watch the demo](#live-stream-dashboard) · [View on GitHub](https://github.com/SlimPlanet/SlimFaas)
+[**Try SlimFaas locally**](get-started-local.md) · [Watch the penguin send six HTTP requests (45 s)](https://slimfaas.dev/films/penguin.html) · [View on GitHub](https://github.com/SlimPlanet/SlimFaas)
 
-> **Pod A** · 90 KV blocks · Streaming one long prompt.
+In the animation, each lit window represents a running pod. The first request wakes two pods. After the second request, each pod handles one call. Only pod A is full, so [adaptive scraping](autoscaling.md#configure-the-intervals) checks A four times as often as B.
+
+> **Pod A** · 1/1 slots used · Checked every 250 ms
 >
-> **Pod B** · 15 KV blocks · Handling the next three prompts.
+> **Pod B** · 1/2 slots used · Checked every 1 s
 
-In this **inference simulation**, pod A has six free slots, but one prompt has pushed its KV cache past the 80-block threshold. SlimFaas routes the next three prompts to pod B. [Run the demo without a GPU](guided-tour.md#route-streaming-inference-by-kv-cache-pressure) or see how [adaptive scraping](autoscaling.md#adaptive-scraping) detects free capacity.
+**Pod A reports a second slot.** SlimFaas detects the change with `max(application_max_concurrency)`. In `Strict` mode it reserves one slot per request, filling A and B before adding a pod.
+
+Two more callers wait through two scaling passes. With `HttpDemand` set to `Auto`, SlimFaas requests pod C, which serves both callers. The fourth window stays dark. All six callers get a reply. After the idle timeout, the app returns to zero pods.
 
 - [**Local processes**](get-started-local.md)
   Run native processes without Docker or Kubernetes.
@@ -26,8 +30,6 @@ Watch a real Kubernetes deployment wake up, process 30 queued requests on four p
 [Full demo (3 min 11 s)](media/live-stream/dashboard.mp4) · [Transcript](media/live-stream/transcript.txt) · [Quick overview (39 s)](media/live-stream/marketing.mp4)
 
 Jump to [the first HTTP request](media/live-stream/dashboard.mp4#t=21), [queue-based scaling](media/live-stream/dashboard.mp4#t=52.7) or [two ways to deliver an event](media/live-stream/dashboard.mp4#t=88.6).
-
-[**Watch the penguin send five HTTP requests (45 s)**](https://slimfaas.dev/films/penguin.html) · In this animation, each lit window represents a running pod. See how SlimFaas uses one metric to scale from one pod to four and route each new request.
 
 **From eight windows to Versailles** · What if each window were a pod? Watch the house light up as traffic grows. The costs in this animation are illustrative.
 
@@ -62,7 +64,7 @@ The [Guided Tour](guided-tour.md) takes you through the core features with copya
 | Execute a task once or on a schedule | [Jobs](jobs.md) |
 | Store small state, counters or temporary artifacts | [Data Sets](data-sets.md) and [Data Files](data-files.md) |
 | Reduce idle replicas or scale out under load | [Autoscaling](autoscaling.md) |
-| Route requests by queue depth, concurrency or KV cache usage | [Per-pod admission](functions.md#per-pod-admission) |
+| Route requests by queue depth or available concurrency | [Per-pod admission](functions.md#per-pod-admission) |
 | Connect a worker over WebSocket | [Official clients](clients.md) |
 | Wake consumers from Kafka lag | [Kafka connector](kafka.md) |
 | Show a wake-up experience in a frontend | [Planet Saver](planet-saver.md) |

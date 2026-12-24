@@ -14,22 +14,23 @@ function renderPodComparison($: CheerioAPI) {
         const rows = quote.children('p');
         if (rows.length !== 2 || quote.children().length !== 2 || rows.find(':not(strong)').length) return;
         const readings = rows.toArray().map(row =>
-            $(row).text().match(/^(Pod [AB]) · (100|\d{1,2}) KV blocks · (.+)$/));
+            $(row).text().match(/^(Pod [AB]) · (\d{1,2})\/([1-9]\d?) slots used · (Checked every \d+ (?:ms|s))$/));
         if (readings[0]?.[1] !== 'Pod A' || readings[1]?.[1] !== 'Pod B') return;
 
-        const figure = $('<figure class="pod-routing" aria-label="Simulated inference routing"></figure>');
-        for (const [, pod, blocks, work] of [readings[0], readings[1]]) {
-            const paused = Number(blocks) >= 80;
+        const figure = $('<figure class="pod-routing" aria-label="HTTP request slots and scrape intervals"></figure>');
+        for (const [, pod, used, limit, interval] of [readings[0], readings[1]]) {
+            const free = Number(limit) - Number(used);
+            if (free < 0) return;
             const panel = $('<div class="pod-routing__pod"></div>').appendTo(figure);
-            if (paused) panel.addClass('pod-routing__pod--paused');
+            if (!free) panel.addClass('pod-routing__pod--full');
             $('<div class="pod-routing__header"></div>').append(
                 $('<strong></strong>').text(pod),
-                $('<span class="pod-routing__status"></span>').text(paused ? 'New prompts paused' : 'Accepting prompts'),
+                $('<span class="pod-routing__status"></span>').text(free ? `${free} slot${free === 1 ? '' : 's'} free` : 'Full'),
             ).appendTo(panel);
             panel.append(
-                $('<b class="pod-routing__value"></b>').text(blocks), ' KV blocks',
-                $('<span class="pod-routing__gauge" aria-hidden="true"></span>').attr('style', `--usage: ${blocks}%`),
-                $('<span class="pod-routing__work"></span>').text(work),
+                $('<b class="pod-routing__value"></b>').text(`${used}/${limit}`), ' slots used',
+                $('<span class="pod-routing__gauge" aria-hidden="true"></span>').attr('style', `--used: ${used}; --slots: ${limit}`),
+                $('<span class="pod-routing__interval"></span>').text(interval),
             );
         }
         quote.replaceWith(figure);

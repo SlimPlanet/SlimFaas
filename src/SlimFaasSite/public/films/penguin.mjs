@@ -2,30 +2,36 @@
 // Times describe the edit, not an observed cluster. The penguin artwork is
 // adapted from marketing/house/penguin.html in SlimPlanet/SlimFaas#553.
 export const cues = [
-    [0, 4.5, 'Who takes the\nnext request?', 'Each lit window is a Kubernetes pod.\nRight now, they’re all off.'],
-    [4.5, 9.5, 'One HTTP request.\nOne light.', 'SlimFaas keeps the HTTP connection\nopen while pod A starts.'],
-    [9.5, 14, 'One big prompt.\n90 cache blocks.', 'Pod A reports its KV cache usage\nas a Prometheus metric.'],
-    [14, 18.5, 'One pod\nbecomes four.', 'With a target of 25 blocks per pod,\nSlimFaas requests four pods.'],
-    [18.5, 23.5, 'Where do the next\nrequests go?', 'At 80 blocks, A stops taking new calls.\nB, C and D handle the next three.'],
-    [23.5, 28.5, 'Adaptive scraping', 'SlimFaas checks busy pod A every\n250 ms while B, C and D reply.'],
-    [28.5, 34.8, 'A is ready\nagain.', 'At 30 blocks or fewer, A can take\nnew calls. It handles the fifth.'],
-    [34.8, 37.9, 'Five calls.\nFive replies.', 'One metric guides both scaling\nand routing.'],
-    [37.9, 41, 'Back to zero.', 'Traffic stops. Cache usage drops to zero.\nThe idle timeout passes.'],
-    [41, 45, 'One metric.\nTwo decisions.', 'Zero idle pods.\nTry SlimFaas on your own machine.'],
+    [0, 3.65, 'Can we use the pods\nwe already have?', 'Why start another pod\nwhen there’s still room?'],
+    [3.65, 8.5, 'Every request goes\nthrough this door.', 'See my front door? That’s SlimFaas,\nthe HTTP proxy for my app.'],
+    [8.5, 12.65, 'Wake on demand', 'Each lit window is a Kubernetes pod.\nMy first request wakes two.'],
+    [12.65, 16.9, 'Route to a free slot', 'Pod A is full, but B has room.\nIn you go!'],
+    [16.9, 20.65, 'Adaptive scraping', 'Watch how often the proxy checks\nmy app’s Prometheus metrics.'],
+    [20.65, 24.8, 'Same second.\nDifferent rates.', 'Once a second on B.\nFour times a second on A.'],
+    [24.8, 29, 'Reuse a free slot', 'Hey, a slot just opened up!\nStill only two pods.'],
+    [29, 33, 'All four slots full', 'Now every slot’s taken,\nand my next request is waiting.'],
+    [33, 36.75, 'Scale out by one', 'Still full after two scaling checks?\nTime for pod C.'],
+    [36.75, 40.7, 'Back to zero', 'Six replies. After the idle timeout,\nlights out.'],
+    [40.7, 45, 'Get more from\nevery pod.', 'Use the capacity you have.\nScale when you need it.'],
 ];
 
-const starts = [6.9, 14.45, 15.05, 15.65];
+// A and B wake together. D stays dark. The last two calls can share C.
+const starts = [9.4, 9.72, 35.22, Infinity];
 const centers = [247, 442, 638, 833];
-// [send, pod, service begins, reply begins, cache blocks]
+const checks = [31.9, 33.65];
+// [sent, target pod, slot reserved, reply sent]. No work changes pods.
 const calls = [
-    [4.25, 0, 8.5, 27.1, 90],
-    [17.6, 1, 19.8, 23.15, 12],
-    [19.25, 2, 21.45, 24.15, 18],
-    [20.9, 3, 23.1, 25.15, 10],
-    [29.8, 0, 32, 32.9, 15],
+    [6.64, 0, 10.1, 35.95],
+    [13.35, 1, 14.55, 36.26],
+    [25.2, 0, 26.35, 36.5],
+    [27.12, 1, 28.27, 36.8],
+    [29.65, 2, 35.28, 37.2],
+    [30.93, 2, 35.67, 37.57],
 ];
-const stopAt = 80;
-const resumeAt = 30;
+const toDoor = .83;
+const toPod = .72;
+const replyTrip = .98;
+const recovery = 25.0;
 const clamp = x => Math.max(0, Math.min(1, x));
 const ease = x => (1 - Math.cos(Math.PI * clamp(x))) / 2;
 const mix = (a, b, p) => a + (b - a) * p;
@@ -35,19 +41,27 @@ const tint = '#98f4de';
 const cream = '#fff7dd';
 const night = '#101d3c';
 
-
+// The reported per-pod limit is separate from the gateway's count of
+// committed reservations. Only A changes its advertised capacity.
 export function stateAt(t) {
-    return starts.map((start, pod) => {
-        const end = 39.9 - pod * .31;
-        let blocks = 0, paused = false;
-        for (const [, target, begin, reply, cost] of calls) {
-            if (target !== pod || t < begin) continue;
-            blocks = t < reply ? cost : 0;
-            if (blocks >= stopAt) paused = true;
-            if (blocks <= resumeAt) paused = false;
-        }
-        return {on: t >= start && t < end, light: pulse(t, start, end + .25, .25), blocks, paused};
+    const waiting = calls.filter(([sent,, start]) => t >= sent + toDoor && t < start).length;
+    const replies = calls.filter(([, , , end]) => t >= end + replyTrip).length;
+    const pods = starts.map((start, pod) => {
+        const end = 40.1 - pod * .26;
+        const on = t >= start && t < end;
+        const light = on ? pulse(t, start, end + .25, .25) : 0;
+        const slots = on ? (pod === 0 && t < recovery ? 1 : 2) : 0;
+        const used = calls.filter(([, target, from, to]) => target === pod && t >= from && t < to).length;
+        return {on, light, slots, used, full: on && used === slots};
     });
+    const running = pods.filter(p => p.on).length;
+    const free = pods.reduce((sum,p) => sum + p.slots - p.used, 0);
+    const active = pods.some(p => p.used > 0);
+    for (const p of pods) {
+        p.interval = !p.on ? 0 : (p.full || waiting) ? 250 : active ? 1000 : 5000;
+    }
+    const passes = checks.filter(check => t >= check && t < starts[2]).length;
+    return {pods, waiting, running, free, passes, replies};
 }
 
 function label(x, y, text, size, color = 'white', spacing = 0, weight = 700) {
@@ -162,8 +176,8 @@ function cabin(t, count) {
     </g>`;
 }
 
-function room(t, pod, {on, light, blocks, paused}) {
-    const color = paused ? '#ff8264' : tint;
+function room(t, pod, {on, light, slots, used, full, interval}) {
+    const color = full ? '#ff8264' : tint;
     const letter = 'ABCD'[pod];
     return `<g transform="translate(${centers[pod]} 613)">
         <circle r="144" fill="url(#aura)" opacity="${light}"/>
@@ -174,30 +188,103 @@ function room(t, pod, {on, light, blocks, paused}) {
         <path d="M-55-39Q-45-62-23-67M-56 11V40" stroke="white" opacity=".34" stroke-width="7"/>
         <path d="M-83 82H83" stroke="#341f39" stroke-width="20"/>
         <path d="M-81 76Q-68 70-41 74L22 76Q50 68 82 75" stroke="#dfedf9" fill="none" stroke-width="10" stroke-linecap="round"/>
-        <circle r="35" cy="-12" fill="${paused?'#812e27':night}" stroke="${on ? color : '#7395c0'}" stroke-width="5"/>
+        <circle r="35" cy="-12" fill="${full?'#812e27':night}" stroke="${on ? color : '#7395c0'}" stroke-width="5"/>
         ${label(0, 1, letter, 37, on ? 'white' : '#b5cce4')}
-        <g transform="translate(0 134)">
-            <rect x="-85" y="-35" width="170" height="69" rx="14" fill="#111f39" stroke="#422237" stroke-width="5"/>
-            ${label(0, 1, on ? blocks : '–', 34, on ? color : '#6a81a6')}
-            <rect x="-66" y="12" width="132" height="10" rx="5" fill="#35486a"/>
-            <rect x="-66" y="12" width="${1.32*blocks}" height="10" rx="5" fill="${color}"/>
-            ${paused ? `<g transform="translate(48 -11)">
-                <circle r="${13+5*((t*4)%1)}" fill="none" stroke="${color}" opacity="${1-(t*4)%1}" stroke-width="3"/>
-                <path d="M-4-9V9M4-9V9" stroke="${color}" stroke-width="5"/></g>` : ''}
+        ${meters(t,on,interval,used,slots,color)}
+    </g>`;
+}
+
+function meters(t,on,interval,used,slots,color) {
+    const beat = on ? (t * 1000 / interval) % 1 : 0;
+    const rate = interval >= 1000 ? `${interval/1000} s` : `${interval} ms`;
+    return `<g transform="translate(0 133)">
+        <rect x="-86" y="-38" width="172" height="91" rx="12" fill="#111f39" stroke="#422237" stroke-width="4"/>
+        ${on ? `${label(0,-3,`${used}/${slots}`,35,color)}
+            ${repeat(slots, j=>`<rect x="${-68+140*j/slots}" y="7" width="${140/slots-5}" height="8" rx="4" fill="${j<used ? color : '#46617c'}"/>`)}
+            <circle cx="-64" cy="33" r="${6+10*beat}" fill="none" stroke="${color}" stroke-width="3" opacity="${1-beat}"/>
+            <circle cx="-64" cy="33" r="6" fill="${color}"/>
+            ${label(12,43,rate,26,'#eef5ff')}` : label(0,17,'OFF',31,'#91a7c7',2)}
+    </g>`;
+}
+
+function capacity(t, state) {
+    const {free, waiting, running, replies, passes} = state;
+    if (t < 6.64) return ['APP IDLE','0 requests'];
+    if (running < 2 && t < 10) return ['WAKING','1 request'];
+    if (t < 10.1) return ['READY','2 pods'];
+    if (t >= 35.95) return [t < 38.6 ? 'REPLIES' : t < 40.1 ? 'IDLE' : 'SLEEPING',`${replies} of 6`];
+    if (t >= starts[2]) return ['POD C','+2 slots'];
+    if (waiting && !free) return [`${waiting} waiting`, `Check ${passes}/2`];
+    if (!free) return ['FULL','0 free slots'];
+    return ['AVAILABLE',`${free} free slot${free===1?'':'s'}`];
+}
+
+function proxy(t) {
+    const focus = pulse(t,3.55,9.3,.46);
+    return `<g transform="translate(540 875)">
+        <ellipse rx="186" ry="151" fill="url(#halo)" opacity="${focus}"/>
+        <rect x="-98" y="-75" width="196" height="153" rx="33" fill="none" stroke="${tint}" stroke-width="${4+6*focus}"/>
+        <g transform="translate(0 132) scale(${1+.17*focus})">
+            <path d="M-156-52H-16L0-69L16-52H156Q167-52 167-41V39Q167 50 156 50H-156Q-167 50-167 39V-41Q-167-52-156-52"
+                fill="#0c2450" stroke="${tint}" stroke-width="5"/>
+            ${label(0,-7,'SlimFaas',41,'white',-1)}
+            ${label(0,30,'HTTP PROXY',27,tint,2)}
         </g>
     </g>`;
 }
 
+// The two rows use the same second. One dot lights on every scheduled
+// admission check. These are not the autoscaler's two decision passes.
+function sampling(t, pods) {
+    if (t < 16.65 || t > 26.45) return '';
+    const fade = pulse(t,16.65,26.45,.32);
+    return `<g transform="translate(731 611)" opacity="${fade}">
+        <rect x="-186" y="-105" width="372" height="202" rx="24" fill="#0c1e39" stroke="#92bbd7" stroke-width="4"/>
+        ${label(0,-56,'Checks per second',32,cream,-1)}
+        ${pods.slice(0,2).map(({interval,full},i) => {
+            const rate = 1000 / interval;
+            const color = full ? '#ff9d72' : tint;
+            const step = Math.floor(t % 1 * rate);
+            return `<g transform="translate(0 ${i*59-6})">
+                ${label(-143,11,'AB'[i],34,color)}
+                ${repeat(rate, j => `<circle cx="${-79+j*48}" r="16" stroke="${color}" stroke-width="3"
+                    fill="${j<=step?color:'#1e3152'}"/>`)}
+                ${label(135,12,`${rate}×`,35,color)}
+            </g>`;
+        }).join('')}
+        <path d="M-163 80h${326*(t%1)}" stroke="#cfefff" stroke-width="4" stroke-linecap="round"/>
+    </g>`;
+}
+// Mouth openings sampled at 24 fps from the dry performance, before music.
+// Keeping the tiny envelope here makes a silent render and a seek reproducible.
+const speech = [
+    '000000000026766632105776766677676104378776642000000007877787333330479764458876410000000000',
+    '000002887885088645888863000067500016666406777642000000000053005664020004530004430004430047',
+    '764003500666664045431000000688523577880057776777750066374022874887775651005543300000006786',
+    '107763056038740257730100148752000000004688852046653220000466531000000000078763000000057645',
+    '546751356776520000000000048888745876521000000000015874222588898303555301687300440005400354',
+    '455500000000000456566500554005665002000000000000358876037422675006553100000366650276631000',
+    '000000000004677013577662531165105550056530035565310000000000888641000000000066125895005620',
+    '576305653310000000000023137887420000007887774026860378632000000000000047887406847752257763',
+    '000036640555400000001666666666502026301466520000000005520346666532000000000001207886006777',
+    '786004400552101666556502676000000000000158765037107788752000266410000000000000005830036500',
+    '565410000000000004771056356777656400466556676300000000001577600477640000000000000035676530',
+    '630550578730254546654576642000000000000211077777776200000004666677776533000000000000000000',
+].join('');
 
 function penguin(t) {
-    const hop = Math.max(...[1, 4.25, 16, 29.5, 35, 41.5, 42].map(at => pulse(t, at, at+.48, .24)));
-    const sway = 2*Math.sin(t*3) + hop*4;
+    const mouth = Number(speech[Math.min(speech.length-1,Math.floor(t*24))] || 0) / 9;
+    const closeUp = 1 - ease((t-3.03)/.85) + ease((t-40.35)/.8);
+    const x = mix(172,540,closeUp);
+    const size = mix(.84,2.1,closeUp);
+    const hop = Math.max(...[.52, 4.25, 16, 25, 35.3, 39.9, 41.5].map(at => pulse(t, at, at+.48, .24)));
+    const sway = 2*Math.sin(t*3) + hop*4 + mouth*1.6;
     const wave = -(t < 4.5 || t > 40 ? 14*Math.sin(t*9) : 33+8*Math.sin(t*4));
-    const tilt = 6*Math.sin(t*1.6) + 6*pulse(t, 6, 27, 1);
+    const tilt = 6*Math.sin(t*1.6) + 6*pulse(t, 5, 36, 1) - 3*mouth;
     const gaze = 4*pulse(t, 4, 36, 1);
     const blink = 1 - .92*pulse(t%3.7, 2.4, 2.6, .1);
-    return `<ellipse cx="187" cy="1069" rx="${121-hop*30}" ry="18" fill="#386594" opacity=".54"/>
-    <g transform="translate(187 ${1063-hop*28}) scale(-.84 .84)">
+    return `<ellipse cx="${x}" cy="1069" rx="${size*132-hop*30}" ry="18" fill="#386594" opacity=".54"/>
+    <g transform="translate(${x} ${1063-hop*28}) scale(${-size} ${size})">
       <g fill="#e7ac76" stroke="#906a5b" stroke-width="2.7"><path d="M-25-17q-7 6-21 7-20-2-26 8 3 5 12 3 7 5 15 0 11 3 25-3l8-10z"/><path d="M23-16q9 7 25 7 16 0 22 9-6 4-14 1-7 4-15 1-12 1-23-5l-6-9z"/></g>
         <g transform="rotate(${sway} 0 -18)">
           <path transform="rotate(${wave} -60 -145)" d="M-59-163q-17-2-31-20-10-11-16-40-3-12-10-4-12 17-7 49 4 33 27 51 21 15 39 7z" fill="#7b8da1" stroke="#596b80" stroke-width="3.4"/>
@@ -224,7 +311,11 @@ function penguin(t) {
               </g>
             </g>
             <path d="M-43-258q9-10 18-6m49 1q10-5 19 6" fill="none" stroke="#596475" stroke-width="3.8" stroke-linecap="round"/>
-            <path  d="M-12-217q14 0 29 0-6 15-13 16-9-1-16-16z" fill="#bc7157" stroke="#825447" stroke-width="2"/>
+            <g transform="translate(2 -217)">
+              <path d="M-17 0H17Q0 ${18+32*mouth}-17 0" fill="#642632" stroke="#783526" stroke-width="3"/>
+              <ellipse cy="${7+12*mouth}" rx="${7*mouth}" ry="${3*mouth}" fill="#ff9271"/>
+              <path d="M-12 ${5+11*mouth}Q0 ${13+21*mouth} 12 ${5+11*mouth}Q0 ${23+26*mouth} -12 ${5+11*mouth}" fill="#ed9043" stroke="#9c5232" stroke-width="2"/>
+            </g>
             <path d="M-15-219q16-14 34 0-1 6-15 7-13-1-19-7z" fill="#efaf68" stroke="#93694f" stroke-width="2.3"/>
           </g>
         </g>
@@ -234,19 +325,20 @@ function penguin(t) {
 
 // Outbound mail waits at the door until a worker is available.
 // Each check mark follows its own request's path back to the client.
-function mail(t, [send, pod, begin, reply]) {
+function mail(t, [send, pod, begin, reply], index) {
     const returning = t >= reply;
-    const time = returning ? 1.8 - (t-reply) : t-send;
-    if (time < 0 || (!returning && t > begin)) return '';
-    const p = ease(time / .85);
-    const q = returning ? ease((time-.85)/.95) : ease(t-begin+1);
-    const x = mix(mix(291,540,p), centers[pod], q);
-    const y = mix(mix(955,874,p), 611,q) - Math.sin(Math.PI*p)*65 - Math.sin(Math.PI*q)*45;
-    const scale = .9 + .2*Math.sin(Math.PI*p) + .18*Math.sin(Math.PI*q);
+    const time = returning ? (1 - (t-reply)/replyTrip) * (toDoor + toPod) : t-send;
+    if (time < 0 || (!returning && t > begin + toPod)) return '';
+    const p = ease(time / toDoor);
+    const q = returning ? ease((time-toDoor)/toPod) : ease((t-begin)/toPod);
+    const waitOffset = index >= 4 ? (index === 4 ? -39 : 39) : 0;
+    const x = mix(mix(283, 540 + (returning ? 0 : waitOffset), p), centers[pod], q);
+    const y = mix(mix(937,870,p), 611,q) - Math.sin(Math.PI*p)*65 - Math.sin(Math.PI*q)*45;
+    const scale = .72 + .15*Math.sin(Math.PI*p) + .18*Math.sin(Math.PI*q);
     return `<g opacity="${ease(time/.16)}">
-        <path d="M291 955Q415 785 540 874Q${(540+centers[pod])/2} 658 ${centers[pod]} 611"
+        <path d="M283 937Q415 785 540 874Q${(540+centers[pod])/2} 658 ${centers[pod]} 611"
             fill="none" stroke="${returning?tint:'#ffebbf'}" opacity="${returning||q>0 ? .9 : 0}"
-            stroke-dasharray="6 14" stroke-dashoffset="${(returning?1:-1)*t*54}" stroke-width="6" stroke-linecap="round"/>
+            stroke-dasharray="6 14" stroke-dashoffset="${(returning?1:-1)*t*58}" stroke-width="6" stroke-linecap="round"/>
         <g transform="translate(${x} ${y}) scale(${scale}) rotate(${(q-p)*-9})">
             ${returning ? `<circle r="39" fill="${tint}" stroke="${night}" stroke-width="7"/>
                 <path d="M-17 1L-5 14 19-13" stroke="${night}" stroke-width="9" stroke-linejoin="round" fill="none"/>`
@@ -267,41 +359,44 @@ function lettering(t, count) {
     </g>
     ${label(917, 78, count+' pod'+(count===1?'':'s'), 41, count ? '#ffdb91' : cream, -1)}
     <g opacity="${inOut}" transform="translate(0 ${10*(1-inOut)})">
-        ${lines.map((s, i) => label(540,(lines.length===1 ? 217 : 170)+i*82,s,78,i===0 ? 'white' : tint,-3)).join('')}
-        ${caption.split('\n').map((s, i) => label(540,1170+i*55,s,43,'#f3f6ff',-1)).join('')}
+        ${lines.map((s, i) => label(540,(lines.length===1 ? 211 : 170)+i*82,s,s.length>19?68:76,i===0 ? 'white' : tint,-3)).join('')}
+        ${caption.split('\n').map((s, i) => label(540,1170+i*55,s,s.length>39?39:43,'#f3f6ff',-1)).join('')}
     </g>
     <path d="M65 1267H1015" stroke="#395070" stroke-width="2"/>
     ${label(224, 1314, 'HTTP  /  SIMULATION', 26, '#b8cce4', 2)}
     ${label(907, 1316, 'slimfaas.dev', 32, tint, -.5)}`;
 }
 
+
 export function drawFrame(t) {
-    const pods = stateAt(t);
-    const count = pods.filter(pod => pod.on).length;
-    const replies = calls.filter(([, , , reply]) => t >= reply+1.8).length;
-    const sign = t < 9.5 ? 'HTTP' : t < 37.9 ? 'KV CACHE' : t < 40.3 ? 'TIME LAPSE' : 'IDLE';
-    const status = t < 4.25 ? 'IDLE' : t < starts[0] ? 'WAKING' : pods[0].paused ? 'A  •  BUSY' :
-        t < 34.8 ? 'A  •  READY' : t < 37.9 ? 'DONE' : t < 40.3 ? 'IDLE' : 'Z Z Z';
+    const state = stateAt(t);
+    const {pods, running, waiting} = state;
+    const [status, details] = capacity(t,state);
+    const sign = t < 8.5 ? 'MY APP' : t < 37.9 ? 'SLOTS USED' : t < 40.3 ? 'TIME LAPSE' : 'IDLE';
+    const dim = 1 - ease((t-3.03)/.85) + ease((t-40.35)/.8);
     return `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
         viewBox="0 0 1080 1350" width="1080" height="1350" font-family="Inter, Arial, sans-serif">
-        ${palette()}${background(t)}${cabin(t,count)}
+        ${palette()}${background(t)}${cabin(t,running)}
         <g transform="translate(540 448)">
             <rect x="-131" y="-33" width="262" height="66" rx="12" fill="#452737" stroke="#dc8957" stroke-width="5"/>
-            ${label(0, 11, sign, 33, cream, 1)}
+            ${label(0, 11, sign, 32, cream, .6)}
         </g>
         ${pods.map((p,i) => room(t,i,p)).join('')}
-        <g transform="translate(852 930) rotate(3)">
+        ${sampling(t,pods)}
+        <g transform="translate(858 930) rotate(3)">
             <path d="M0 10V108" stroke="#5d3943" stroke-width="24"/>
             <rect x="-122" y="-50" width="244" height="114" rx="16" fill="#142b4c" stroke="#754047" stroke-width="9"/>
             <path d="M-123-46Q-112-63-48-55Q111-77 122-45Q85-52 62-39Q40-35 29-46Q-52-43-123-46" fill="url(#frost)"/>
-            ${label(0, -1, status, 34, pods[0].paused ? '#ffae8b' : tint)}
-            ${label(0, 40, `Replies  ${replies}/5`, 29, '#ffefbe', 2)}
+            ${label(0, -1, status, 31, waiting ? '#ffae8b' : tint)}
+            ${label(0, 40, details, 31, '#ffefbe')}
         </g>
+        ${proxy(t)}
+        <rect width="1080" height="1100" fill="#0c1a34" opacity="${dim*.62}"/>
         ${penguin(t)}
-        ${calls.map(call => mail(t,call)).join('')}
+        ${calls.map((call,i) => mail(t,call,i)).join('')}
         ${repeat(62, i => `<circle cx="${(i*179+44+25*Math.sin(i+1.9*t))%1080}" cy="${317+(i*137+(19+i%6*5)*t)%785}"
             r="${1.5+i%4*.62}" fill="#f4fcff" opacity="${.28+i%5*.1}"/>`)}
         <path d="M0 1095Q121 1080 255 1097T553 1096T850 1098T1080 1096V1350H0Z" fill="${night}"/>
-        ${lettering(t,count)}
+        ${lettering(t,running)}
     </svg>`;
 }

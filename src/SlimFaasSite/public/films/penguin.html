@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Who takes the next request? | SlimFaas</title>
+  <title>Can we use the pods we already have? | SlimFaas</title>
   <style>
     * { box-sizing: border-box }
     body { margin: 0; background: #070f21; color: #fff; font: 1rem/1.5 system-ui, sans-serif }
@@ -14,7 +14,8 @@
     .film__screen { aspect-ratio: 4 / 5; border-radius: 1rem; overflow: hidden; background: #101d3c }
     .film__screen svg { display: block; width: 100%; height: auto }
     .film__controls { display: flex; gap: .75rem; align-items: center; margin-top: .75rem }
-    .film__play, .film__seek { font: inherit; border: 0; cursor: pointer; color: #98f4de; background: none }
+    .film__play, .film__mute, .film__seek { font: inherit; border: 0; cursor: pointer; color: #98f4de; background: none }
+    .film__mute { width: 4rem; height: 2.75rem; padding: 0 }
     .film__play { background: #98f4de; color: #091730; width: 5.2rem; height: 2.75rem;
       font-weight: 700; border-radius: .65rem }
     .film__progress { flex: 1; min-width: 0; cursor: pointer; height: 2rem; accent-color: #98f4de }
@@ -34,6 +35,9 @@
       .film { display: flex; flex-direction: column; padding: .75rem; gap: 1.75rem }
       .film__player, .film__story { width: min(100%, 32rem) }
       .film__text { max-height: none }
+      .film__controls { gap: .45rem }
+      .film__play { width: 4.25rem }
+      .film__time { font-size: .8rem }
     }
   </style>
 </head>
@@ -41,21 +45,25 @@
   <main class="film">
     <section class="film__player" aria-label="45-second animation">
       <div class="film__screen" aria-hidden="true"></div>
+      <audio preload="metadata" src="penguin.mp3"></audio>
       <div class="film__controls">
         <button type="button" class="film__play">Play</button>
         <input type="range" class="film__progress" min="0" max="45" value="0" step="0.1" aria-label="Position in seconds">
         <span class="film__time">0:00 / 0:45</span>
+        <button type="button" class="film__mute">Mute</button>
       </div>
       <noscript>Enable JavaScript to watch the animation.</noscript>
     </section>
     <section class="film__story">
       <a class="film__link" href="/">← SlimFaas</a>
-      <h1 class="film__title">Who takes the next request?</h1>
-      <p>Each window is a Kubernetes pod. Watch the penguin send five synchronous HTTP requests.
-        The lights show which pods are running. The check marks are their replies.</p>
-      <p>This simulation uses a target of 25 KV cache blocks per pod and speeds up the idle timeout.
-        The <a class="film__link" href="/guided-tour#route-streaming-inference-by-kv-cache-pressure">hands-on example</a>
-        uses a target of 75 and two pods. You can run it without a GPU.</p>
+      <h1 class="film__title">Can we use the pods we already have?</h1>
+      <p>The door is the SlimFaas HTTP proxy. Each lit window is a Kubernetes pod.
+        The penguin sends six requests. How many windows need to light up?</p>
+      <p>Watch <a class="film__link" href="/autoscaling#configure-the-intervals">adaptive scraping</a>
+        catch a change in <a class="film__link" href="/functions#per-pod-admission">pod A’s capacity</a>.
+        In this simulation, <a class="film__link" href="/autoscaling#http-demand">HTTP demand</a>
+        adds a pod only when both pods are full and requests are still waiting after two scaling checks.
+        The idle timeout is sped up.</p>
       <a class="film__link film__link--start" href="/get-started/local">Try SlimFaas locally</a>
       <details class="film__transcript">
         <summary>Transcript and scene selection</summary>
@@ -71,11 +79,15 @@
     const slider = document.querySelector('.film__progress');
     const clock = document.querySelector('.film__time');
     const transcript = document.querySelector('.film__text');
+    const audio = document.querySelector('audio');
+    const mute = document.querySelector('.film__mute');
     const duration = cues.at(-1)[1];
     const stamp = t => '0:' + String(Math.floor(t)).padStart(2, '0');
-    let position = 0, origin = 0, frame = -1, request = null;
+    let silent = false, origin = 0;
+    let position = 0, frame = -1, request = null;
 
     function pause() {
+      audio.pause();
       cancelAnimationFrame(request);
       request = null;
       button.textContent = position >= duration ? 'Replay' : 'Play';
@@ -87,28 +99,47 @@
       if (current !== frame) {
         frame = current;
         screen.innerHTML = drawFrame(frame / 24);
-        slider.value = position;
-        clock.textContent = stamp(position) + ' / ' + stamp(duration);
       }
+      slider.value = position;
+      clock.textContent = stamp(position) + ' / ' + stamp(duration);
       if (position >= duration) pause();
     }
 
     function tick() {
-      paint((performance.now() - origin) / 1000);
+      paint(silent ? (performance.now() - origin) / 1000 : audio.currentTime);
       if (position < duration) request = requestAnimationFrame(tick);
     }
 
     function seek(time) {
-      origin = performance.now() - time * 1000;
+      if (silent) origin = performance.now() - time * 1000;
+      else audio.currentTime = time;
       paint(time);
       if (request === null) pause();
     }
 
+    // Keep the captioned film playable if the audio asset is unavailable.
+    function withoutAudio() {
+      if (silent) return;
+      silent = true;
+      audio.pause();
+      mute.hidden = true;
+      origin = performance.now() - position * 1000;
+    }
+    if (audio.error) withoutAudio();
+    audio.addEventListener('error', withoutAudio);
+    audio.addEventListener('ended', () => paint(duration));
+    mute.addEventListener('click', () => {
+      audio.muted = !audio.muted;
+      mute.textContent = audio.muted ? 'Unmute' : 'Mute';
+    });
     button.addEventListener('click', () => {
       if (request !== null) return pause();
-      if (position >= duration) position = 0;
+      if (position >= duration) seek(0);
       origin = performance.now() - position * 1000;
       button.textContent = 'Pause';
+      if (!silent) audio.play().catch(error => {
+        if (error.name !== 'AbortError') withoutAudio();
+      });
       tick();
     });
     slider.addEventListener('input', () => seek(slider.valueAsNumber));
@@ -120,14 +151,14 @@
       jump.type = 'button';
       jump.className = 'film__seek';
       jump.textContent = stamp(start);
-      jump.setAttribute('aria-label', 'Jump to ' + title.replaceAll('\\n', ' '));
+      jump.setAttribute('aria-label', 'Jump to ' + title.replaceAll('\n', ' '));
       jump.addEventListener('click', () => {
         pause();
-        seek(start + 0.25);
+        seek(start);
         button.focus();
         screen.scrollIntoView({ block: 'center' });
       });
-      row.append(jump, (title + ' ' + caption).replaceAll('\\n', ' '));
+      row.append(jump, caption.replaceAll('\n', ' '));
       transcript.append(row);
     }
     paint(0);

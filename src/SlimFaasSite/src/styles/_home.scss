@@ -17,7 +17,7 @@
         background: #101d43;
         font-size: .9rem;
     }
-    &__pod--paused { --signal: #ffc966; }
+    &__pod--full { --signal: #ffc966; }
     &__header {
         display: flex;
         align-items: center;
@@ -37,13 +37,14 @@
     }
     &__value { font-size: 2rem; line-height: 1; letter-spacing: -.04em; }
     &__gauge {
+        --usage: calc(100% * var(--used) / var(--slots));
         display: block;
         height: .75rem;
         margin: .55rem 0 .75rem;
         background: linear-gradient(to right, var(--signal) var(--usage), #394968 var(--usage));
-        mask: repeating-linear-gradient(to right, #000 0 calc(5% - 2px), transparent calc(5% - 2px) 5%);
+        mask: linear-gradient(to right, #000 calc(100% - 3px), transparent 0) 0 0 / calc(100% / var(--slots)) 100% repeat-x;
     }
-    &__work { color: #e0e9ff; }
+    &__interval { color: #e0e9ff; }
 }
 
 .start-cards {

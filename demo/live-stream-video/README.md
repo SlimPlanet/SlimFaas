@@ -7,23 +7,43 @@ Both editions use dashboard footage recorded with three SlimFaas nodes in a disp
 | Marketing | [Give your agent tools the night off](../../docs/media/live-stream/marketing.mp4) · 39 seconds, portrait 4:5, English voice and burned-in captions | `python3 demo/live-stream-video/film.py marketing` |
 | Educational | [Live Stream dashboard walkthrough](../../docs/media/live-stream/dashboard.mp4) · 3 min 11 s, widescreen, English voice and selectable captions | `python3 demo/live-stream-video/film.py educational` |
 
-### Who takes the next request? (45 seconds)
+### Can we use the pods we already have? (45 seconds)
 
-In the [animated short](../../src/SlimFaasSite/public/films/penguin.html), a penguin sends five synchronous HTTP requests. Each lit window is a running Kubernetes pod. The door represents SlimFaas, envelopes represent requests and checks are the replies. The first call stays on A while B, C and D handle three smaller calls. After A replies, it can accept the fifth.
+In the [animated short](../../src/SlimFaasSite/public/films/penguin.html), the penguin narrates six synchronous HTTP requests. The door is the SlimFaas HTTP proxy. Each lit window is a running Kubernetes pod. Envelopes are calls and check marks are replies.
 
-This is an illustration with a compressed idle timeout. It uses the same simulated KV cache metric as the [guided tour](../../docs/guided-tour.md#route-streaming-inference-by-kv-cache-pressure), with a different scale target and replica limit.
+This simulation shows an app that exposes a Prometheus gauge for its current concurrency limit on each pod. The first request wakes two pods. A reports one slot, B reports two. When each is serving one call, [adaptive scraping](../../docs/autoscaling.md#configure-the-intervals) checks full pod A every 250 ms and B every second. Those are nominal intervals. The dots count scrapes, not scaling decisions.
 
-| Setting | Film | Guided tour |
-| --- | --- | --- |
-| Maximum reported KV cache usage | 90 blocks | 90 blocks |
-| Target / maximum pods | 25 blocks / 4 | 75 blocks / 2 |
-| Stop new calls / resume on a pod | 80 / 30 blocks | 80 / 30 blocks |
+A then reports a limit of two. SlimFaas sends the next request to A and fills B with the fourth. Two more calls wait at the door. Only after two [scaling passes](../../docs/autoscaling.md#http-demand) with a shortage does SlimFaas request C. The two missing slots divided by the average limit of two give one extra pod. D stays dark. After six replies, the film speeds through the idle timeout.
 
-The HTTP call wakes the first pod. The scaling rule evaluates `max(demo_kv_cache_blocks)` across the deployment. With the film's target, `ceil(90 / 25) = 4`. Admission evaluates the same metric separately on each pod. [Adaptive scraping](../../docs/autoscaling.md#adaptive-scraping) refreshes admission samples under pressure at a nominal 250 ms interval. With no remaining work, zero cache usage and an expired idle timeout, all windows go dark.
+The example assumes these pod template annotations, with no other scaling triggers. The application serves its own `application_max_concurrency` gauge on port 8080.
 
-Serve the page locally from the repository root with `python3 -m http.server 8080 --bind 127.0.0.1 --directory src/SlimFaasSite/public` and open [the player](http://127.0.0.1:8080/films/penguin.html). The silent player starts on demand. Use the slider or jump to scenes from the transcript. The full site build supplies the documentation links.
+```yaml
+metadata:
+  annotations:
+    SlimFaas/Function: "true"
+    SlimFaas/MinIdleReplicas: "0"
+    SlimFaas/MinActiveReplicas: "2"
+    SlimFaas/NumberParallelRequest: "100"
+    SlimFaas/NumberParallelRequestPerPod: "10"
+    prometheus.io/scrape: "true"
+    prometheus.io/path: "/metrics"
+    prometheus.io/port: "8080"
+    SlimFaas/Scale: '{"HttpDemand":"Auto","ReplicaMax":4}'
+    SlimFaas/Admission: |
+      {
+        "Sync": {"Mode":"Strict"},
+        "Shared": {
+          "MaxConcurrencyQuery": "max(application_max_concurrency)",
+          "ScrapeMs": {"Idle":5000,"Active":1000,"Pressure":250}
+        }
+      }
+```
 
-To make an English MP4 and WebVTT, use Node 24 or later, the Inter font and FFmpeg with libx264 and AAC. The offline encoder uses the [same frames and captions](../../src/SlimFaasSite/public/films/penguin.mjs) as the player. The site build does not require Sharp or FFmpeg.
+From the repository root, run `python3 -m http.server 8080 --bind 127.0.0.1 --directory src/SlimFaasSite/public` and open [the player](http://127.0.0.1:8080/films/penguin.html). Click Play to start the narrated animation. Use Mute, the slider or the transcript to review a scene. The full site build supplies the documentation links.
+
+The player and encoder share [the frames and captions](../../src/SlimFaasSite/public/films/penguin.mjs) and [the English audio](../../src/SlimFaasSite/public/films/penguin.mp3). The chick artwork comes from [the house film in #553](https://github.com/SlimPlanet/SlimFaas/blob/04440e17b051cd6a24db79331e2d691735c65638/demo/live-stream-video/marketing/house/penguin.html). The US English voice and music are synthetic. The beak follows the voice level sampled before mixing in the music.
+
+To export MP4 and WebVTT, use Node 24 or later, the Inter font and FFmpeg with libx264 and AAC. The site build does not require Sharp or FFmpeg.
 
 ```sh
 node --test demo/live-stream-video/penguin.test.mjs
@@ -31,7 +51,7 @@ npm install --prefix artifacts/live-stream-video/tools --no-save sharp@0.35.6
 node demo/live-stream-video/penguin.mjs
 ```
 
-The output is `artifacts/live-stream-video/shorts/SlimFaas-penguin.mp4` (1080 × 1350, 24 fps) with a sibling `.vtt`. To include music, pass a local 45-second soundtrack as the first argument to the encoder. The chick artwork comes from [the house film in #553](https://github.com/SlimPlanet/SlimFaas/blob/04440e17b051cd6a24db79331e2d691735c65638/demo/live-stream-video/marketing/house/penguin.html).
+The output is `artifacts/live-stream-video/shorts/SlimFaas-penguin-en.mp4` (1080 × 1350, 24 fps) with a sibling `.vtt`. Pass a higher-quality mix with identical timing as the first argument to override the bundled track.
 
 ### Three 45-second social clips
 

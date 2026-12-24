@@ -13,15 +13,17 @@ const sharp = tools('sharp');
 const output = new URL('../../artifacts/live-stream-video/shorts/', import.meta.url);
 const fps = 24;
 const seconds = 45;
-const soundtrack = process.argv[2];
+const soundtrack = process.argv[2] ?? fileURLToPath(
+  new URL('../../src/SlimFaasSite/public/films/penguin.mp3', import.meta.url)
+);
 
 function webVtt(cues) {
   const time = t => new Date(Math.round(t * 1000)).toISOString().slice(11, 23);
   const escape = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   if (cues[0][0] !== 0 || cues.at(-1)[1] !== seconds) throw new Error('Expected 45 seconds of cues');
-  return 'WEBVTT\n\n' + cues.map(([start, end, title, caption], i) => {
+  return 'WEBVTT\n\n' + cues.map(([start, end, , caption], i) => {
     if (start >= end || (i && start !== cues[i - 1][1])) throw new Error('Invalid cue ' + i);
-    return `${time(start)} --> ${time(end)}\n${escape(title)}\n${escape(caption)}\n`;
+    return `${time(start)} --> ${time(end)}\n${escape(caption)}\n`;
   }).join('\n');
 }
 
@@ -45,18 +47,18 @@ async function* frames() {
 }
 
 const captions = webVtt(cues);
-const audio = soundtrack ? [
+const audio = [
   '-i', soundtrack, '-map', '0:v:0', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k',
   '-af', `apad,afade=t=out:st=${seconds - 0.6}:d=0.6`,
-] : [];
+];
 await mkdir(output, { recursive: true });
 const encoder = spawn(process.env.FFMPEG || 'ffmpeg', [
   '-y', '-hide_banner', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
   '-s', '1080x1350', '-framerate', String(fps), '-i', 'pipe:0', ...audio,
   '-t', String(seconds), '-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p',
-  '-movflags', '+faststart', fileURLToPath(new URL('SlimFaas-penguin.mp4', output)),
+  '-movflags', '+faststart', fileURLToPath(new URL('SlimFaas-penguin-en.mp4', output)),
 ], { stdio: ['pipe', 'ignore', 'inherit'] });
 const [[code]] = await Promise.all([once(encoder, 'close'), pipeline(frames(), encoder.stdin)]);
 if (code !== 0) throw new Error('FFmpeg failed with exit code ' + code);
-await writeFile(new URL('SlimFaas-penguin.vtt', output), captions);
+await writeFile(new URL('SlimFaas-penguin-en.vtt', output), captions);
 console.log('Saved MP4 and WebVTT to', fileURLToPath(output));

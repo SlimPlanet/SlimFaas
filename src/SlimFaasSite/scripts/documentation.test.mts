@@ -201,17 +201,20 @@ test('the homepage shows two pod readings and keeps their routing decisions read
     const $ = load((await renderMarkdownWithHighlight(String(raw), 'docs/home.md')).contentHtml);
     const pods = $('.pod-routing__pod');
     assert.equal(pods.length, 2);
-    assert.match(pods.first().text(), /Pod A.*New prompts paused.*90 KV blocks.*Streaming/);
-    assert.match(pods.last().text(), /Pod B.*Accepting prompts.*15 KV blocks.*Handling/);
+    assert.match(pods.first().text(), /Pod A.*Full.*1\/1 slots used.*Checked every 250 ms/);
+    assert.match(pods.last().text(), /Pod B.*1 slot free.*1\/2 slots used.*Checked every 1 s/);
     assert.deepEqual(pods.find('.pod-routing__gauge[aria-hidden=true]').map((_, bar) =>
-        $(bar).attr('style')).get(), ['--usage: 90%', '--usage: 15%']);
+        $(bar).attr('style')).get(), ['--used: 1; --slots: 1', '--used: 1; --slots: 2']);
 });
 
 test('pod gauges leave ordinary quotations, links and other pages intact', async () => {
-    const example = '> **Pod A** · 90 KV blocks · Streaming.\n>\n> **Pod B** · 15 KV blocks · Handling.';
-    const home = await remark().use(html).process('> A note.\n\n' + example.replace('Handling.', '[Tour](guided-tour.md)'));
+    const example = '> **Pod A** · 1/1 slots used · Checked every 250 ms\n>\n> **Pod B** · 1/2 slots used · Checked every 1 s';
+    const home = await remark().use(html).process([
+        '> A note.', example.replace('1/2', '3/2'), example.replace('1/1', '1/0'),
+        example.replace('1/2', '[1/2](guided-tour.md)'),
+    ].join('\n\n'));
     const $ = load((await renderMarkdownWithHighlight(String(home), 'docs/home.md')).contentHtml);
-    assert.equal($('blockquote').length, 2);
+    assert.equal($('blockquote').length, 4);
     assert.equal($('blockquote a').attr('href'), '/guided-tour');
     const raw = await remark().use(html).process(example);
     const other = await renderMarkdownWithHighlight(String(raw), 'docs/functions.md');
@@ -235,11 +238,11 @@ test('home film has a static reduced-motion preview, a direct MP4 fallback and E
     assert.deepEqual($('a[href*="/dashboard.mp4#t="]').map((_, a) =>
         $(a).attr('href')!.split('#')[1]).get(), ['t=21', 't=52.7', 't=88.6']);
     assert.equal($('a[href="/films/penguin.html"]').length, 1);
-    for (const ext of ['html', 'mjs']) await access('public/films/penguin.' + ext);
+    for (const ext of ['html', 'mjs', 'mp3']) await access('public/films/penguin.' + ext);
     for (const film of ['house.mp4', 'house-fr.mp4']) {
         assert.match($(`a[href$="/${film}"]`).attr('href')!,
             /^https:\/\/raw\.githubusercontent\.com\/SlimPlanet\/SlimFaas\/[a-f0-9]{40}\/docs\/media\/live-stream\//);
     }
     assert.equal($('.start-cards__link').length, 3);
-    assert.equal($('a[href="/guided-tour#route-streaming-inference-by-kv-cache-pressure"]').length, 1);
+    assert.equal($('a[href="/autoscaling#http-demand"]').length, 1);
 });
