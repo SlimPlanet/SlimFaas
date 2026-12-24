@@ -256,6 +256,10 @@ public sealed class HttpAdmissionGatewayTests
                 Assert.True(Gateway.Apply(update).Applied);
         }
 
+        internal FunctionStatusDetailed Dashboard() => AdmissionDashboard.ForBrowser(
+            [FunctionEndpointsHelpers.MapToFunctionStatusDetailed(Gateway.Function)],
+            Gateway.Replicas.Object.Deployments, Gateway.State)[0];
+
         // Check the actual transport destinations, completing each HTTP request
         // (including its Strict release) before admitting the next one.
         internal async Task AssertDispatchesAsync(string expected)
@@ -263,6 +267,7 @@ public sealed class HttpAdmissionGatewayTests
             var tracker = new NetworkActivityTracker();
             var load = Gateway.State.Load("worker");
             int baseline = load.Snapshot().Executing;
+            var before = Dashboard();
             List<string> sent = [];
             using var client = new HttpClient(new HttpMessageHandlerStub(request =>
             {
@@ -284,6 +289,14 @@ public sealed class HttpAdmissionGatewayTests
                 if (Gateway.Function.Admission!.Strict) Assert.Equal(baseline, Gateway.Budget.Grants.Count);
             }
             Assert.Equal(expected, string.Concat(sent));
+            var after = Dashboard();
+            Assert.Equal(before.Admission!.Dispatches + sent.Count, after.Admission!.Dispatches);
+            for (int i = 0; i < after.Pods.Count; i++)
+            {
+                string uid = Gateway.Function.Pods[i].Uid!;
+                Assert.Equal(before.Pods[i].Admission!.Dispatches + sent.Count(target => target == uid),
+                    after.Pods[i].Admission!.Dispatches);
+            }
         }
     }
 
@@ -320,6 +333,10 @@ public sealed class HttpAdmissionGatewayTests
         await fixture.AssertDispatchesAsync("CC");
         fixture.Clock.Utc = fixture.Clock.Utc.AddMilliseconds(500);
         Assert.Equal(429, (await gateway.Enter()).Error);
+        var blocked = fixture.Dashboard();
+        Assert.Equal(0, blocked.Admission!.Remaining);
+        Assert.Equal(["Full", "Paused", "Stale"], blocked.Pods.Select(p => p.Admission!.State));
+        Assert.Equal([0L, 0L, 2L], blocked.Pods.Select(p => p.Admission!.Dispatches));
         fixture.Sample("C", 8);
         await fixture.AssertDispatchesAsync("CC");
         await gateway.Service.FinishAsync("worker", held, false);
@@ -595,6 +612,7 @@ public sealed class HttpAdmissionGatewayTests
         Assert.Equal(503, Assert.IsAssignableFrom<IStatusCodeHttpResult>(outcome).StatusCode);
         Assert.False(context.RequestAborted.IsCancellationRequested);
         Assert.Equal(0, sends);
+        Assert.Equal(0, gateway.State.Load("worker").RecentDispatches("A", gateway.State.Now));
         Assert.Empty(gateway.Budget.Slots);
         var second = await gateway.Enter();
         Assert.Equal("A", second.Uid);
