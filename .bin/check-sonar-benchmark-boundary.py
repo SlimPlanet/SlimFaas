@@ -125,6 +125,14 @@ def api(resource, parameters):
         return json.load(response)
 
 
+def scan_scope(environment):
+    # Let the JSON decoder read UTF-8 independently of the Windows runner's code page.
+    event = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_bytes())
+    if "pull_request" in event:
+        return {"pullRequest": str(event["pull_request"]["number"])}
+    return {"branch": environment["GITHUB_REF_NAME"]}
+
+
 def verify_scan(scan_directory):
     projects = check_projects(scan_directory)
     task_files = list(scan_directory.rglob("report-task.txt"))
@@ -142,9 +150,7 @@ def verify_scan(scan_directory):
         if result["status"] in ("FAILED", "CANCELED") or time.monotonic() >= deadline:
             raise RuntimeError("Sonar compute-engine task did not complete successfully: " + result["status"])
         time.sleep(5)
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    scope = {"pullRequest": str(event["pull_request"]["number"])} if "pull_request" in event else {
-        "branch": os.environ["GITHUB_REF_NAME"]}
+    scope = scan_scope(os.environ)
     paths = []
     main_paths = []
     page = 1

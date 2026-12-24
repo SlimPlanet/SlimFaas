@@ -1,5 +1,6 @@
 """Cut three captioned, 45-second portrait stories from the SlimFaas film masters."""
 import argparse
+import math
 from pathlib import Path
 import subprocess
 import tempfile
@@ -72,6 +73,19 @@ def label(text, size, y, color="122137", bold=True):
     return f"drawtext=font='{font}':text='{text}':x=64:y={y}:fontsize={size}:fontcolor=0x{color}"
 
 
+def caption_filters(cues, at, stop):
+    """Keep caption times relative to the shot, including cues that span a cut."""
+    for a, b, words in cues:
+        if a >= stop or b <= at:
+            continue
+        lines = textwrap.wrap(words, 40, break_on_hyphens=False)
+        if len(lines) > 3:
+            raise ValueError(f"Caption too long: {words}")
+        for n, line in enumerate(lines):
+            line = line.replace("'", "’").replace(":", r"\:")
+            yield label(line, 40, 1180 + 51*n) + f":enable='gte(t,{a-at})*lt(t,{b-at})'"
+
+
 def dashboard(graph, index, edition, start, end, cues):
     """Reframe the real dashboard, keeping the house film's 4:5 layout and masthead."""
     shots = [row for row in SCENES[edition] if start <= row[0] < end]
@@ -80,7 +94,7 @@ def dashboard(graph, index, edition, start, end, cues):
     for j, (at, crop, title, detail, metric) in enumerate(shots):
         stop = shots[j + 1][0] if j + 1 < len(shots) else end
         # Skip the navigation and loading screen before showing the two lag counters.
-        begin, finish = (133.1, 135.65) if at == 130.8 else (at, stop)
+        begin, finish = (133.1, 135.65) if math.isclose(at, 130.8) else (at, stop)
         filters = [
             f"trim=start={begin-start}:end={finish-start}", "setpts=PTS-STARTPTS",
             f"crop={crop}", "scale=952:636:force_original_aspect_ratio=decrease:force_divisible_by=2",
@@ -91,15 +105,7 @@ def dashboard(graph, index, edition, start, end, cues):
             label("KUBERNETES RECORDING", 23, 354, "0000ff"), label(metric, 43, 1055, "0000ff"),
             "drawbox=x=64:y=1145:w=952:h=2:color=0xcdd5df:t=fill",
         ]
-        for a, b, words in cues:
-            if a >= stop or b <= at:
-                continue
-            lines = textwrap.wrap(words, 40, break_on_hyphens=False)
-            if len(lines) > 3:
-                raise ValueError(f"Caption too long: {words}")
-            for n, line in enumerate(lines):
-                line = line.replace("'", "’").replace(":", r"\:")
-                filters.append(label(line, 40, 1180 + 51*n) + f":enable='gte(t,{a-at})*lt(t,{b-at})'")
+        filters.extend(caption_filters(cues, at, stop))
         graph.append(f"[s{index}_{j}]" + ",".join(filters) + f"[p{index}_{j}]")
         pieces.append(f"[p{index}_{j}]")
     graph.append("".join(pieces) + f"concat=n={len(shots)}:v=1:a=0[board{index}]")

@@ -46,6 +46,17 @@ class AnalysisBoundaryTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "production/SDK"):
                 boundary.inventory([path], ["**/*"])
 
+    def test_scan_scope_reads_utf8_pull_requests_and_pushes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            event = Path(temporary) / "event.json"
+            environment = {"GITHUB_EVENT_PATH": str(event), "GITHUB_REF_NAME": "main"}
+            for encoding in ("utf-8", "utf-8-sig"):
+                with self.subTest(encoding=encoding):
+                    event.write_text('{"pull_request":{"number":640,"body":"\U0001F427"}}', encoding=encoding)
+                    self.assertEqual({"pullRequest": "640"}, boundary.scan_scope(environment))
+            event.write_text('{"ref":"refs/heads/main"}', encoding="utf-8")
+            self.assertEqual({"branch": "main"}, boundary.scan_scope(environment))
+
     def test_completed_scan_must_contain_production_and_exclude_benchmark_sources(self):
         boundary.check_indexed(boundary.SENTINELS, boundary.patterns())
         with self.assertRaisesRegex(ValueError, "missing production files"):

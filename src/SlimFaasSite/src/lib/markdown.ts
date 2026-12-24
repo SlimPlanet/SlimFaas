@@ -7,6 +7,11 @@ export interface DocumentationHeading { id: string; text: string; level: number 
 
 const REPOSITORY_BLOB_URL = 'https://github.com/SlimPlanet/SlimFaas/blob/main';
 
+function formatFreeSlots(free: number): string {
+    if (free === 0) return 'Full';
+    return free === 1 ? '1 slot free' : `${free} slots free`;
+}
+
 function renderPodComparison($: CheerioAPI) {
     // Keep the example readable as plain Markdown on GitHub and in /index.md.
     $('body > blockquote').each((_, element) => {
@@ -25,7 +30,7 @@ function renderPodComparison($: CheerioAPI) {
             if (!free) panel.addClass('pod-routing__pod--full');
             $('<div class="pod-routing__header"></div>').append(
                 $('<strong></strong>').text(pod),
-                $('<span class="pod-routing__status"></span>').text(free ? `${free} slot${free === 1 ? '' : 's'} free` : 'Full'),
+                $('<span class="pod-routing__status"></span>').text(formatFreeSlots(free)),
             ).appendTo(panel);
             panel.append(
                 $('<b class="pod-routing__value"></b>').text(`${used}/${limit}`), ' slots used',
