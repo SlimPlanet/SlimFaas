@@ -269,6 +269,9 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
                 deadline.Check();
                 targetRequestMessage.Options.Set(QueueDispatchDeadline.Option, deadline);
             }
+            // A lease can expire or be rejected before reaching transport. Count
+            // actual sync dispatch attempts independently of sampled activity.
+            long? dispatched = lease?.Dispatches?.Record();
             if (lease is not null) lease.TransportStarted = true;
             HttpResponseMessage responseMessage;
             try
@@ -279,6 +282,7 @@ public class SendClient(HttpClient httpClient, ILogger<SendClient> logger, IOpti
             catch when (lease is not null &&
                 targetRequestMessage.Options.TryGetValue(H2cNegotiationHandler.FailedBeforeSend, out bool unsent) && unsent)
             {
+                if (dispatched is { } second) lease.Dispatches!.Undo(second);
                 lease.TransportStarted = false;
                 throw;
             }

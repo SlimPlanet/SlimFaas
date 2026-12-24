@@ -15,6 +15,7 @@ internal sealed record DispatchLease(string? BaseUrl, string? Uid, HttpAdmission
     internal string? RoutingTarget { get; init; }
     internal QueueDispatchDeadline? Deadline { get; set; }
     internal bool TransportStarted { get; set; }
+    internal DispatchWindow? Dispatches { get; init; }
     internal FunctionLoad? DefaultLoad { get; private set; }
 
     internal static DispatchLease Default(string name, IReplicasService replicas, HttpAdmission? admission,
@@ -52,6 +53,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     {
         state.ReadQueues = data.Invoke;
         state.ReadTerm = () => cluster.AuditTrail.Term;
+        state.HasConsensus = () => !cluster.ConsensusToken.IsCancellationRequested;
         return Task.CompletedTask;
     }
 
@@ -199,6 +201,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             var lease = new DispatchLease(address, uid, claim)
             {
                 RoutingTarget = Proxy.RoutingTarget(pod),
+                Dispatches = load.DispatchesFor(uid, state.Clock),
                 Deadline = new(state.Clock, timeout.Ticks, started)
                 {
                     IsCurrent = () => CurrentSyncTarget(name, uid, address, claim, out _)

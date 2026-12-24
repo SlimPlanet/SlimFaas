@@ -9,9 +9,19 @@ using SlimFaas.Workers;
 
 namespace SlimFaas;
 
+internal enum ScrapeReason { Unknown, Idle, Executing, Waiting, Metrics, Busy }
+
 internal sealed record PodSample(string Function, string Incarnation, long Term, long Sequence,
     long TimestampMs, int IntervalMs, int? Capacity, bool? Eligible, bool Pressure, string Policy = "", string? MetricsUrl = null)
 {
+    // Fixed-size hints travel with the existing sample. Resolve thresholds against
+    // the local policy instead of copying queries or per-rule arrays to the wire.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ScrapeReason Reason { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int BlockingRule { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Observed { get; init; }
     internal long ExpiresMs => TimestampMs + 2L * IntervalMs;
 }
 
@@ -66,6 +76,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     private readonly ConcurrentDictionary<(string Function, string Pod), PodSample> _samples = new();
     internal Func<SlimDataPayload>? ReadQueues { get; set; }
     internal Func<long>? ReadTerm { get; set; }
+    internal Func<bool>? HasConsensus { get; set; }
     private long _sequence;
     internal TimeProvider Clock { get; } = timeProvider ?? TimeProvider.System;
     internal long Now => Clock.GetUtcNow().ToUnixTimeMilliseconds();
@@ -239,6 +250,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
                     _peers.TryRemove(new(node, peer));
         }
         var functions = snapshot.Functions.Select(f => f.Deployment).ToHashSet(StringComparer.Ordinal);
+        foreach (var function in snapshot.Functions)
+            if (_loads.TryGetValue(function.Deployment, out var current)) current.RetainDispatches(function.Pods);
         foreach (var pair in _loads)
             if (!functions.Contains(pair.Key) && pair.Value.Snapshot().Total == 0) _loads.TryRemove(pair);
     }
@@ -268,6 +281,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         Changed.Pulse();
         return true;
     }
+
+    internal PodSample? LastSample(string name, string uid) => _samples.GetValueOrDefault((name, uid));
 
     internal PodSample? Sample(string name, string uid) =>
         _samples.TryGetValue((name, uid), out var sample) && Now >= sample.TimestampMs && Now < sample.ExpiresMs
@@ -415,6 +430,36 @@ internal sealed class FunctionLoad
         }
     }
 
+    private Dictionary<string, DispatchWindow>? _dispatches;
+
+    internal DispatchWindow DispatchesFor(string uid, TimeProvider clock)
+    {
+        lock (_gate)
+        {
+            _dispatches ??= new(StringComparer.Ordinal);
+            if (!_dispatches.TryGetValue(uid, out var window)) _dispatches.Add(uid, window = new(clock));
+            return window;
+        }
+    }
+
+    internal long RecentDispatches(string uid, long nowMs)
+    {
+        DispatchWindow? window;
+        lock (_gate) window = _dispatches?.GetValueOrDefault(uid);
+        return window?.Count(nowMs) ?? 0;
+    }
+
+    internal void RetainDispatches(IList<PodInformation> pods)
+    {
+        lock (_gate)
+        {
+            if (_dispatches is not { Count: > 0 }) return;
+            var live = pods.Select(AdmissionState.Identity).ToHashSet(StringComparer.Ordinal);
+            foreach (var uid in _dispatches.Keys)
+                if (!live.Contains(uid)) _dispatches.Remove(uid);
+        }
+    }
+
     internal int RunningOn(string uid)
     {
         lock (_gate) return _active.GetValueOrDefault(uid);
@@ -498,15 +543,25 @@ internal sealed class PodEvaluator
         int? capacity = reported is >= 0 and <= int.MaxValue && double.IsInteger(reported.Value)
             ? (int)reported.Value : null;
         bool valid = true, pressure = capacity == 0;
+        int blockingRule = 0;
+        double? observed = null;
         for (int i = 0; i < _queries.Length; i++)
         {
             var rule = _shared.Rules[i];
             if (Value(_queries[i]) is not { } value) { valid = false; continue; }
             if (value >= rule.StopAt) _blocked[i] = true;
             else if (value <= rule.ResumeAt) _blocked[i] = false;
+            if (_blocked[i] && blockingRule == 0)
+            {
+                blockingRule = i + 1;
+                observed = value;
+            }
             pressure |= _blocked[i] || value >= rule.StopAt - (rule.StopAt - rule.ResumeAt) * 0.2;
         }
         return new(function, uid, term, sequence, timestampMs, intervalMs, capacity,
-            valid ? !_blocked.Contains(true) : null, pressure, _shared.Version);
+            valid ? !_blocked.Contains(true) : null, pressure, _shared.Version)
+        {
+            BlockingRule = blockingRule, Observed = observed
+        };
     }
 }

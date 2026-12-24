@@ -27,6 +27,8 @@ public record PodStatus(
     public string? Lifecycle { get; init; }
     public PodRequests? Requests { get; init; }
     [JsonIgnore] internal string? Uid { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PodAdmissionStatus? Admission { get; init; }
 }
 
 public record FunctionStatusDetailed(
@@ -48,7 +50,17 @@ public record FunctionStatusDetailed(
     IList<SubscribeEvent>? SubscribeEvents,
     IList<PathVisibility>? PathsStartWithVisibility,
     IList<string>? DependsOn,
-    IList<PodStatus> Pods);
+    IList<PodStatus> Pods)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public FunctionAdmissionStatus? Admission { get; init; }
+}
+
+public sealed record FunctionAdmissionStatus(string Mode, int Waiting, int? Remaining, long Dispatches, int WindowSeconds);
+public sealed record PodAdmissionStatus(string State, int? InFlight, int? Reported, int Configured, int? Limit, int Usable,
+    long Dispatches, ScrapeStatus? Scrape, BlockingRuleStatus? Rule);
+public sealed record ScrapeStatus(string? Mode, string? Reason, int IntervalMs, long AgeMs);
+public sealed record BlockingRuleStatus(int Index, double Value, double StopAt, double ResumeAt);
 
 public record RetryConfig(
     RetryConfigEntry? DefaultAsync,

@@ -321,6 +321,7 @@ public class MetricsScrapingWorker(
         internal readonly SharedAdmission Policy = policy;
         internal readonly PodEvaluator Evaluator = new(policy);
         internal int IntervalMs = policy.ScrapeMs.Idle;
+        internal ScrapeReason Reason;
         internal long Due;
         internal int Failures;
         internal bool Success;
@@ -338,9 +339,22 @@ public class MetricsScrapingWorker(
     private readonly Dictionary<(string Deployment, string Url), long> _historyDue = [];
 
     internal static int Interval(AdmissionIntervals times, HttpDemand demand, PodSample? sample, int podRunning = 0) =>
-        demand.Waiting > 0 || sample?.Pressure == true ||
-        sample?.Capacity is { } limit && podRunning >= limit ? times.Pressure :
-        demand.Total != 0 ? times.Active : times.Idle;
+        Interval(times, demand, sample, podRunning, out _);
+
+    internal static int Interval(AdmissionIntervals times, HttpDemand demand, PodSample? sample, int podRunning,
+        out ScrapeReason reason)
+    {
+        reason = demand.Waiting > 0 ? ScrapeReason.Waiting :
+            sample?.Pressure == true ? ScrapeReason.Metrics :
+            sample?.Capacity is { } limit && podRunning >= limit ? ScrapeReason.Busy :
+            demand.Total != 0 ? ScrapeReason.Executing : ScrapeReason.Idle;
+        return reason switch
+        {
+            ScrapeReason.Idle => times.Idle,
+            ScrapeReason.Executing => times.Active,
+            _ => times.Pressure
+        };
+    }
 
     private void ScheduleAdaptive(DeploymentsInformations deployments, IDictionary<string, IList<string>> targets,
         List<(string Deployment, string Url)> due,
@@ -376,7 +390,7 @@ public class MetricsScrapingWorker(
                     }
                     if (_running.ContainsKey(url)) continue;
                     int interval = Interval(config.Shared.ScrapeMs, demand, admission.Sample(function.Deployment, uid),
-                        admission.Load(function.Deployment).RunningOn(uid));
+                        admission.Load(function.Deployment).RunningOn(uid), out item.Reason);
                     if (interval < item.IntervalMs && item.Failures == 0) item.Due = now;
                     item.IntervalMs = interval;
                     long deadline = Math.Min(item.Due, _historyDue.GetValueOrDefault((function.Deployment, url), long.MaxValue));
@@ -578,7 +592,7 @@ public class MetricsScrapingWorker(
                     continue;
                 }
                 var sample = target.Evaluator.Evaluate(c.Name, target.Uid, target.Term, 0,
-                    admission!.Now, target.IntervalMs, parsed.Metrics) with { MetricsUrl = url };
+                    admission!.Now, target.IntervalMs, parsed.Metrics) with { MetricsUrl = url, Reason = target.Reason };
                 // Retiring one consumer must not cancel a shared external read.
                 lock (target.Publication)
                 {
