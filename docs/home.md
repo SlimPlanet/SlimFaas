@@ -27,6 +27,8 @@ Watch a real Kubernetes deployment wake up, process 30 queued requests on four p
 
 Jump to [the first HTTP request](media/live-stream/dashboard.mp4#t=21), [queue-based scaling](media/live-stream/dashboard.mp4#t=52.7) or [two ways to deliver an event](media/live-stream/dashboard.mp4#t=88.6).
 
+[**Watch the penguin send five HTTP requests (45 s)**](https://slimfaas.dev/films/penguin.html) · In this animation, each lit window represents a running pod. See how SlimFaas uses one metric to scale from one pod to four and route each new request.
+
 **From eight windows to Versailles** · What if each window were a pod? Watch the house light up as traffic grows. The costs in this animation are illustrative.
 
 [English film (1 min 52 s)](https://raw.githubusercontent.com/SlimPlanet/SlimFaas/04440e17b051cd6a24db79331e2d691735c65638/docs/media/live-stream/house.mp4) · [Film en français (2 min 08 s)](https://raw.githubusercontent.com/SlimPlanet/SlimFaas/04440e17b051cd6a24db79331e2d691735c65638/docs/media/live-stream/house-fr.mp4)

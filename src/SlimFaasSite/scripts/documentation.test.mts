@@ -234,6 +234,8 @@ test('home film has a static reduced-motion preview, a direct MP4 fallback and E
     assert.equal($('a[href$="/transcript.txt"]').length, 1);
     assert.deepEqual($('a[href*="/dashboard.mp4#t="]').map((_, a) =>
         $(a).attr('href')!.split('#')[1]).get(), ['t=21', 't=52.7', 't=88.6']);
+    assert.equal($('a[href="/films/penguin.html"]').length, 1);
+    for (const ext of ['html', 'mjs']) await access('public/films/penguin.' + ext);
     for (const film of ['house.mp4', 'house-fr.mp4']) {
         assert.match($(`a[href$="/${film}"]`).attr('href')!,
             /^https:\/\/raw\.githubusercontent\.com\/SlimPlanet\/SlimFaas\/[a-f0-9]{40}\/docs\/media\/live-stream\//);

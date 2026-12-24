@@ -7,6 +7,32 @@ Both editions use dashboard footage recorded with three SlimFaas nodes in a disp
 | Marketing | [Give your agent tools the night off](../../docs/media/live-stream/marketing.mp4) · 39 seconds, portrait 4:5, English voice and burned-in captions | `python3 demo/live-stream-video/film.py marketing` |
 | Educational | [Live Stream dashboard walkthrough](../../docs/media/live-stream/dashboard.mp4) · 3 min 11 s, widescreen, English voice and selectable captions | `python3 demo/live-stream-video/film.py educational` |
 
+### Who takes the next request? (45 seconds)
+
+In the [animated short](../../src/SlimFaasSite/public/films/penguin.html), a penguin sends five synchronous HTTP requests. Each lit window is a running Kubernetes pod. The door represents SlimFaas, envelopes represent requests and checks are the replies. The first call stays on A while B, C and D handle three smaller calls. After A replies, it can accept the fifth.
+
+This is an illustration with a compressed idle timeout. It uses the same simulated KV cache metric as the [guided tour](../../docs/guided-tour.md#route-streaming-inference-by-kv-cache-pressure), with a different scale target and replica limit.
+
+| Setting | Film | Guided tour |
+| --- | --- | --- |
+| Maximum reported KV cache usage | 90 blocks | 90 blocks |
+| Target / maximum pods | 25 blocks / 4 | 75 blocks / 2 |
+| Stop new calls / resume on a pod | 80 / 30 blocks | 80 / 30 blocks |
+
+The HTTP call wakes the first pod. The scaling rule evaluates `max(demo_kv_cache_blocks)` across the deployment. With the film's target, `ceil(90 / 25) = 4`. Admission evaluates the same metric separately on each pod. [Adaptive scraping](../../docs/autoscaling.md#adaptive-scraping) refreshes admission samples under pressure at a nominal 250 ms interval. With no remaining work, zero cache usage and an expired idle timeout, all windows go dark.
+
+Serve the page locally from the repository root with `python3 -m http.server 8080 --bind 127.0.0.1 --directory src/SlimFaasSite/public` and open [the player](http://127.0.0.1:8080/films/penguin.html). The silent player starts on demand. Use the slider or jump to scenes from the transcript. The full site build supplies the documentation links.
+
+To make an English MP4 and WebVTT, use Node 24 or later, the Inter font and FFmpeg with libx264 and AAC. The offline encoder uses the [same frames and captions](../../src/SlimFaasSite/public/films/penguin.mjs) as the player. The site build does not require Sharp or FFmpeg.
+
+```sh
+node --test demo/live-stream-video/penguin.test.mjs
+npm install --prefix artifacts/live-stream-video/tools --no-save sharp@0.35.6
+node demo/live-stream-video/penguin.mjs
+```
+
+The output is `artifacts/live-stream-video/shorts/SlimFaas-penguin.mp4` (1080 × 1350, 24 fps) with a sibling `.vtt`. To include music, pass a local 45-second soundtrack as the first argument to the encoder. The chick artwork comes from [the house film in #553](https://github.com/SlimPlanet/SlimFaas/blob/04440e17b051cd6a24db79331e2d691735c65638/demo/live-stream-video/marketing/house/penguin.html).
+
 ### Three 45-second social clips
 
 The [shorts editor](shorts.py) reuses the narration, captions and animations from [the bilingual film PR](https://github.com/SlimPlanet/SlimFaas/pull/553) and reframes its Kubernetes recording for a 4:5 feed. It reads a pinned Git commit, so the cuts stay in sync even if the current LFS files change. In a clone with the default GitHub remote, run these commands from the repository root with Python 3, FFmpeg (libx264, AAC, drawtext, fontconfig) and the Inter font installed.
