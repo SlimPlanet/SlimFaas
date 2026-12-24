@@ -221,6 +221,135 @@ public sealed class HttpAdmissionGatewayTests
         public override long GetTimestamp() => Elapsed;
     }
 
+    private sealed class RoutingFixture
+    {
+        internal readonly ManualClock Clock = new();
+        internal readonly Gateway Gateway;
+        private readonly Dictionary<string, PodEvaluator> _evaluators;
+        private long _sequence = 1;
+
+        internal RoutingFixture(AdmissionMode mode)
+        {
+            Gateway = new(mode, clock: Clock);
+            var shared = new SharedAdmission { MaxConcurrencyQuery = "max(limit)", Rules = [new("max(depth)", 5, 1)] };
+            Gateway.Function = Gateway.Function with
+            {
+                Replicas = 3,
+                Pods =
+                [
+                    Pod,
+                    Pod with { Name = "worker-2", Uid = "B", Ip = "10.0.0.2", EndpointUrl = "http://10.0.0.2:80" },
+                    Pod with { Name = "worker-3", Uid = "C", Ip = "10.0.0.3", EndpointUrl = "http://10.0.0.3:80" }
+                ],
+                Admission = Gateway.Function.Admission! with { Shared = shared }
+            };
+            _evaluators = Gateway.Function.Pods.ToDictionary(p => p.Uid!, _ => new PodEvaluator(shared), StringComparer.Ordinal);
+        }
+
+        internal void Sample(string uid, int limit, int depth = 0, int intervalMs = 1000)
+        {
+            var state = Gateway.State;
+            Assert.True(state.Publish(_evaluators[uid].Evaluate("worker", uid, 1, ++_sequence, state.Now,
+                intervalMs, new Dictionary<string, double> { ["limit"] = limit, ["depth"] = depth })));
+            if (Gateway.Function.Admission!.Strict && AdmissionWorker.Configuration(state,
+                    Gateway.Replicas.Object.Deployments, Gateway.Function, Gateway.Budget, 1) is { } update)
+                Assert.True(Gateway.Apply(update).Applied);
+        }
+
+        // Check the actual transport destinations, completing each HTTP request
+        // (including its Strict release) before admitting the next one.
+        internal async Task AssertDispatchesAsync(string expected)
+        {
+            var tracker = new NetworkActivityTracker();
+            var load = Gateway.State.Load("worker");
+            int baseline = load.Snapshot().Executing;
+            List<string> sent = [];
+            using var client = new HttpClient(new HttpMessageHandlerStub(request =>
+            {
+                sent.Add(Gateway.Function.Pods.Single(p => p.Ip == request.RequestUri!.Host).Uid!);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            }));
+            var sender = new SendClient(client, NullLogger<SendClient>.Instance,
+                Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions()), Mock.Of<INamespaceProvider>(), tracker);
+            await using var services = new ServiceCollection().AddSingleton(Gateway.Service).BuildServiceProvider();
+            for (int i = 0; i < expected.Length; i++)
+            {
+                var context = new DefaultHttpContext { RequestServices = services };
+                context.Request.Method = "POST";
+                var result = await SyncFunctionEndpoints.HandleSyncFunction("worker", "/work", context,
+                    NullLogger<SyncFunction>.Instance, new(), sender, Gateway.Replicas.Object, Mock.Of<IJobService>(),
+                    Mock.Of<IWebSocketSendClient>(), Mock.Of<IWebSocketFunctionRepository>(), tracker);
+                Assert.Same(Results.Empty, result);
+                Assert.Equal(baseline, load.Snapshot().Executing);
+                if (Gateway.Function.Admission!.Strict) Assert.Equal(baseline, Gateway.Budget.Grants.Count);
+            }
+            Assert.Equal(expected, string.Concat(sent));
+        }
+    }
+
+    [Theory]
+    [InlineData(AdmissionMode.Local)]
+    [InlineData(AdmissionMode.Strict)]
+    public async Task Tied_replicas_rotate_past_a_paused_pod_and_include_it_after_recovery(AdmissionMode mode)
+    {
+        var fixture = new RoutingFixture(mode);
+        fixture.Sample("A", 8);
+        fixture.Sample("B", 8);
+        fixture.Sample("C", 8);
+        await fixture.AssertDispatchesAsync("ABCABC");
+        fixture.Sample("B", 8, depth: 5);
+        await fixture.AssertDispatchesAsync("ACACAC");
+        fixture.Sample("B", 8, depth: 2);
+        await fixture.AssertDispatchesAsync("AC");
+        fixture.Sample("B", 8, depth: 1);
+        await fixture.AssertDispatchesAsync("ABCABC");
+    }
+
+    [Theory]
+    [InlineData(AdmissionMode.Local)]
+    [InlineData(AdmissionMode.Strict)]
+    public async Task Full_paused_and_stale_replicas_cannot_dispatch_until_they_recover(AdmissionMode mode)
+    {
+        var fixture = new RoutingFixture(mode);
+        var gateway = fixture.Gateway;
+        fixture.Sample("A", 1);
+        fixture.Sample("B", 8, depth: 5);
+        fixture.Sample("C", 8, intervalMs: 250);
+        var held = await gateway.Enter();
+        Assert.Equal("A", held.Uid);
+        await fixture.AssertDispatchesAsync("CC");
+        fixture.Clock.Utc = fixture.Clock.Utc.AddMilliseconds(500);
+        Assert.Equal(429, (await gateway.Enter()).Error);
+        fixture.Sample("C", 8);
+        await fixture.AssertDispatchesAsync("CC");
+        await gateway.Service.FinishAsync("worker", held, false);
+        fixture.Sample("B", 8, depth: 1);
+        await fixture.AssertDispatchesAsync("ABC");
+    }
+
+    [Theory]
+    [InlineData(AdmissionMode.Local)]
+    [InlineData(AdmissionMode.Strict)]
+    public async Task Equal_utilization_rotates_but_unequal_load_still_prefers_fewer_calls(AdmissionMode mode)
+    {
+        var fixture = new RoutingFixture(mode);
+        var gateway = fixture.Gateway;
+        fixture.Sample("A", 1);
+        fixture.Sample("B", 4);
+        // C has no sample. Establish one live call on A and two on B.
+        var first = await gateway.Enter();
+        var second = await gateway.Enter();
+        var third = await gateway.Enter();
+        Assert.Equal(("A", "B", "B"), (first.Uid, second.Uid, third.Uid));
+        fixture.Sample("A", 2);
+        await fixture.AssertDispatchesAsync("ABABAB");
+        fixture.Sample("B", 8);
+        await fixture.AssertDispatchesAsync("AAAA");
+        foreach (var lease in new[] { first, second, third })
+            await gateway.Service.FinishAsync("worker", lease, false);
+        if (mode == AdmissionMode.Strict) Assert.Empty(gateway.Budget.Slots);
+    }
+
     [Fact]
     public async Task A_newly_ready_default_pod_cannot_take_a_request_after_the_deadline()
     {

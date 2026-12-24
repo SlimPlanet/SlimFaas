@@ -371,22 +371,44 @@ internal sealed class FunctionLoad
             // A wake-up can expose just one free slot to the entire local wait queue.
             if (waiting && _claiming >= available) return null;
             if (!f.EndpointReady || f.Pods.Count == 0 || _executing >= f.NumberParallelRequest) return null;
-            PodInformation? selected = null;
-            int least = int.MaxValue;
+            int offset = -1, selectedCount = int.MaxValue, selectedLimit = 0;
             for (int i = 0; i < f.Pods.Count; i++)
             {
-                int index = (i + _cursor) % f.Pods.Count;
-                var pod = f.Pods[index];
+                var pod = f.Pods[(_cursor + i) % f.Pods.Count];
                 if (!AdmissionState.Ready(pod)) continue;
                 int count = _active.GetValueOrDefault(AdmissionState.Identity(pod));
-                if (count >= least || count >= state.Limit(f, pod, false, out _) ||
-                    eligible is not null && !eligible(pod)) continue;
-                selected = pod;
-                least = count;
+                if (count >= selectedCount) continue;
+                int limit = state.Limit(f, pod, false, out _);
+                if (count >= limit || eligible is not null && !eligible(pod)) continue;
+                offset = i;
+                selectedCount = count;
+                selectedLimit = limit;
+                if (selectedCount == 0) break;
             }
-            if (selected is null) return null;
-            _cursor = (_cursor + 1) % f.Pods.Count;
-            _active[AdmissionState.Identity(selected)] = least + 1;
+            if (offset < 0) return null;
+
+            // Keep least-connections ordering for unequal loads. An earlier pod
+            // with more calls can tie the winner only at exactly the same utilization.
+            if (selectedCount > 0 && selectedLimit < f.NumberParallelRequestPerPod)
+            {
+                for (int i = 0; i < offset; i++)
+                {
+                    var pod = f.Pods[(_cursor + i) % f.Pods.Count];
+                    if (!AdmissionState.Ready(pod)) continue;
+                    int count = _active.GetValueOrDefault(AdmissionState.Identity(pod));
+                    if (count <= selectedCount) continue;
+                    int limit = state.Limit(f, pod, false, out _);
+                    if (count >= limit || (long)count * selectedLimit != (long)selectedCount * limit ||
+                        eligible is not null && !eligible(pod)) continue;
+                    offset = i;
+                    selectedCount = count;
+                    break;
+                }
+            }
+            int index = (_cursor + offset) % f.Pods.Count;
+            var selected = f.Pods[index];
+            _cursor = (index + 1) % f.Pods.Count;
+            _active[AdmissionState.Identity(selected)] = selectedCount + 1;
             _executing++;
             if (waiting) _claiming++;
             return selected;
