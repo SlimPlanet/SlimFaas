@@ -4,6 +4,7 @@ import type { NetworkActivityEvent } from '../types.ts';
 import { selectedEvent, type MapNode, type MapGroup, type Topology } from '../lib/topology.ts';
 
 import { TrafficPlayback, displayPath, markerProgress, type Speed } from '../lib/traffic.ts';
+import { capacityLabel, capacityStates, dispatchShare, occupancy, remainingSlots } from '../lib/admission';
 import { lifecycleColor } from '../lib/podObservation';
 import { compactLabel } from '../lib/dashboard';
 import { CLEARANCE, pointAlong, TrafficRoutes, type RoutePoint } from '../lib/trafficRoutes.ts';
@@ -83,6 +84,7 @@ export default function TrafficCanvas(props: Props) {
     };
     const instanceColors = { starting: colors.queue, ready: colors.success, finishing: colors.job,
       crash: colors.danger, succeeded: css.getPropertyValue('--completed').trim(), unknown: colors.external };
+    const capacityColors = { success: colors.success, warning: colors.queue, danger: colors.danger, muted: colors.external };
     const messageColor = (kind: string) => kind === 'data' ? colors.sets : kind === 'publication' ? colors.job : kind === 'queue' ? colors.queue : kind === 'reply' ? colors.external : colors.function;
     const stateColor = (state?: string) => state === 'Sleeping' ? colors.external : state === 'Starting' || state === 'Scaling' ? colors.queue : state === 'Error' ? colors.danger : colors.success;
     const zoom = d3.zoom<HTMLCanvasElement, unknown>().scaleExtent([0.001, 12])
@@ -134,7 +136,9 @@ export default function TrafficCanvas(props: Props) {
     canvas.addEventListener('click', click);
     const hoverNode = (event: MouseEvent) => {
       const node = hit(event);
-      setHover(node ? [node.label, node.status, node.requestLabel && 'Requests · ' + node.requestLabel].filter(Boolean).join(' · ') : '');
+      setHover(node ? [node.label, node.status, node.admission && capacityLabel(node.admission),
+        node.admission && node.functionAdmission && `${node.admission.Dispatches} sent here (${dispatchShare(node.admission, node.functionAdmission)}) in ${node.functionAdmission.WindowSeconds} s`,
+        node.requestLabel && 'Resource requests · ' + node.requestLabel].filter(Boolean).join(' · ') : '');
     };
     const clearHover = () => setHover('');
     canvas.addEventListener('mousemove', hoverNode);
@@ -251,6 +255,7 @@ export default function TrafficCanvas(props: Props) {
         context.fillStyle = group.state === 'Sleeping' ? colors.soft : '#fff'; context.strokeStyle = selected === group.id ? colors[group.kind] : colors.line;
         context.lineWidth = Math.min(10, (selected === group.id ? 2 : 1) / k);
         context.beginPath(); context.roundRect(boxX, boxY, boxWidth, boxHeight, Math.min(16 / k, 24)); context.fill(); context.stroke();
+        const admission = group.functionAdmission;
         const header = boxWidth * k > (compact ? 80 : 100) && boxHeight * k > 45;
         context.fillStyle = header ? colors.ink : colors[group.kind];
         drawName(context, group, box, k, header, compact);
@@ -261,10 +266,18 @@ export default function TrafficCanvas(props: Props) {
           context.fillStyle = colors[group.kind]; context.font = `600 ${11 / k}px system-ui`;
           const inset = (symbol ? 35 : 12) / k;
           context.fillText(group.kind.toUpperCase(), boxX + inset, boxY + (compact ? 14 : 19) / k, boxWidth - inset - 6 / k);
-          const annotation = group.scheduleLabel ?? (k >= 1.35 && group.requestLabel ? 'Requests · ' + group.requestLabel : undefined);
+          const annotation = group.scheduleLabel ?? (k >= 1.35 && group.requestLabel ? (admission ? 'Resource requests · ' : 'Requests · ') + group.requestLabel : undefined);
           if (annotation && boxHeight * k > 95 && boxWidth * k > 155) {
             context.font = `${11 / k}px system-ui`; context.fillStyle = colors.external;
             context.fillText(annotation, boxX + 12 / k, boxY + 55 / k, boxWidth - 24 / k);
+          }
+          if (admission && k >= 1.35) {
+            context.font = `600 ${11 / k}px system-ui`;
+            context.fillStyle = colors.ink;
+            context.fillText(`HTTP · ${admission.Waiting} waiting here · ${remainingSlots(admission)}`,
+              boxX + 12 / k, boxY + 75 / k, boxWidth - 24 / k);
+            context.font = `${11 / k}px system-ui`; context.fillStyle = colors.external;
+            context.fillText(`Circle · lifecycle     Bar · in flight / limit     Sent · this gateway, ${admission.WindowSeconds} s`, boxX + 12 / k, boxY + 91 / k, boxWidth - 24 / k);
           }
           if (boxHeight * k > (group.deadLetterCount !== undefined ? 65 : compact ? 53 : 68)) {
             context.font = `${11 / k}px system-ui`;
@@ -299,7 +312,7 @@ export default function TrafficCanvas(props: Props) {
         }
         if (k < DETAIL_ZOOM) continue;
         for (const child of group.children) {
-          if (!visible(child.x - 10, child.y - 10, 20, 20)) continue;
+          if (!visible(child.x - 17, child.y - 17, 34, 34)) continue;
           context.fillStyle = instanceColors[lifecycleColor(child.lifecycle ?? 'Unknown')];
           context.beginPath();
           if (group.kind === 'job') context.roundRect(child.x - 7, child.y - 7, 14, 14, 3);
@@ -319,7 +332,57 @@ export default function TrafficCanvas(props: Props) {
             context.strokeStyle = colors.success; context.lineWidth = 2 / k;
             context.beginPath(); context.arc(child.x, child.y, 10, 0, Math.PI * 2); context.stroke();
           }
-          if (k >= 2.8) {
+          // Keep the lifecycle circle and routing geometry unchanged. The bar is
+          // utilization, while its label comes from the gateway's admission decision.
+          if (child.admission) {
+            const pod = child.admission, state = capacityStates[pod.State];
+            const resources = child.requestLabel === 'Unavailable' ? 'CPU / RAM unavailable' : child.requestLabel;
+            const color = capacityColors[state.tone];
+            const roomy = group.children.length <= 4;
+            const size = roomy ? 14 : 12;
+            const barWidth = roomy ? 36 : 24;
+            const bar = (width: number, fill: string) => {
+              context.fillStyle = fill;
+              context.beginPath(); context.roundRect(child.x - barWidth / 2, child.y + 10, width, 2.5, 1.25); context.fill();
+            };
+            bar(barWidth, colors.line);
+            const used = occupancy(pod);
+            if (used > 0) bar(barWidth * used, color);
+            context.textAlign = 'center';
+            context.fillStyle = '#fff';
+            const fontSize = Math.min(size, 10 * k);
+            context.font = `600 ${fontSize / k}px system-ui`;
+            context.fillText(k >= 1.5 ? `${pod.InFlight ?? '?'}/${pod.Limit ?? '?'}` : state.icon,
+              child.x, child.y + fontSize * .35 / k, 12);
+            if (k >= 1.25) {
+              context.fillStyle = color;
+              context.font = `600 ${(roomy ? 13 : 11) / k}px system-ui`;
+              context.fillText(state.label, child.x, child.y - 10, roomy ? 57 : 31);
+            }
+            if (roomy && admission && k >= 1.5) {
+              const baseline = child.y + 12.5 + 18 / k;
+              context.fillStyle = colors.ink;
+              context.font = `600 ${12 / k}px system-ui`;
+              context.fillText(compactLabel(child.label, 20), child.x, baseline, 57);
+              context.fillStyle = colors.function;
+              context.font = `${12 / k}px system-ui`;
+              context.fillText(`${pod.Dispatches} sent · ${dispatchShare(pod, admission)}`, child.x, baseline + 17 / k, 57);
+              if (resources && k >= 2.8) {
+                context.fillStyle = colors.external;
+                context.fillText(resources, child.x, baseline + 34 / k, 57);
+              }
+            } else if (k >= 2.8) {
+              context.fillStyle = colors.ink;
+              context.font = `${11 / k}px system-ui`;
+              const baseline = child.y + 12.5 + 12 / k;
+              context.fillText(compactLabel(child.label, 14), child.x, baseline, 31);
+              if (k >= 4.5 && resources) {
+                context.fillStyle = colors.external;
+                context.fillText(resources, child.x, baseline + 13 / k, 31);
+              }
+            }
+            context.textAlign = 'left';
+          } else if (k >= 2.8) {
             context.fillStyle = colors.ink; context.font = `${11 / k}px system-ui`; context.textAlign = 'center';
             const baseline = child.y + 7 + 12 / k;
             if (child.role !== 'Leader') {
