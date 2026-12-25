@@ -1,5 +1,5 @@
 import { capacityLabel } from '../lib/admission';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { requestLabel } from '../lib/podObservation';
 import type { PodRequests, DataSummary, FunctionStatusDetailed, JobConfigurationStatus, QueueInfo, NetworkActivityEvent, SlimFaasNodeInfo } from '../types.ts';
 import { buildTopology, eventPath, filterNodes, isJobQueueName, jobQueues, observedFunctions, observedQueues, type ObservedFunction } from '../lib/topology.ts';
@@ -97,13 +97,16 @@ export default function NetworkMap(props: Props) {
   const nextObservedQueues = observedQueues(queues, input.activity);
   if (JSON.stringify(nextObservedQueues) !== JSON.stringify(observedQueuesRef.current)) observedQueuesRef.current = nextObservedQueues;
   const unknownQueues = observedQueuesRef.current;
+  // A speculative React render must not claim cells on the live map.
+  const lastMap = useRef<ReturnType<typeof buildTopology> | undefined>(undefined);
   const topology = useMemo(() => {
     const withDeadLetters = new Set(input.deadLetters?.map(summary => summary.Function));
     return buildTopology(input.functions, input.jobs,
       queues.filter(q => isJobQueueName(q.Name) || q.Length > 0 || input.queuesWithActivity.has(q.Name) || withDeadLetters.has(q.Name)),
-      input.slimFaasNodes, observedActors, unknownQueues, input.deadLetters, input.streams, input.dataSummary);
+      input.slimFaasNodes, observedActors, unknownQueues, input.deadLetters, input.streams, input.dataSummary, lastMap.current);
   },
   [input.functions, input.jobs, queues, input.queuesWithActivity, input.slimFaasNodes, observedActors, unknownQueues, input.deadLetters, input.streams, input.dataSummary]);
+  useLayoutEffect(() => { lastMap.current = topology; }, [topology]);
   const node = selected ? topology.byId.get(selected) : null;
   const nodes = useMemo(() => tools === 'actors' ? filterNodes(topology, search) : [], [topology, search, tools]);
   const nodePage = paginate(nodes, page);
@@ -136,7 +139,7 @@ export default function NetworkMap(props: Props) {
     <div className="traffic__bar">
       <h1 className="traffic__title">Live Stream</h1>
       <button className="button" aria-expanded={tools === 'actors'} onClick={event => toggle('actors', event.currentTarget)}>{showJournal ? 'Show actors' : 'Actors'}</button>
-      <button className="button" aria-expanded={showJournal} onClick={event => toggle('journal', event.currentTarget)}>Event journal ({activity.length.toLocaleString()})</button>
+      <button className="button" aria-expanded={showJournal} onClick={event => toggle('journal', event.currentTarget)}>Event journal <span className="traffic__count">({activity.length.toLocaleString()})</span></button>
       <button className="button" aria-expanded={tools === 'filters'} onClick={event => toggle('filters', event.currentTarget)}>Filters</button>
       <button className={`button ${frozen ? 'button--primary' : 'button--quiet'}`} type="button" onClick={() => { setNow(performance.now()); setFrozen(frozen ? null : props); setJournalPage(0); }}>{frozen ? 'Resume live' : 'Pause'}</button>
       <span className="traffic__requests">Requests · {requestLabel(input.requests)}</span>

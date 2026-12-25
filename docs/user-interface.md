@@ -88,6 +88,21 @@ target settles. A newer decision takes precedence. If the leader has no fresh
 summary, the map omits these lines. Select the function and open **Scale →
 Diagnostics** for the full signal values, policy limits and decision history.
 
+### Following a replica through scaling
+
+Use **Actors** to select a function, close the details and choose **Show replicas**.
+While you stay on the map, each surviving pod keeps its place. If the middle
+pod disappears, the gap stays open until a new pod takes it. A large burst can
+add blocks to the right of the map. **Cycle replicas** visits occupied blocks
+of the selected function. **Fit map** shows the whole map again.
+
+At replica zoom, the circle color shows lifecycle and its symbol shows
+admission. Read the bar and the count together. With a limit of 100, a healthy
+pod can still accept calls at **79/100** (green) and **80/100** (amber).
+At **100/100** (red), all slots are occupied. The ratio has its own line
+so a change in the number of digits leaves the pod name in place. In a dense
+grid, the count is above the circle. Zoom in further to see the status text.
+
 ### Why a ready pod can stop receiving requests
 
 For [per-pod synchronous admission](functions.md#per-pod-admission), select the

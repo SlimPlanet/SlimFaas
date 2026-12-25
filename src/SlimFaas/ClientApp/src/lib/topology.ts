@@ -1,3 +1,4 @@
+import { appendReplicaGroups, placeReplicas, type ReplicaGrid } from './replicaLayout.ts';
 import type { FunctionAdmission, PodAdmission, NodeBatching } from './admission.ts';
 import { scalingLabel } from './scalingSummary.ts';
 import { lifecycle, nextSchedule, requestLabel, workloadRequests } from './podObservation.ts';
@@ -13,9 +14,13 @@ export interface MapNode {
   admission?: PodAdmission; functionAdmission?: FunctionAdmission;
   scaling?: ReturnType<typeof scalingLabel>;
   state?: ReturnType<typeof functionState>; parent: string | null; x: number; y: number; status: string; detail: string;
+  slot?: number; tile?: string;
   queueLength?: number; deadLetterCount?: number;
 }
-export interface MapGroup extends MapNode { width: number; height: number; children: MapNode[] }
+export interface MapGroup extends MapNode {
+  width: number; height: number; children: MapNode[];
+  grid?: ReplicaGrid; continuationOf?: string; extraReplicas?: number;
+}
 export interface Topology {
   groups: MapGroup[]; nodes: MapNode[]; byId: Map<string, MapNode>;
   actors: Map<string, string>; pods: Map<string, string>; sourcePods: Map<string, string>;
@@ -65,7 +70,8 @@ export function observedQueues(queues: QueueInfo[], events: NetworkActivityEvent
     .sort((a, b) => a.localeCompare(b));
 }
 
-export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConfigurationStatus[], queues: QueueInfo[], slimNodes: SlimFaasNodeInfo[], observed: ObservedFunction[] = [], unknownQueues: string[] = [], deadLetters: DeadLetterSummary[] = [], streams: StreamSummary[] = [], dataSummary: DataSummary | null = null): Topology {
+export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConfigurationStatus[], queues: QueueInfo[], slimNodes: SlimFaasNodeInfo[], observed: ObservedFunction[] = [], unknownQueues: string[] = [], deadLetters: DeadLetterSummary[] = [], streams: StreamSummary[] = [], dataSummary: DataSummary | null = null, previous?: Topology): Topology {
+  const extra: MapGroup[] = [];
   const groups: MapGroup[] = [];
   const actors = new Map<string, string>(), pods = new Map<string, string>(), sourcePods = new Map<string, string>();
   const create = (kind: MapNode['kind'], label: string, status: string, children: Omit<MapNode, 'x' | 'y' | 'parent' | 'kind'>[], detail = '') => {
@@ -106,12 +112,8 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
     group.state = functionState(fn);
     group.functionAdmission = fn.Admission;
     if (fn.Scaling) group.scaling = scalingLabel(fn.Scaling);
-    // Leave the outer box and dense grids stable. A short row has room for
-    // both the replica name and its share without moving the group routes.
-    if (fn.Admission && group.children.length <= 4) {
-      group.children.forEach((child, i) => { child.x = (i + .5) * group.width / group.children.length; child.y = 115; });
-    }
     if (fn.PodType !== 'WebSocket') group.requestLabel = requestLabel(fn.Pods ? workloadRequests(fnPods) : null);
+    extra.push(...placeReplicas(group, previous, fn.Scale?.ReplicaMax ?? (fn.Admission ? 8 : 4)));
   }
   for (const fn of observed) {
     const group = create('function', fn.name, 'Observed traffic · inventory unknown', fn.replicas.map(identity => {
@@ -119,6 +121,7 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
       pods.set(`${fn.name}/${identity}`, id); sourcePods.set(identity, id);
       return { id, label: `Replica ${identity.slice(-8)}`, status: 'Observed traffic', detail: identity };
     }), 'Seen in activity; absent from this node’s current inventory');
+    extra.push(...placeReplicas(group, previous, 4));
     actors.set(fn.name, group.id);
   }
   const queueLengths = new Map<string, number | undefined>(queues.map(queue => [queue.Name, queue.Length]));
@@ -149,10 +152,14 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
       `Logical ${kind} store · unexpired public API entries` + (unknown ? ` · ${unknown} unknown file sizes` : ''));
   }
 
-  const { width, height } = layoutGroups(groups);
+  const bounds = layoutGroups(groups);
+  if (extra.length) appendReplicaGroups(groups, extra, previous, bounds);
   for (const group of groups) for (const child of group.children) { child.x += group.x; child.y += group.y; }
-  const nodes = groups.flatMap(g => [g, ...g.children]);
-  return { groups, nodes, byId: new Map(nodes.map(n => [n.id, n])), actors, pods, sourcePods, width, height };
+  // Continuations are visual only. Selection, routing and search still use one actor per function.
+  const nodes = groups.flatMap(g => g.continuationOf ? g.children : [g, ...g.children]);
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  for (const tile of extra) byId.set(tile.id, tile);
+  return { groups, nodes, byId, actors, pods, sourcePods, ...bounds };
 }
 
 /** Column counts from the hub outwards. Full pyramids hold 3 + 5 + … + (2k + 1) = k(k + 2). */

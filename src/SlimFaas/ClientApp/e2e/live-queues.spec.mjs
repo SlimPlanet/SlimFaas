@@ -500,3 +500,122 @@ test('HTTP admission follows a pause, redistribution and recovery independently 
   await expect(table.locator('.dispatch-count span')).toHaveText(['33.3%']);
   expect(errors).toEqual([]);
 });
+
+for (const width of [360, 390, 1280]) {
+  test(`live scaling keeps surviving circles and readable 100-slot counters at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    // Record actual screen coordinates (including the toolbar and camera) per paint.
+    await page.addInitScript(() => {
+      const proto = CanvasRenderingContext2D.prototype;
+      const { fillRect, arc, fillText } = proto;
+      let circle, counter;
+      const point = (ctx, x, y) => {
+        const pos = ctx.getTransform().transformPoint({ x, y });
+        const rect = ctx.canvas.getBoundingClientRect();
+        return [rect.left + pos.x / devicePixelRatio, rect.top + pos.y / devicePixelRatio];
+      };
+      proto.fillRect = function(...args) {
+        if (this.canvas.classList.contains('traffic-canvas__surface')) window.__paintedPods = {};
+        return fillRect.apply(this, args);
+      };
+      proto.arc = function(x, y, radius, ...args) {
+        if (radius === 7) { circle = point(this, x, y); counter = undefined; }
+        return arc.call(this, x, y, radius, ...args);
+      };
+      proto.fillText = function(text, x, y, maxWidth) {
+        if (this.canvas.classList.contains('traffic-canvas__surface')) {
+          if (/^\d+\/\d+$/.test(text)) counter = { text, fits: this.measureText(text).width <= maxWidth };
+          if (/^worker-/.test(text)) window.__paintedPods[text] = { circle, counter, name: point(this, x, y) };
+        }
+        return fillText.apply(this, arguments);
+      };
+    });
+    const data = frame();
+    const fn = data.Functions[0];
+    const sample = makeFixtures(10, 0).functions[0].Pods;
+    fn.Name = 'worker';
+    const load = (letters, count, limit = 100) => {
+      fn.NumberReady = fn.NumberRequested = letters.length;
+      fn.Admission = { Mode: 'Strict', Waiting: 0, Remaining: (limit - count) * letters.length,
+        Dispatches: count * letters.length, WindowSeconds: 30 };
+      fn.Pods = [...letters].map((letter, i) => ({ ...sample[i], Name: 'worker-' + letter,
+        Admission: { State: count === limit ? 'Full' : count >= 0.8 * limit ? 'NearCapacity' : 'Available',
+          InFlight: count, Limit: limit, Configured: limit, Usable: limit - count, Dispatches: count } }));
+    };
+    load('b', 0);
+    await viewer(page, data);
+    const button = name => page.getByRole('button', { name, exact: true });
+    await button('Actors').click();
+    await button('worker').click();
+    await page.keyboard.press('Escape');
+    await button('Close list').click();
+    await button('Show replicas').click();
+    const read = () => page.evaluate(() => window.__paintedPods);
+    const check = async (letters, count, limit = 100) => {
+      load(letters, count, limit);
+      await state(page, data);
+      await expect.poll(async () => Object.entries(await read()).map(([key, { counter }]) =>
+        [key, counter?.text, counter?.fits]).sort()).toEqual([...letters].sort().map(l => ['worker-' + l, count + '/' + limit, true]));
+      return read();
+    };
+    const position = pod => [pod.circle, pod.name];
+    const first = await check('b', 0);
+    const three = await check('dbc', 79);
+    expect(position(three['worker-b'])).toEqual(position(first['worker-b']));
+    for (const [letters, count] of [['bd', 80], ['adb', 99], ['dbafe', 100]]) {
+      const pods = await check(letters, count);
+      for (const name of ['worker-b', 'worker-d']) expect(position(pods[name])).toEqual(position(three[name]));
+      if (letters === 'adb') expect(pods['worker-a'].circle).toEqual(three['worker-c'].circle);
+    }
+    const last = await check('d', 8, 8);
+    expect(position(last['worker-d'])).toEqual(position(three['worker-d']));
+    await page.mouse.click(...three['worker-d'].circle);
+    await expect(page.getByRole('dialog').getByRole('heading', { level: 2 })).toHaveText('worker-d');
+  });
+}
+
+test('live scaling keeps overflow replicas reachable without refitting on each snapshot', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const data = frame();
+  const fn = data.Functions[0];
+  const pods = makeFixtures(12, 0).functions[0].Pods.map((pod, i) => ({ ...pod, Name: 'part-' + String(i).padStart(2, '0'),
+    Admission: { State: 'Full', InFlight: 100, Limit: 100, Configured: 100, Usable: 0, Dispatches: 100 } }));
+  fn.Admission = { Mode: 'Strict', Waiting: 0, Remaining: 0, Dispatches: 100, WindowSeconds: 30 };
+  fn.Pods = pods.slice(0, 1);
+  await viewer(page, data);
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('Actors').click();
+  await button(fn.Name).click();
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await button('Show replicas').click();
+  const camera = () => page.locator('canvas').evaluate(canvas => ({ ...canvas.__zoom }));
+  const before = await camera();
+  fn.Pods = pods;
+  fn.NumberReady = fn.NumberRequested = 12;
+  fn.Admission.Dispatches = 1200;
+  await state(page, data);
+  await expect(button('Cycle replicas')).toBeVisible();
+  expect(await camera()).toEqual(before);
+  await page.evaluate(() => window.__mapLabels.clear());
+  await button('Cycle replicas').click();
+  const labels = () => page.evaluate(() => [...window.__mapLabels]);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['MORE REPLICAS', 'part-11', '100/100']));
+  const block = await camera();
+  fn.Pods = pods.slice(-1);
+  fn.NumberReady = fn.NumberRequested = 1;
+  fn.Admission.Dispatches = 100;
+  await page.evaluate(() => window.__mapLabels.clear());
+  await state(page, data);
+  await expect.poll(labels).toContain('1 / 1 ready');
+  expect(await camera()).toEqual(block);
+  await button('Fit map').click();
+  await page.evaluate(() => window.__mapLabels.clear());
+  await button('Cycle replicas').click();
+  await expect.poll(labels).toContain('part-11');
+  await button('Actors').click();
+  await expect(button(fn.Name)).toHaveCount(1);
+  await expect(button('part-00')).toHaveCount(0);
+  await button('part-11').click();
+  await expect(page.getByRole('dialog').getByRole('heading', { level: 2 })).toHaveText('part-11');
+});
