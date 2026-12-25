@@ -44,7 +44,8 @@ function drawName(context: CanvasRenderingContext2D, group: MapGroup, box: Retur
 
 export default function TrafficCanvas(props: Props) {
   const [wakeButtons, setWakeButtons] = useState<{ name: string; x: number; y: number }[]>([]);
-  const [hover, setHover] = useState('');
+  const [hoverId, setHoverId] = useState('');
+  const hovered = props.topology.byId.get(hoverId);
   const [activityStatus, setActivityStatus] = useState('Waiting for live activity');
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const camera = useRef<Camera | null>(null);
@@ -85,10 +86,12 @@ export default function TrafficCanvas(props: Props) {
     const instanceColors = { starting: colors.queue, ready: colors.success, finishing: colors.job,
       crash: colors.danger, succeeded: css.getPropertyValue('--completed').trim(), unknown: colors.external };
     const capacityColors = { success: colors.success, warning: colors.queue, danger: colors.danger, muted: colors.external };
+    const scalingColors = { ScaleUp: colors.function, ScaleDown: colors.job, Hold: colors.queue,
+      Stable: colors.success, Pending: colors.queue, Failed: colors.danger };
     const messageColor = (kind: string) => kind === 'data' ? colors.sets : kind === 'publication' ? colors.job : kind === 'queue' ? colors.queue : kind === 'reply' ? colors.external : colors.function;
     const stateColor = (state?: string) => state === 'Sleeping' ? colors.external : state === 'Starting' || state === 'Scaling' ? colors.queue : state === 'Error' ? colors.danger : colors.success;
     const zoom = d3.zoom<HTMLCanvasElement, unknown>().scaleExtent([0.001, 12])
-      .on('zoom', event => { transform = event.transform; setHover(''); dirty.current = true; });
+      .on('zoom', event => { transform = event.transform; setHoverId(''); dirty.current = true; });
     selection.call(zoom).on('dblclick.zoom', null);
     const setTransform = (x: number, y: number, k: number) => selection.call(zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
     const fit = () => {
@@ -134,13 +137,8 @@ export default function TrafficCanvas(props: Props) {
       current.current.onSelect(node.id);
     };
     canvas.addEventListener('click', click);
-    const hoverNode = (event: MouseEvent) => {
-      const node = hit(event);
-      setHover(node ? [node.label, node.status, node.admission && capacityLabel(node.admission),
-        node.admission && node.functionAdmission && `${node.admission.Dispatches} sent here (${dispatchShare(node.admission, node.functionAdmission)}) in ${node.functionAdmission.WindowSeconds} s`,
-        node.requestLabel && 'Resource requests · ' + node.requestLabel].filter(Boolean).join(' · ') : '');
-    };
-    const clearHover = () => setHover('');
+    const hoverNode = (event: MouseEvent) => setHoverId(hit(event)?.id ?? '');
+    const clearHover = () => setHoverId('');
     canvas.addEventListener('mousemove', hoverNode);
     canvas.addEventListener('mouseleave', clearHover);
     const keydown = (event: KeyboardEvent) => {
@@ -266,18 +264,31 @@ export default function TrafficCanvas(props: Props) {
           context.fillStyle = colors[group.kind]; context.font = `600 ${11 / k}px system-ui`;
           const inset = (symbol ? 35 : 12) / k;
           context.fillText(group.kind.toUpperCase(), boxX + inset, boxY + (compact ? 14 : 19) / k, boxWidth - inset - 6 / k);
+          // Keep the first replica row fixed. Reveal the reason only when both lines fit above it.
+          const scaling = group.scaling;
+          if (scaling && k >= 0.62) {
+            context.font = `700 ${13 / k}px system-ui`;
+            context.fillStyle = scalingColors[scaling.action];
+            context.fillText(scaling.heading, boxX + 12 / k, boxY + 56 / k, boxWidth - 24 / k);
+            if (k >= 0.8) {
+              context.font = `${12 / k}px system-ui`;
+              context.fillStyle = colors.ink;
+              context.fillText(scaling.detail, boxX + 12 / k, boxY + 72 / k, boxWidth - 24 / k);
+            }
+          }
+          const annotationY = boxY + (scaling ? 32 : 0) / k;
           const annotation = group.scheduleLabel ?? (k >= 1.35 && group.requestLabel ? (admission ? 'Resource requests · ' : 'Requests · ') + group.requestLabel : undefined);
           if (annotation && boxHeight * k > 95 && boxWidth * k > 155) {
             context.font = `${11 / k}px system-ui`; context.fillStyle = colors.external;
-            context.fillText(annotation, boxX + 12 / k, boxY + 55 / k, boxWidth - 24 / k);
+            context.fillText(annotation, boxX + 12 / k, annotationY + 55 / k, boxWidth - 24 / k);
           }
           if (admission && k >= 1.35) {
             context.font = `600 ${11 / k}px system-ui`;
             context.fillStyle = colors.ink;
             context.fillText(`HTTP · ${admission.Waiting} waiting here · ${remainingSlots(admission)}`,
-              boxX + 12 / k, boxY + 75 / k, boxWidth - 24 / k);
+              boxX + 12 / k, annotationY + 75 / k, boxWidth - 24 / k);
             context.font = `${11 / k}px system-ui`; context.fillStyle = colors.external;
-            context.fillText(`Circle · lifecycle     Bar · in flight / limit     Sent · this gateway, ${admission.WindowSeconds} s`, boxX + 12 / k, boxY + 91 / k, boxWidth - 24 / k);
+            context.fillText(`Circle · lifecycle     Bar · in flight / limit     Sent · this gateway, ${admission.WindowSeconds} s`, boxX + 12 / k, annotationY + 91 / k, boxWidth - 24 / k);
           }
           if (boxHeight * k > (group.deadLetterCount !== undefined ? 65 : compact ? 53 : 68)) {
             context.font = `${11 / k}px system-ui`;
@@ -465,7 +476,12 @@ export default function TrafficCanvas(props: Props) {
       {props.selected && <button type="button" className="button button--quiet" onClick={() => camera.current?.focus(props.selected!)}>{props.topology.byId.get(props.selected)?.kind === 'function' ? 'Show replicas' : 'Locate actor'}</button>}
     </div>
     <output className="traffic-canvas__activity" aria-live="off">{activityStatus}</output>
-    {hover && <output className="traffic-canvas__hover">{hover}</output>}
+    {hovered && <output className="traffic-canvas__hover">{[
+      hovered.label, hovered.status, hovered.scaling?.heading, hovered.scaling?.detail,
+      hovered.admission && capacityLabel(hovered.admission),
+      hovered.admission && hovered.functionAdmission && `${hovered.admission.Dispatches} sent here (${dispatchShare(hovered.admission, hovered.functionAdmission)}) in ${hovered.functionAdmission.WindowSeconds} s`,
+      hovered.requestLabel && 'Resource requests · ' + hovered.requestLabel,
+    ].filter(Boolean).join(' · ')}</output>}
     <p className="traffic-canvas__hint">Scroll to zoom · Drag to explore · Select an actor to inspect</p>
   </div>;
 }

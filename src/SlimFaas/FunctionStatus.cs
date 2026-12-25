@@ -54,6 +54,8 @@ public record FunctionStatusDetailed(
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public FunctionAdmissionStatus? Admission { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Scaling.ScalingSummary? Scaling { get; init; }
 }
 
 public sealed record FunctionAdmissionStatus(string Mode, int Waiting, int? Remaining, long Dispatches, int WindowSeconds);

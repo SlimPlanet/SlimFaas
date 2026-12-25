@@ -17,7 +17,7 @@ public class NetworkActivitySyncWorker(
     IHttpClientFactory httpClientFactory,
     IOptions<SlimFaasOptions> slimFaasOptions,
     INamespaceProvider namespaceProvider,
-    ILogger<NetworkActivitySyncWorker> logger) : BackgroundService
+    ILogger<NetworkActivitySyncWorker> logger, StatusLeader? leader = null) : BackgroundService
 {
     private sealed record Cursor(long TimestampMs, string? Instance, long ReadStartedAt);
     private readonly ConcurrentDictionary<string, Cursor> _peers = new(StringComparer.Ordinal);
@@ -59,10 +59,12 @@ public class NetworkActivitySyncWorker(
         var active = peers.AsValueEnumerable().Select(static p => p.Key).ToHashSet(StringComparer.Ordinal);
         foreach (string key in _peers.Keys.AsValueEnumerable().Where(k => !active.Contains(k))) _peers.TryRemove(key, out _);
 
+        string? leaderName = leader?.FindLeader(pods);
         await Parallel.ForEachAsync(peers, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
             async (peer, token) => {
                 if (tracker.LiveSessionStartedAt != session || !tracker.HasSubscribers) return;
-                try { await ScrapePeerAsync(peer.Key, peer.Url, session, token); }
+                bool scaling = peer.Key == leaderName && leader!.NeedsScaling(peer.Key, session);
+                try { await ScrapePeerAsync(peer.Key, peer.Url, session, scaling, token); }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 { logger.LogCouldNotReadActivityFrom(ex, peer.Key); }
             });
@@ -73,10 +75,11 @@ public class NetworkActivitySyncWorker(
         return SlimFaasPeerEndpoint.Resolve(pod, options, ns);
     }
 
-    private async Task ScrapePeerAsync(string key, string url, long session, CancellationToken ct)
+    private async Task ScrapePeerAsync(string key, string url, long session, bool scaling, CancellationToken ct)
     {
         _peers.TryGetValue(key, out var cursor);
         long readStarted = Stopwatch.GetTimestamp();
+        long scalingStarted = scaling ? leader!.Timestamp() : 0;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(3));
         // A restarted peer can have a different clock. One bounded retry reads its
@@ -87,10 +90,14 @@ public class NetworkActivitySyncWorker(
             string query = cursor == null || attempt > 0
                 ? $"windowMs={(long)Math.Ceiling(Stopwatch.GetElapsedTime(windowStart).TotalMilliseconds) + 1}"
                 : $"since={Math.Max(0, cursor.TimestampMs - 1)}";
+            if (scaling) query += "&scaling=true";
             using var response = await _client!.GetAsync(new Uri($"{url}/internal/activity-events?{query}"), timeout.Token);
             if (!response.IsSuccessStatusCode) return;
             var json = await response.Content.ReadAsStringAsync(timeout.Token);
-            var events = JsonSerializer.Deserialize(json, StatusStreamSerializerContext.Default.ListNetworkActivityEvent) ?? [];
+            // Older peers ignore the new option and send the usual array.
+            var frame = scaling && json.AsSpan().TrimStart().StartsWith("{", StringComparison.Ordinal)
+                ? JsonSerializer.Deserialize(json, StatusStreamSerializerContext.Default.PeerActivityFrame) : null;
+            var events = frame?.Events ?? JsonSerializer.Deserialize(json, StatusStreamSerializerContext.Default.ListNetworkActivityEvent) ?? [];
             string? instance = response.Headers.TryGetValues("X-Activity-Instance", out var instances) ? instances.FirstOrDefault() : null;
             if (attempt == 0 && cursor?.Instance != null && instance != null && cursor.Instance != instance) continue;
             bool hasWatermark = response.Headers.TryGetValues("X-Activity-Watermark", out var values)
@@ -98,6 +105,7 @@ public class NetworkActivitySyncWorker(
             long watermark = hasWatermark ? long.Parse(values!.First(), CultureInfo.InvariantCulture)
                 : events.Count > 0 ? events.Max(e => e.TimestampMs) : cursor?.TimestampMs ?? 0;
             if (tracker.LiveSessionStartedAt != session || !tracker.HasSubscribers) return;
+            if (scaling) leader!.ReceivedScaling(key, session, scalingStarted, frame?.Scaling);
             // Older peers ignore windowMs: prime their cursor without replaying history.
             if (cursor != null || hasWatermark) tracker.IngestRemote(events);
             _peers[key] = new Cursor(watermark, instance, readStarted);

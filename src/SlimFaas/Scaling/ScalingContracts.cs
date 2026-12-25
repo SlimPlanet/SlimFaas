@@ -19,7 +19,12 @@ public sealed record ScalingDecision(string Function, long TimestampMs, int Curr
     string Application, int? AcceptedReplicas, IReadOnlyList<ScalingReason> Reasons,
     IReadOnlyList<ScalingTriggerDiagnostic> Triggers, IReadOnlyList<ScalingSourceDiagnostic> Sources,
     long? LastHttpActivityMs, long? LastScheduleActivityMs, double InactivityRemainingSeconds,
-    bool DependenciesReady, bool DependencyDemand);
+    bool DependenciesReady, bool DependencyDemand)
+{
+    // Inputs to the live summary only. The diagnostic and simulation wire formats stay unchanged.
+    internal int? Minimum { get; init; }
+    internal bool ActiveHttpGuard { get; init; }
+}
 
 public sealed record ScalingEvent(long Id, long TimestampMs, int CurrentReplicas, int Target,
     int? RawTarget, string Action, string Application, string[] Reasons, string[] Signals);

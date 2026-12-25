@@ -62,7 +62,10 @@ public record StatusStreamPayload(
 
 public record QueueInfo(string Name, long Length);
 
+public sealed record PeerActivityFrame(List<NetworkActivityEvent> Events, Dictionary<string, Scaling.ScalingSummary> Scaling);
+
 [JsonSourceGenerationOptions(WriteIndented = false)]
+[JsonSerializable(typeof(PeerActivityFrame))]
 [JsonSerializable(typeof(StatusStreamPayload))]
 [JsonSerializable(typeof(DataStatusPage))]
 [JsonSerializable(typeof(NetworkActivityEvent))]

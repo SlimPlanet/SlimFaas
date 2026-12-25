@@ -11,6 +11,8 @@ public sealed class ScalingDiagnosticsStore(IOptions<SlimFaasOptions> options, T
     internal const int MaxEvents = 300;
     internal const long MaxBytes = 8 * 1024 * 1024;
     internal const int MaxSnapshotBytes = 256 * 1024;
+    private const int SummaryLifetimeMs = 10_000;
+    private const int TransitionMs = 3_000;
     private readonly object _sync = new();
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
@@ -26,6 +28,27 @@ public sealed class ScalingDiagnosticsStore(IOptions<SlimFaasOptions> options, T
         public long Updated;
         public bool Truncated;
         public LinkedList<LinkedListNode<(string Function, long Id, long TimestampMs, string Json)>> Events = new();
+        public ScalingSummary? Summary, RecentChange;
+        public long ShowChangeUntil;
+
+        public void UpdateSummary(ScalingSummary summary, int ready, long now)
+        {
+            Summary = summary;
+            if (summary.Action is "ScaleUp" or "ScaleDown")
+            {
+                RecentChange = summary;
+                ShowChangeUntil = now + TransitionMs;
+            }
+            // Only a matching steady observation may follow an accepted change on screen.
+            // A real hold, failure or new request always supersedes the transition.
+            else if (summary.Action != "Stable" || RecentChange?.Target != summary.Current ||
+                now - Updated >= SummaryLifetimeMs)
+                RecentChange = null;
+            else if (RecentChange.Action == "ScaleUp" && ready < summary.Current)
+                Summary = RecentChange;
+            else if (now >= ShowChangeUntil)
+                RecentChange = null;
+        }
     }
 
     internal long RetainedBytes { get { lock (_sync) return _bytes; } }
@@ -45,6 +68,7 @@ public sealed class ScalingDiagnosticsStore(IOptions<SlimFaasOptions> options, T
     internal void Record(ScalingDecision decision, ScaleConfig? configuration, string? expectedSession = null)
     {
         if (!options.Value.EnableFront) return;
+        var summary = ScalingSummary.From(decision, configuration);
         string json = JsonSerializer.Serialize(decision, ScalingJsonContext.Default.ScalingDecision);
         string config;
         bool invalidConfiguration = false;
@@ -71,6 +95,7 @@ public sealed class ScalingDiagnosticsStore(IOptions<SlimFaasOptions> options, T
             }
             else { entry.Json = json; entry.Configuration = config; }
             entry.Truncated |= invalidConfiguration;
+            entry.UpdateSummary(summary, decision.ReadyReplicas, now);
             entry.Updated = now;
             _bytes += Size(entry.Json) + Size(entry.Configuration);
             var reasons = decision.Reasons.Select(r => r.Code).ToArray();
@@ -101,6 +126,23 @@ public sealed class ScalingDiagnosticsStore(IOptions<SlimFaasOptions> options, T
                 var oldest = _entries.MinBy(e => e.Value.Updated);
                 RemoveEntry(oldest.Key);
             }
+        }
+    }
+
+    internal Dictionary<string, ScalingSummary> GetSummaries()
+    {
+        lock (_sync)
+        {
+            var result = new Dictionary<string, ScalingSummary>(StringComparer.Ordinal);
+            if (!_leader || !options.Value.EnableFront) return result;
+            long now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
+            foreach (var (function, entry) in _entries)
+            {
+                if (now - entry.Updated is < 0 or >= SummaryLifetimeMs) continue;
+                var summary = now < entry.ShowChangeUntil ? entry.RecentChange ?? entry.Summary : entry.Summary;
+                if (summary is not null) result.Add(function, summary);
+            }
+            return result;
         }
     }
 

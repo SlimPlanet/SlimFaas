@@ -59,6 +59,6 @@ export function WorkloadInfo({ workload, deadLetters, showScalingLink = false }:
       {instances.length === 0 && <p className="empty-state">No instances in the current snapshot.</p>}
       <Pagination total={filtered.length} page={paged.page} pages={paged.pages} onPage={setPage} />
       <h3 className="detail-panel__heading">Configuration</h3>
-      <dl className="detail-panel__properties">{Object.entries(workload).filter(([key]) => !['Pods', 'RunningJobs', 'Name', 'Admission'].includes(key)).map(([key, value]) => <div className="detail-panel__property" key={key}><dt className="detail-panel__term">{key.replace(/([a-z])([A-Z])/g, '$1 $2')}</dt><dd className="detail-panel__definition">{value === null ? 'Not configured' : typeof value === 'object' ? <pre className="detail-panel__code">{JSON.stringify(value, null, 2)}</pre> : String(value)}</dd></div>)}</dl>
+      <dl className="detail-panel__properties">{Object.entries(workload).filter(([key]) => !['Pods', 'RunningJobs', 'Name', 'Admission', 'Scaling'].includes(key)).map(([key, value]) => <div className="detail-panel__property" key={key}><dt className="detail-panel__term">{key.replace(/([a-z])([A-Z])/g, '$1 $2')}</dt><dd className="detail-panel__definition">{value === null ? 'Not configured' : typeof value === 'object' ? <pre className="detail-panel__code">{JSON.stringify(value, null, 2)}</pre> : String(value)}</dd></div>)}</dl>
   </>;
 }

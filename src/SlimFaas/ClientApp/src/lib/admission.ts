@@ -1,3 +1,5 @@
+import { count, known, optionalCount, positive, read } from './observationFields.ts';
+
 /** Browser-safe subset of the gateway snapshot. Never derive admission from the sampled activity feed. */
 export interface FunctionAdmission {
   Mode: 'Local' | 'Strict';
@@ -51,17 +53,6 @@ export interface NodeBatching {
   QueueItems: number;
   QueueBytes: number;
 }
-
-function read(raw: unknown, key: string) {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const fields = raw as Record<string, unknown>;
-  return fields[key] ?? fields[key[0].toLowerCase() + key.slice(1)];
-}
-const positive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
-const count = (v: unknown): v is number => positive(v) && Number.isSafeInteger(v);
-const optionalCount = (v: unknown) => count(v) ? v : null;
-const known = <T extends object>(list: T, key: unknown): key is keyof T =>
-  typeof key === 'string' && Object.prototype.hasOwnProperty.call(list, key);
 
 export function functionAdmission(raw: unknown): FunctionAdmission | undefined {
   if (!raw) return;

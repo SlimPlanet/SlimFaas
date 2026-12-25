@@ -146,9 +146,24 @@ public sealed class StatusStreamSnapshotCache : IStatusStreamSnapshotCache, IDis
                 p.ObservedLifecycle, p.Requests, local, local ? _batchMetrics?.Latest() : null);
         }).ToList();
 
+        var projected = AdmissionDashboard.ForBrowser(functions, inventory, _admission);
+        if (_leader?.ScalingFor(leaderName, _activityTracker.LiveSessionStartedAt) is { Count: > 0 } summaries)
+        {
+            for (int i = 0; i < projected.Length; i++)
+            {
+                var function = projected[i];
+                // Peer decisions and local inventory arrive independently. A change can
+                // legitimately arrive on either side of the replica update.
+                if (function.PodType is nameof(PodType.Deployment) or nameof(PodType.StatefulSet) &&
+                    summaries.TryGetValue(function.Name, out var summary) && summary is not null &&
+                    (summary.Current == function.NumberRequested || summary.Target == function.NumberRequested))
+                    projected[i] = function with { Scaling = summary };
+            }
+        }
+
         var payload = new StatusStreamPayload(
             Requests: TotalRequests(functions, slimFaasInfo.Pods, jobSnapshot.Jobs, jobSnapshot.Available),
-            Functions: AdmissionDashboard.ForBrowser(functions, inventory, _admission),
+            Functions: projected,
             Queues: queues,
             Jobs: jobSnapshot.Jobs,
             RecentActivity: includeRecentActivity

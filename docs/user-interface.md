@@ -63,6 +63,31 @@ Overview lists functions detected from deployments, statefulsets, daemonsets and
 
 Replica and execution lists support search and pagination instead of expanding every instance into the main page. The side panel supports Escape to close and returns keyboard focus to its trigger.
 
+### Why the replica count changed
+
+Zoom in on a Deployment or StatefulSet in **Live Stream**. Under the function
+name, the first line shows the leader's decision. The next line gives its
+reason. The separate **ready** badge counts ready pods against the number
+requested from the orchestrator.
+
+| What the card shows | How to read it |
+| --- | --- |
+| **↑ Scale up · 1 → 3** · 18 requests · 8 per pod | The controller accepted a target of three pods. Eight running calls and ten waiting calls need more capacity. With **1 / 3 ready**, two pods still need to start. |
+| **Hold · 3 pods** · 5 s stabilization window | The controller keeps the higher recent recommendation. Five seconds is the configured window. The time until a reduction depends on subsequent samples. |
+| **↓ Scale down · 3 → 2** · 0 requests · 5 s stabilization window | The controller accepted two pods after applying stabilization. The ready badge can stay green through a reduction. |
+| **Stable · 1 pod** · Minimum reached | The function has reached its configured minimum. |
+
+These numbers illustrate one configuration. The HTTP line uses demand and the
+per-pod threshold at decision time. Live capacity and the queue on the serving
+gateway can change before the next decision. The orange capacity warning alone
+does not trigger scaling.
+
+**Scale pending** and **Scale failed** distinguish an attempted change from an
+accepted target. A recent accepted change stays visible briefly while the new
+target settles. A newer decision takes precedence. If the leader has no fresh
+summary, the map omits these lines. Select the function and open **Scale →
+Diagnostics** for the full signal values, policy limits and decision history.
+
 ### Why a ready pod can stop receiving requests
 
 For [per-pod synchronous admission](functions.md#per-pod-admission), select the
@@ -322,6 +347,11 @@ GET /internal/activity-events?since=<unix-ms>
 ```
 
 This endpoint is intended for peer SlimFaas nodes inside the namespace.
+While Live Stream is open, a follower can add `scaling=true` to an existing
+poll of the leader. A SlimFaas peer receives an object containing `Events`
+and compact `Scaling` summaries keyed by function. Older leaders return the
+usual event array. The map uses the shared status stream for all functions.
+Only opening the scaling panel starts the dedicated diagnostics stream.
 
 ### Queue deliveries and the leader
 

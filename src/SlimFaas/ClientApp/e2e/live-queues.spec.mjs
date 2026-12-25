@@ -350,6 +350,44 @@ test('pyramids keep names at overview zoom and expose full names by pointer and 
   await page.screenshot({ path: info.outputPath('pyramids-mobile.png') });
 });
 
+test('live scaling explains the target separately from readiness on the canvas and by keyboard', async ({ page }) => {
+  const data = frame();
+  const fn = data.Functions[0];
+  fn.NumberRequested = 3;
+  fn.Scaling = { Action: 'ScaleUp', Current: 1, Target: 3, Reason: 'HttpDemand', HttpDemand: 18, PerPod: 8 };
+  await viewer(page, data);
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('Actors').click();
+  const actor = button(fn.Name);
+  await expect(page.getByRole('row').filter({ has: actor })).toContainText('↑ Scale up · 1 → 3 · 18 requests · 8 per pod');
+  await actor.press('Enter');
+  const details = page.getByRole('dialog').getByRole('region', { name: 'Details', exact: true });
+  await expect(details).toContainText('↑ Scale up · 1 → 3 · 18 requests · 8 per pod');
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await page.setViewportSize({ width: 432, height: 840 });
+  await page.evaluate(() => window.__mapLabels.clear());
+  await button('Show replicas').click();
+  const labels = () => page.evaluate(() => [...window.__mapLabels]);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['↑ Scale up · 1 → 3', '18 requests · 8 per pod', '1 / 3 ready']));
+  fn.NumberReady = 3;
+  fn.Pods = makeFixtures(3, 0).functions[0].Pods;
+  fn.Scaling = { Action: 'Hold', Current: 3, Target: 3, Reason: 'Stabilization', WindowSeconds: 5, HttpDemand: 0 };
+  await state(page, data);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['Hold · 3 pods', '5 s stabilization window', '3 / 3 ready']));
+  fn.NumberRequested = 2;
+  fn.Scaling = { ...fn.Scaling, Action: 'ScaleDown', Target: 2 };
+  await state(page, data);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['↓ Scale down · 3 → 2', '0 requests · 5 s stabilization window', '3 / 2 ready']));
+  delete fn.Scaling;
+  fn.NumberReady = 2;
+  fn.Pods.pop();
+  await state(page, data);
+  await button(fn.Name + ' · Open details').click();
+  await expect(details).toContainText('2 / 2 ready');
+  await expect(details).not.toContainText('Scale down');
+});
+
 test('HTTP admission follows a pause, redistribution and recovery independently of node batching', async ({ page }, info) => {
   const data = frame();
   const fn = makeFixtures(3, 0).functions[0];

@@ -26,6 +26,7 @@ export default function TrafficDetails({ node, title, isolate, onIsolate, onClos
       <h3 className="traffic-details__heading">Details</h3>
       {node ? <>
         <p className="traffic-details__status">{node.status}</p>
+        {node.scaling && <p><strong>{node.scaling.heading}</strong> · {node.scaling.detail}</p>}
         {node.requestLabel && <p>{node.functionAdmission || node.batching ? 'Resource requests' : 'Requests'} · {node.requestLabel}</p>}
         {node.scheduleLabel && <p>{node.scheduleLabel}</p>}
         <p className="traffic-details__description">{node.detail}</p>

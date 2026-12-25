@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using DotNext.Net.Cluster.Consensus.Raft;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
@@ -12,6 +13,7 @@ using SlimFaas.Endpoints;
 using SlimFaas.Jobs;
 using SlimFaas.Kubernetes;
 using SlimFaas.Options;
+using SlimFaas.Tests.Scaling;
 using SlimFaas.WebSocket;
 
 namespace SlimFaas.Tests.Endpoints;
@@ -164,6 +166,14 @@ public class StatusStreamEndpointTests
     public async Task InternalActivityEvents_ReturnsLocalEvents()
     {
         var tracker = new NetworkActivityTracker();
+        var fixture = new ScalingTestFixture();
+        await fixture.SetFunctions();
+        fixture.Scrape(73);
+        await fixture.Replicas.CheckScaleAsync("default");
+        var master = new Mock<IMasterService>();
+        master.SetupGet(m => m.IsMaster).Returns(true);
+        var leader = new StatusLeader(Mock.Of<IRaftCluster>(), fixture.Options, Mock.Of<INamespaceProvider>(),
+            master.Object, fixture.Diagnostics);
         var replicasService = new InternalAccessReplicasService();
         var jobServiceMock = new Mock<IJobService>();
         jobServiceMock.SetupGet(s => s.Jobs).Returns(new List<SlimFaas.Kubernetes.Job>());
@@ -177,6 +187,7 @@ public class StatusStreamEndpointTests
                     .UseTestServer()
                     .ConfigureServices(services =>
                     {
+                        services.AddSingleton(leader);
                         services.AddSingleton<IReplicasService>(replicasService);
                         services.AddSingleton<IJobService>(jobServiceMock.Object);
                         services.AddSingleton<ISlimFaasQueue, MemorySlimFaasQueue>();
@@ -209,6 +220,17 @@ public class StatusStreamEndpointTests
         Assert.NotNull(events);
         Assert.Equal(2, events.Count);
         Assert.All(events, e => Assert.Equal(tracker.NodeId, e.NodeId));
+
+        const string optIn = "http://localhost:5000/internal/activity-events?since=0&scaling=true";
+        string combined = await client.GetStringAsync(optIn);
+        var frame = JsonSerializer.Deserialize(combined, StatusStreamSerializerContext.Default.PeerActivityFrame)!;
+        Assert.Equal(events, frame.Events);
+        Assert.Equal(fixture.Diagnostics.GetSummaries()[fixture.Name], frame.Scaling[fixture.Name]);
+        Assert.DoesNotContain("jobs_pending", combined);
+        Assert.DoesNotContain("exporter", combined);
+        master.SetupGet(m => m.IsMaster).Returns(false);
+        var plain = await client.GetStringAsync(optIn);
+        Assert.Equal(events, JsonSerializer.Deserialize(plain, StatusStreamSerializerContext.Default.ListNetworkActivityEvent));
     }
 
     [Fact(DisplayName = "GET /internal/activity-events with since filters older events")]

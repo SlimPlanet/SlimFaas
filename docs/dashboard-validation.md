@@ -468,13 +468,13 @@ the rendered dashboard in `artifacts/traffic-e2e/results/`.
 
 ```bash
 dotnet test tests/SlimFaas.Tests -p:SkipClientAppBuild=true \
-  --filter 'FullyQualifiedName~HttpAdmissionGatewayTests|FullyQualifiedName~AdmissionDashboardTests|FullyQualifiedName~BatchingStatusTests'
+  --filter 'FullyQualifiedName~HttpAdmissionGatewayTests|FullyQualifiedName~AdmissionDashboardTests|FullyQualifiedName~BatchingStatusTests|FullyQualifiedName~ScalingSummaryTests|FullyQualifiedName~ScalingLiveStreamTests|FullyQualifiedName~NetworkActivitySyncWorkerTests|FullyQualifiedName~StatusStreamEndpointTests'
 cd src/SlimFaas/ClientApp
 npm ci --ignore-scripts
 npm test
 npm run build
 ./node_modules/.bin/playwright install chromium
-npm run test:e2e -- --grep 'HTTP admission'
+npm run test:e2e -- --grep 'HTTP admission|live scaling'
 ```
 
 The HTTP tests hold the initial load constant, complete each request before
@@ -496,3 +496,10 @@ the other two return. The browser fixture checks the 30-second share, threshold
 explanation, stale and full states, keyboard navigation, mobile width and local
 versus peer batching. Use the production load harness above for the 20,000
 instance canvas check.
+
+The live scaling case keeps the function card visible at mobile width. It
+checks the leader's target against a different ready count, the stabilization
+window, a reduction and a snapshot without scaling data. To verify the same
+behavior on a running cluster, keep Live Stream open on a follower and on the
+leader. Compare the decisions while changing the load. The ready counts can
+lag the accepted target. Each gateway reports its own waiting queue.

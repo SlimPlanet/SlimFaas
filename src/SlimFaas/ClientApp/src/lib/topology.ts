@@ -1,4 +1,5 @@
 import type { FunctionAdmission, PodAdmission, NodeBatching } from './admission.ts';
+import { scalingLabel } from './scalingSummary.ts';
 import { lifecycle, nextSchedule, requestLabel, workloadRequests } from './podObservation.ts';
 import { formatBytes, functionState } from './live.ts';
 import type { DataSummary, FunctionStatusDetailed, JobConfigurationStatus, NetworkActivityEvent, QueueInfo, SlimFaasNodeInfo } from '../types.ts';
@@ -10,6 +11,7 @@ export interface MapNode {
   lifecycle?: ReturnType<typeof lifecycle>; requestLabel?: string; scheduleLabel?: string;
   role?: SlimFaasNodeInfo['Role']; isLocal?: boolean; batching?: NodeBatching;
   admission?: PodAdmission; functionAdmission?: FunctionAdmission;
+  scaling?: ReturnType<typeof scalingLabel>;
   state?: ReturnType<typeof functionState>; parent: string | null; x: number; y: number; status: string; detail: string;
   queueLength?: number; deadLetterCount?: number;
 }
@@ -103,6 +105,7 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
     }), fn.PodType);
     group.state = functionState(fn);
     group.functionAdmission = fn.Admission;
+    if (fn.Scaling) group.scaling = scalingLabel(fn.Scaling);
     // Leave the outer box and dense grids stable. A short row has room for
     // both the replica name and its share without moving the group routes.
     if (fn.Admission && group.children.length <= 4) {

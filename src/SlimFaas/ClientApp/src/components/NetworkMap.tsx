@@ -210,7 +210,12 @@ export default function NetworkMap(props: Props) {
       </label>
       <div className="table-wrap"><table className="table"><thead className="table__head"><tr><th className="table__th">Actor</th><th className="table__th">Kind</th><th className="table__th">Status</th><th className="table__th">Details</th></tr></thead>
         <tbody>{nodePage.items.map(n => <tr className={`table__row ${selected === n.id ? 'table__row--selected' : ''}`} key={n.id}>
-          <td className="table__td"><button className="table__link" type="button" onClick={() => choose(n.id)}>{n.label}</button></td><td className="table__td">{n.parent ? n.kind === 'job' ? 'Job execution' : 'Replica' : n.kind}</td><td className="table__td">{n.status}{n.admission && <div>{capacityLabel(n.admission)}</div>}</td><td className="table__td table__td--mono">{[n.detail, n.scheduleLabel, n.requestLabel && 'Requests · ' + n.requestLabel].filter(Boolean).join(' · ')}</td></tr>)}</tbody></table></div>
+          <td className="table__td"><button className="table__link" type="button" onClick={() => choose(n.id)}>{n.label}</button></td><td className="table__td">{n.parent ? n.kind === 'job' ? 'Job execution' : 'Replica' : n.kind}</td>
+          <td className="table__td">{n.status}
+            {n.scaling && <div>{n.scaling.heading} · {n.scaling.detail}</div>}
+            {n.admission && <div>{capacityLabel(n.admission)}</div>}
+          </td>
+          <td className="table__td table__td--mono">{[n.detail, n.scheduleLabel, n.requestLabel && 'Requests · ' + n.requestLabel].filter(Boolean).join(' · ')}</td></tr>)}</tbody></table></div>
       {nodes.length === 0 && <p className="empty-state">No actors match your search.</p>}
       <Pagination page={nodePage.page} pages={nodePage.pages} total={nodes.length} onPage={setPage} />
     </>}

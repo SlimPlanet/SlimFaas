@@ -1,4 +1,5 @@
 import { functionAdmission, nodeBatching, podAdmission } from '../lib/admission.ts';
+import { scalingSummary } from '../lib/scalingSummary.ts';
 import { appendActivity } from '../lib/live.ts';
 import { useEffect, useRef, useState, useCallback } from 'react';
 import type { PodRequests, ScaleDownTimeout, DataSummary, FunctionStatusDetailed, QueueInfo, NetworkActivityEvent, StatusStreamPayload, SlimFaasNodeInfo, JobConfigurationStatus } from '../types';
@@ -73,6 +74,7 @@ function normalizeFunctions(raw: unknown): FunctionStatusDetailed[] {
     return {
       Name: asString(pick(entry, 'Name', 'name')),
       Admission: functionAdmission(pick(entry, 'Admission', 'admission')),
+      Scaling: scalingSummary(pick(entry, 'Scaling', 'scaling')),
       NumberReady: asNumber(pick(entry, 'NumberReady', 'numberReady')),
       NumberRequested: asNumber(pick(entry, 'NumberRequested', 'numberRequested')),
       PodType: asString(pick(entry, 'PodType', 'podType')),

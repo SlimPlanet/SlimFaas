@@ -72,12 +72,14 @@ internal static class ScalingDecisionCalculator
             reasons.Add(new("PolicyLimited", "Scaling policies or their period budget adjusted the target."));
         if (metrics is not null && metrics.StabilizedTarget != metrics.PolicyTarget)
             reasons.Add(new("Stabilization", "Recent scaling history holds the target within the stabilization window."));
+        bool activeHttpGuard = false;
         if (context.HttpDemand > 0)
         {
             reasons.Add(new("HttpDemand", "Waiting and executing HTTP requests require capacity."));
             if (function.Scale?.ReplicaMax is { } max) desired = Math.Min(desired, max);
             // The orchestrator may choose any replica when reducing a deployment.
-            if (context.ActiveHttp > 0 && desired < current) desired = current;
+            activeHttpGuard = context.ActiveHttp > 0 && desired < current;
+            if (activeHttpGuard) desired = current;
         }
         if (context.IncompleteHttpView && desired < current)
         {
@@ -99,7 +101,11 @@ internal static class ScalingDecisionCalculator
             metrics?.StabilizedTarget, desired, desired > current ? "ScaleUp" : desired < current ? "ScaleDown" : "Hold",
             desired == current ? "NotRequired" : "Pending", null, reasons, triggers, sources ?? [],
             ToMilliseconds(context.LastHttpTicks), ToMilliseconds(context.LastScheduleTicks ?? 0),
-            Math.Max(0, context.InactivityRemainingSeconds), context.DependenciesReady, context.DependencyDemand);
+            Math.Max(0, context.InactivityRemainingSeconds), context.DependenciesReady, context.DependencyDemand)
+        {
+            Minimum = function.ReplicasMin,
+            ActiveHttpGuard = activeHttpGuard
+        };
     }
 
     private static ScalingTriggerDiagnostic Observation(ScaleTrigger trigger, int index, int current, ScalerResult? result) =>

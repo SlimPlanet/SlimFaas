@@ -1,4 +1,5 @@
 import type { FunctionAdmission, NodeBatching, PodAdmission } from './lib/admission.ts';
+import type { ScalingSummary } from './lib/scalingSummary.ts';
 
 export interface PodRequests { CpuMillis: number; MemoryBytes: number; KnownPods: number; UnknownPods: number }
 interface PodObservation { Lifecycle?: string | null; Requests?: PodRequests | null }
@@ -91,6 +92,7 @@ export interface RetryConfig {
 
 export interface FunctionStatusDetailed {
   Admission?: FunctionAdmission;
+  Scaling?: ScalingSummary;
   Name: string;
   NumberReady: number;
   NumberRequested: number;
