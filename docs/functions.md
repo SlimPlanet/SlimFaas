@@ -276,11 +276,20 @@ flight. If the reported limits and queue depths hold, it can take all five
 additional requests. Pod C keeps its existing call and can take new ones
 once its queue falls to `ResumeAt` (1) or below.
 
-The metrics determine eligibility and capacity. For synchronous calls in
-`Local` and `Strict` modes, the gateway selects an eligible pod with the fewest
-active calls it tracks. In `Strict` mode it also reserves a slot against the
-shared pod and function limits. If every pod is full, synchronous calls can
-wait within the configured limits and queued deliveries stay queued.
+For synchronous calls in `Local` and `Strict`, each gateway looks for the
+eligible pod with the fewest active calls it tracks. It starts just after the
+last pod selected, skipping ineligible pods. With equal loads, A, B and C
+take turns. If B pauses, A and C alternate until B reopens.
+
+An earlier candidate also ties the first least-busy pod when both use exactly
+the same fraction of their effective limits. At 1/2 and 2/4 the pods now take
+turns, where counting calls alone used to favor 1/2. At 1/2 and 2/8 the pod
+with one call still wins. The effective limit is the smaller of the configured
+cap and the reported capacity when enabled.
+
+In `Strict` mode each selection still requires a reservation against the shared
+pod and function limits. If every pod is full, synchronous calls can wait
+within the configured limits and queued deliveries stay queued.
 
 [Adaptive scraping](autoscaling.md#adaptive-scraping) lets the leader detect
 when capacity returns. With the defaults above, it checks a pod under pressure

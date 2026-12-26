@@ -9,9 +9,19 @@ using SlimFaas.Workers;
 
 namespace SlimFaas;
 
+internal enum ScrapeReason { Unknown, Idle, Executing, Waiting, Metrics, Busy }
+
 internal sealed record PodSample(string Function, string Incarnation, long Term, long Sequence,
     long TimestampMs, int IntervalMs, int? Capacity, bool? Eligible, bool Pressure, string Policy = "", string? MetricsUrl = null)
 {
+    // Fixed-size hints travel with the existing sample. Resolve thresholds against
+    // the local policy instead of copying queries or per-rule arrays to the wire.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ScrapeReason Reason { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int BlockingRule { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Observed { get; init; }
     internal long ExpiresMs => TimestampMs + 2L * IntervalMs;
 }
 
@@ -66,6 +76,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
     private readonly ConcurrentDictionary<(string Function, string Pod), PodSample> _samples = new();
     internal Func<SlimDataPayload>? ReadQueues { get; set; }
     internal Func<long>? ReadTerm { get; set; }
+    internal Func<bool>? HasConsensus { get; set; }
     private long _sequence;
     internal TimeProvider Clock { get; } = timeProvider ?? TimeProvider.System;
     internal long Now => Clock.GetUtcNow().ToUnixTimeMilliseconds();
@@ -239,6 +250,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
                     _peers.TryRemove(new(node, peer));
         }
         var functions = snapshot.Functions.Select(f => f.Deployment).ToHashSet(StringComparer.Ordinal);
+        foreach (var function in snapshot.Functions)
+            if (_loads.TryGetValue(function.Deployment, out var current)) current.RetainDispatches(function.Pods);
         foreach (var pair in _loads)
             if (!functions.Contains(pair.Key) && pair.Value.Snapshot().Total == 0) _loads.TryRemove(pair);
     }
@@ -268,6 +281,8 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         Changed.Pulse();
         return true;
     }
+
+    internal PodSample? LastSample(string name, string uid) => _samples.GetValueOrDefault((name, uid));
 
     internal PodSample? Sample(string name, string uid) =>
         _samples.TryGetValue((name, uid), out var sample) && Now >= sample.TimestampMs && Now < sample.ExpiresMs
@@ -371,25 +386,77 @@ internal sealed class FunctionLoad
             // A wake-up can expose just one free slot to the entire local wait queue.
             if (waiting && _claiming >= available) return null;
             if (!f.EndpointReady || f.Pods.Count == 0 || _executing >= f.NumberParallelRequest) return null;
-            PodInformation? selected = null;
-            int least = int.MaxValue;
+            int offset = -1, selectedCount = int.MaxValue, selectedLimit = 0;
             for (int i = 0; i < f.Pods.Count; i++)
             {
-                int index = (i + _cursor) % f.Pods.Count;
-                var pod = f.Pods[index];
+                var pod = f.Pods[(_cursor + i) % f.Pods.Count];
                 if (!AdmissionState.Ready(pod)) continue;
                 int count = _active.GetValueOrDefault(AdmissionState.Identity(pod));
-                if (count >= least || count >= state.Limit(f, pod, false, out _) ||
-                    eligible is not null && !eligible(pod)) continue;
-                selected = pod;
-                least = count;
+                if (count >= selectedCount) continue;
+                int limit = state.Limit(f, pod, false, out _);
+                if (count >= limit || eligible is not null && !eligible(pod)) continue;
+                offset = i;
+                selectedCount = count;
+                selectedLimit = limit;
+                if (selectedCount == 0) break;
             }
-            if (selected is null) return null;
-            _cursor = (_cursor + 1) % f.Pods.Count;
-            _active[AdmissionState.Identity(selected)] = least + 1;
+            if (offset < 0) return null;
+
+            // Keep least-connections ordering for unequal loads. An earlier pod
+            // with more calls can tie the winner only at exactly the same utilization.
+            if (selectedCount > 0 && selectedLimit < f.NumberParallelRequestPerPod)
+            {
+                for (int i = 0; i < offset; i++)
+                {
+                    var pod = f.Pods[(_cursor + i) % f.Pods.Count];
+                    if (!AdmissionState.Ready(pod)) continue;
+                    int count = _active.GetValueOrDefault(AdmissionState.Identity(pod));
+                    if (count <= selectedCount) continue;
+                    int limit = state.Limit(f, pod, false, out _);
+                    if (count >= limit || (long)count * selectedLimit != (long)selectedCount * limit ||
+                        eligible is not null && !eligible(pod)) continue;
+                    offset = i;
+                    selectedCount = count;
+                    break;
+                }
+            }
+            int index = (_cursor + offset) % f.Pods.Count;
+            var selected = f.Pods[index];
+            _cursor = (index + 1) % f.Pods.Count;
+            _active[AdmissionState.Identity(selected)] = selectedCount + 1;
             _executing++;
             if (waiting) _claiming++;
             return selected;
+        }
+    }
+
+    private Dictionary<string, DispatchWindow>? _dispatches;
+
+    internal DispatchWindow DispatchesFor(string uid, TimeProvider clock)
+    {
+        lock (_gate)
+        {
+            _dispatches ??= new(StringComparer.Ordinal);
+            if (!_dispatches.TryGetValue(uid, out var window)) _dispatches.Add(uid, window = new(clock));
+            return window;
+        }
+    }
+
+    internal long RecentDispatches(string uid, long nowMs)
+    {
+        DispatchWindow? window;
+        lock (_gate) window = _dispatches?.GetValueOrDefault(uid);
+        return window?.Count(nowMs) ?? 0;
+    }
+
+    internal void RetainDispatches(IList<PodInformation> pods)
+    {
+        lock (_gate)
+        {
+            if (_dispatches is not { Count: > 0 }) return;
+            var live = pods.Select(AdmissionState.Identity).ToHashSet(StringComparer.Ordinal);
+            foreach (var uid in _dispatches.Keys)
+                if (!live.Contains(uid)) _dispatches.Remove(uid);
         }
     }
 
@@ -476,15 +543,25 @@ internal sealed class PodEvaluator
         int? capacity = reported is >= 0 and <= int.MaxValue && double.IsInteger(reported.Value)
             ? (int)reported.Value : null;
         bool valid = true, pressure = capacity == 0;
+        int blockingRule = 0;
+        double? observed = null;
         for (int i = 0; i < _queries.Length; i++)
         {
             var rule = _shared.Rules[i];
             if (Value(_queries[i]) is not { } value) { valid = false; continue; }
             if (value >= rule.StopAt) _blocked[i] = true;
             else if (value <= rule.ResumeAt) _blocked[i] = false;
+            if (_blocked[i] && blockingRule == 0)
+            {
+                blockingRule = i + 1;
+                observed = value;
+            }
             pressure |= _blocked[i] || value >= rule.StopAt - (rule.StopAt - rule.ResumeAt) * 0.2;
         }
         return new(function, uid, term, sequence, timestampMs, intervalMs, capacity,
-            valid ? !_blocked.Contains(true) : null, pressure, _shared.Version);
+            valid ? !_blocked.Contains(true) : null, pressure, _shared.Version)
+        {
+            BlockingRule = blockingRule, Observed = observed
+        };
     }
 }

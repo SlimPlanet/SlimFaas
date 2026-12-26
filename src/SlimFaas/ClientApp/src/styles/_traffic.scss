@@ -32,6 +32,7 @@
   &__bar { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; padding: .5rem 1rem; background: white; border-bottom: 1px solid var(--line); }
   &__title { margin: 0 .7rem 0 0; font-size: 1.1rem; letter-spacing: -.03em; }
   &__bar .button[aria-expanded=true], &__bar .button--primary { background: var(--soft); color: var(--color-primary); border-color: var(--color-primary); }
+  &__count { display: inline-block; min-width: 6ch; text-align: left; font-variant-numeric: tabular-nums; }
   &__requests { font-size: .8rem; font-variant-numeric: tabular-nums; }
   &__legend-item--starting::before { background: var(--warning); }
   &__legend-item--ready::before { background: var(--success); }
@@ -51,6 +52,10 @@
     &__title { flex: 1 0 100%; }
     &__bar .button { padding-inline: .55rem; min-height: 34px; }
     &__stats { display: none; }
+    &__requests { flex-basis: 100%; }
+  }
+  @media (max-width: 400px) {
+    &__bar .button { padding-inline: .33rem; font-size: .75rem; }
   }
 }
 .traffic-canvas {

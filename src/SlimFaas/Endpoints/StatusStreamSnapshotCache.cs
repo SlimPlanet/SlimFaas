@@ -34,6 +34,8 @@ public sealed class StatusStreamSnapshotCache : IStatusStreamSnapshotCache, IDis
     private readonly IJobQueue? _jobQueue;
     private readonly ILogger<StatusStreamSnapshotCache> _logger;
     private readonly StatusLeader? _leader;
+    private readonly SlimDataBatchMetrics? _batchMetrics;
+    private readonly AdmissionState? _admission;
     private readonly SlimFaas.DeadLetters.IDeadLetterService? _deadLetters;
 
     private readonly SemaphoreSlim _stateLock = new(1, 1);
@@ -70,7 +72,9 @@ public sealed class StatusStreamSnapshotCache : IStatusStreamSnapshotCache, IDis
         IScheduleJobService? scheduleJobService = null,
         StatusLeader? leader = null,
         IJobQueue? jobQueue = null,
-        SlimFaas.DeadLetters.IDeadLetterService? deadLetters = null)
+        SlimFaas.DeadLetters.IDeadLetterService? deadLetters = null,
+        SlimDataBatchMetrics? batchMetrics = null,
+        AdmissionState? admission = null)
     {
         _replicasService = replicasService;
         _functionStatusCache = functionStatusCache;
@@ -82,6 +86,8 @@ public sealed class StatusStreamSnapshotCache : IStatusStreamSnapshotCache, IDis
         _jobService = jobService;
         _scheduleJobService = scheduleJobService;
         _leader = leader;
+        _batchMetrics = batchMetrics;
+        _admission = admission;
         _jobQueue = jobQueue;
         _deadLetters = deadLetters;
     }
@@ -128,18 +134,36 @@ public sealed class StatusStreamSnapshotCache : IStatusStreamSnapshotCache, IDis
         var functions = _functionStatusCache.GetAllDetailed(_replicasService);
         var queues = await GetQueuesAsync(functions, ct).ConfigureAwait(false);
         var jobSnapshot = await GetJobsAsync(ct).ConfigureAwait(false);
-        var slimFaasInfo = _replicasService.Deployments.SlimFaas;
+        var inventory = _replicasService.Deployments;
+        var slimFaasInfo = inventory.SlimFaas;
         var leaderName = _leader?.FindLeader(slimFaasInfo.Pods);
-        var slimFaasNodes = slimFaasInfo.Pods
-            .Select(p => new SlimFaasNodeInfo(
-                p.Name,
+        var slimFaasNodes = slimFaasInfo.Pods.Select(p =>
+        {
+            bool local = string.Equals(p.Name, _activityTracker.NodeId, StringComparison.OrdinalIgnoreCase);
+            return new SlimFaasNodeInfo(p.Name,
                 p.Ready == true ? "Running" : (p.Started == true ? "Starting" : "Pending"),
-                leaderName is null ? "Unknown" : p.Name == leaderName ? "Leader" : "Follower", p.ObservedLifecycle, p.Requests))
-            .ToList();
+                leaderName is null ? "Unknown" : p.Name == leaderName ? "Leader" : "Follower",
+                p.ObservedLifecycle, p.Requests, local, local ? _batchMetrics?.Latest() : null);
+        }).ToList();
+
+        var projected = AdmissionDashboard.ForBrowser(functions, inventory, _admission);
+        if (_leader?.ScalingFor(leaderName, _activityTracker.LiveSessionStartedAt) is { Count: > 0 } summaries)
+        {
+            for (int i = 0; i < projected.Length; i++)
+            {
+                var function = projected[i];
+                // Peer decisions and local inventory arrive independently. A change can
+                // legitimately arrive on either side of the replica update.
+                if (function.PodType is nameof(PodType.Deployment) or nameof(PodType.StatefulSet) &&
+                    summaries.TryGetValue(function.Name, out var summary) && summary is not null &&
+                    (summary.Current == function.NumberRequested || summary.Target == function.NumberRequested))
+                    projected[i] = function with { Scaling = summary };
+            }
+        }
 
         var payload = new StatusStreamPayload(
             Requests: TotalRequests(functions, slimFaasInfo.Pods, jobSnapshot.Jobs, jobSnapshot.Available),
-            Functions: functions.Select(StatusStreamPrivacy.ForBrowser).ToArray(),
+            Functions: projected,
             Queues: queues,
             Jobs: jobSnapshot.Jobs,
             RecentActivity: includeRecentActivity

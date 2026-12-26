@@ -1,11 +1,15 @@
 using System.Net;
 using System.Text.Json;
+using DotNext.Net.Cluster.Consensus.Raft;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
 using SlimFaas.Endpoints;
 using SlimFaas.Kubernetes;
 using SlimFaas.Options;
+using SlimFaas.Scaling;
+using SlimFaas.Tests.Scaling;
 using SlimFaas.Workers;
 
 namespace SlimFaas.Tests.Workers;
@@ -24,7 +28,8 @@ public sealed class NetworkActivitySyncWorkerTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => handle(request);
     }
-    private static NetworkActivitySyncWorker Worker(NetworkActivityTracker tracker, HttpClient client, int peers = 1)
+    private static NetworkActivitySyncWorker Worker(NetworkActivityTracker tracker, HttpClient client, int peers = 1,
+        StatusLeader? leader = null)
     {
         var replicas = new Mock<IReplicasService>();
         var pods = Enumerable.Range(0, peers).Select(i => new PodInformation($"peer-{i}", true, true, $"10.0.0.{i + 1}", "slimfaas", [5000])).ToList();
@@ -32,7 +37,53 @@ public sealed class NetworkActivitySyncWorkerTests
         replicas.SetupGet(r => r.Deployments).Returns(new DeploymentsInformations([], new SlimFaasDeploymentInformation(peers + 1, pods), []));
         var factory = new Mock<IHttpClientFactory>(); factory.Setup(f => f.CreateClient("ActivitySync")).Returns(client);
         var ns = new Mock<INamespaceProvider>(); ns.SetupGet(n => n.CurrentNamespace).Returns("default");
-        return new(replicas.Object, tracker, factory.Object, Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions { BaseFunctionPodUrl = "http://{pod_ip}:{pod_port}" }), ns.Object, NullLogger<NetworkActivitySyncWorker>.Instance);
+        return new(replicas.Object, tracker, factory.Object, Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions { BaseFunctionPodUrl = "http://{pod_ip}:{pod_port}" }), ns.Object, NullLogger<NetworkActivitySyncWorker>.Instance, leader);
+    }
+
+    [Fact]
+    public async Task Only_the_leader_supplies_scaling_on_the_existing_poll_and_old_snapshots_expire()
+    {
+        var clock = new ScalingTestFixture.Clock();
+        var raft = new Mock<IRaftCluster>();
+        var member = new Mock<IRaftClusterMember>();
+        member.SetupGet(m => m.EndPoint).Returns(new UriEndPoint(new Uri("http://10.0.0.1:3262")));
+        raft.SetupGet(r => r.Leader).Returns(member.Object);
+        var options = new OptionsWrapper<SlimFaasOptions>(new() { BaseSlimDataUrl = "http://{pod_ip}:3262" });
+        var leader = new StatusLeader(raft.Object, options, Mock.Of<INamespaceProvider>(), clock: clock);
+        var tracker = new NetworkActivityTracker();
+        var (_, channel) = tracker.Subscribe();
+        var session = tracker.LiveSessionStartedAt;
+        var summary = new ScalingSummary("ScaleUp", 1, 3, "HttpDemand", 18, 8);
+        var calls = new System.Collections.Concurrent.ConcurrentBag<Uri>();
+        using var client = new HttpClient(new Handler(request =>
+        {
+            var uri = request.RequestUri!;
+            calls.Add(uri);
+            var response = Reply(1000, "peer");
+            if (uri.Query.Contains("scaling=true", StringComparison.Ordinal) && calls.Count <= 2)
+            {
+                var frame = new PeerActivityFrame([Event("fresh")], new() { ["worker"] = summary });
+                response.Content = new StringContent(JsonSerializer.Serialize(frame, StatusStreamSerializerContext.Default.PeerActivityFrame));
+            }
+            return Task.FromResult(response);
+        }));
+        using var worker = Worker(tracker, client, 2, leader);
+        await worker.ScrapeAllPeersAsync(default);
+        await worker.ScrapeAllPeersAsync(default);
+        Assert.Equal(4, calls.Count);
+        Assert.Equal("10.0.0.1", Assert.Single(calls, c => c.Query.Contains("scaling=true", StringComparison.Ordinal)).Host);
+        Assert.Equal("fresh", Assert.Single(tracker.GetRecent()).Id);
+        Assert.Equal(summary, leader.ScalingFor("peer-0", session)!["worker"]);
+        Assert.Null(leader.ScalingFor("peer-1", session));
+        Assert.Null(leader.ScalingFor(null, session));
+        Assert.Null(leader.ScalingFor("peer-0", session + 1));
+        clock.Now = clock.Now.AddSeconds(4);
+        Assert.Null(leader.ScalingFor("peer-0", session));
+        // A rolling downgrade can return an ordinary array for the opted-in request.
+        await worker.ScrapeAllPeersAsync(default);
+        Assert.Equal(6, calls.Count);
+        Assert.Null(leader.ScalingFor("peer-0", session));
+        tracker.Unsubscribe(channel);
     }
 
     [Fact]

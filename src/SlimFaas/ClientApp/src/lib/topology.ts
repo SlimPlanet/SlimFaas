@@ -1,3 +1,6 @@
+import { appendReplicaGroups, placeReplicas, type ReplicaGrid } from './replicaLayout.ts';
+import type { FunctionAdmission, PodAdmission, NodeBatching } from './admission.ts';
+import { scalingLabel } from './scalingSummary.ts';
 import { lifecycle, nextSchedule, requestLabel, workloadRequests } from './podObservation.ts';
 import { formatBytes, functionState } from './live.ts';
 import type { DataSummary, FunctionStatusDetailed, JobConfigurationStatus, NetworkActivityEvent, QueueInfo, SlimFaasNodeInfo } from '../types.ts';
@@ -7,11 +10,17 @@ import type { StreamSummary } from './streams.ts';
 export interface MapNode {
   id: string; label: string; kind: 'function' | 'job' | 'slimfaas' | 'queue' | 'external' | 'stream' | 'sets' | 'files';
   lifecycle?: ReturnType<typeof lifecycle>; requestLabel?: string; scheduleLabel?: string;
-  role?: SlimFaasNodeInfo['Role'];
+  role?: SlimFaasNodeInfo['Role']; isLocal?: boolean; batching?: NodeBatching;
+  admission?: PodAdmission; functionAdmission?: FunctionAdmission;
+  scaling?: ReturnType<typeof scalingLabel>;
   state?: ReturnType<typeof functionState>; parent: string | null; x: number; y: number; status: string; detail: string;
+  slot?: number; tile?: string;
   queueLength?: number; deadLetterCount?: number;
 }
-export interface MapGroup extends MapNode { width: number; height: number; children: MapNode[] }
+export interface MapGroup extends MapNode {
+  width: number; height: number; children: MapNode[];
+  grid?: ReplicaGrid; continuationOf?: string; extraReplicas?: number;
+}
 export interface Topology {
   groups: MapGroup[]; nodes: MapNode[]; byId: Map<string, MapNode>;
   actors: Map<string, string>; pods: Map<string, string>; sourcePods: Map<string, string>;
@@ -61,7 +70,8 @@ export function observedQueues(queues: QueueInfo[], events: NetworkActivityEvent
     .sort((a, b) => a.localeCompare(b));
 }
 
-export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConfigurationStatus[], queues: QueueInfo[], slimNodes: SlimFaasNodeInfo[], observed: ObservedFunction[] = [], unknownQueues: string[] = [], deadLetters: DeadLetterSummary[] = [], streams: StreamSummary[] = [], dataSummary: DataSummary | null = null): Topology {
+export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConfigurationStatus[], queues: QueueInfo[], slimNodes: SlimFaasNodeInfo[], observed: ObservedFunction[] = [], unknownQueues: string[] = [], deadLetters: DeadLetterSummary[] = [], streams: StreamSummary[] = [], dataSummary: DataSummary | null = null, previous?: Topology): Topology {
+  const extra: MapGroup[] = [];
   const groups: MapGroup[] = [];
   const actors = new Map<string, string>(), pods = new Map<string, string>(), sourcePods = new Map<string, string>();
   const create = (kind: MapNode['kind'], label: string, status: string, children: Omit<MapNode, 'x' | 'y' | 'parent' | 'kind'>[], detail = '') => {
@@ -85,7 +95,7 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
   }
   create('external', 'external', 'People and external systems', [], 'External callers');
   create('slimfaas', 'slimfaas', `${slimNodes.length} nodes · ${slimNodes.find(n => n.Role === 'Leader')?.Name ?? 'Unknown'} leader`, slimNodes.map(n => ({
-    id: nodeId('node', n.Name), label: n.Name, lifecycle: lifecycle(n.Status, n.Lifecycle), requestLabel: requestLabel(n.Requests), status: `${n.Lifecycle ?? n.Status} · ${n.Role ?? 'Unknown'}`, detail: 'SlimFaas node', role: n.Role,
+    id: nodeId('node', n.Name), label: n.Name, lifecycle: lifecycle(n.Status, n.Lifecycle), requestLabel: requestLabel(n.Requests), status: `${n.Lifecycle ?? n.Status} · ${n.Role ?? 'Unknown'}`, detail: n.IsLocal ? 'Serving this dashboard' : 'SlimFaas node', role: n.Role, isLocal: n.IsLocal, batching: n.Batching,
   })));
   for (const fn of [...functions].sort((a, b) => a.Name.localeCompare(b.Name))) {
     const fnPods = [...(fn.Pods ?? [])].sort((a, b) => a.Name.localeCompare(b.Name));
@@ -96,10 +106,14 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
       if (p.Identity) sourcePods.set(p.Identity, id);
       const state = lifecycle(p.Status, p.Lifecycle ?? (p.Ready ? 'Ready' : undefined));
       return { id, label: p.Name, lifecycle: state, status: state === p.Status ? state : state + ' · ' + p.Status,
+        ...(p.Admission && { admission: p.Admission, functionAdmission: fn.Admission }),
         requestLabel: fn.PodType === 'WebSocket' ? undefined : requestLabel(p.Requests), detail: p.Identity };
     }), fn.PodType);
     group.state = functionState(fn);
+    group.functionAdmission = fn.Admission;
+    if (fn.Scaling) group.scaling = scalingLabel(fn.Scaling);
     if (fn.PodType !== 'WebSocket') group.requestLabel = requestLabel(fn.Pods ? workloadRequests(fnPods) : null);
+    extra.push(...placeReplicas(group, previous, fn.Scale?.ReplicaMax ?? (fn.Admission ? 8 : 4)));
   }
   for (const fn of observed) {
     const group = create('function', fn.name, 'Observed traffic · inventory unknown', fn.replicas.map(identity => {
@@ -107,6 +121,7 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
       pods.set(`${fn.name}/${identity}`, id); sourcePods.set(identity, id);
       return { id, label: `Replica ${identity.slice(-8)}`, status: 'Observed traffic', detail: identity };
     }), 'Seen in activity; absent from this node’s current inventory');
+    extra.push(...placeReplicas(group, previous, 4));
     actors.set(fn.name, group.id);
   }
   const queueLengths = new Map<string, number | undefined>(queues.map(queue => [queue.Name, queue.Length]));
@@ -137,10 +152,14 @@ export function buildTopology(functions: FunctionStatusDetailed[], jobs: JobConf
       `Logical ${kind} store · unexpired public API entries` + (unknown ? ` · ${unknown} unknown file sizes` : ''));
   }
 
-  const { width, height } = layoutGroups(groups);
+  const bounds = layoutGroups(groups);
+  if (extra.length) appendReplicaGroups(groups, extra, previous, bounds);
   for (const group of groups) for (const child of group.children) { child.x += group.x; child.y += group.y; }
-  const nodes = groups.flatMap(g => [g, ...g.children]);
-  return { groups, nodes, byId: new Map(nodes.map(n => [n.id, n])), actors, pods, sourcePods, width, height };
+  // Continuations are visual only. Selection, routing and search still use one actor per function.
+  const nodes = groups.flatMap(g => g.continuationOf ? g.children : [g, ...g.children]);
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  for (const tile of extra) byId.set(tile.id, tile);
+  return { groups, nodes, byId, actors, pods, sourcePods, ...bounds };
 }
 
 /** Column counts from the hub outwards. Full pyramids hold 3 + 5 + … + (2k + 1) = k(k + 2). */

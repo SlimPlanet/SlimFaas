@@ -349,3 +349,276 @@ test('pyramids keep names at overview zoom and expose full names by pointer and 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: info.outputPath('pyramids-mobile.png') });
 });
+
+test('live scaling explains the target separately from readiness on the canvas and by keyboard', async ({ page }) => {
+  const data = frame();
+  const fn = data.Functions[0];
+  fn.NumberRequested = 3;
+  fn.Scaling = { Action: 'ScaleUp', Current: 1, Target: 3, Reason: 'HttpDemand', HttpDemand: 18, PerPod: 8 };
+  await viewer(page, data);
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('Actors').click();
+  const actor = button(fn.Name);
+  await expect(page.getByRole('row').filter({ has: actor })).toContainText('↑ Scale up · 1 → 3 · 18 requests · 8 per pod');
+  await actor.press('Enter');
+  const details = page.getByRole('dialog').getByRole('region', { name: 'Details', exact: true });
+  await expect(details).toContainText('↑ Scale up · 1 → 3 · 18 requests · 8 per pod');
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await page.setViewportSize({ width: 432, height: 840 });
+  await page.evaluate(() => window.__mapLabels.clear());
+  await button('Show replicas').click();
+  const labels = () => page.evaluate(() => [...window.__mapLabels]);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['↑ Scale up · 1 → 3', '18 requests · 8 per pod', '1 / 3 ready']));
+  fn.NumberReady = 3;
+  fn.Pods = makeFixtures(3, 0).functions[0].Pods;
+  fn.Scaling = { Action: 'Hold', Current: 3, Target: 3, Reason: 'Stabilization', WindowSeconds: 5, HttpDemand: 0 };
+  await state(page, data);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['Hold · 3 pods', '5 s stabilization window', '3 / 3 ready']));
+  fn.NumberRequested = 2;
+  fn.Scaling = { ...fn.Scaling, Action: 'ScaleDown', Target: 2 };
+  await state(page, data);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['↓ Scale down · 3 → 2', '0 requests · 5 s stabilization window', '3 / 2 ready']));
+  delete fn.Scaling;
+  fn.NumberReady = 2;
+  fn.Pods.pop();
+  await state(page, data);
+  await button(fn.Name + ' · Open details').click();
+  await expect(details).toContainText('2 / 2 ready');
+  await expect(details).not.toContainText('Scale down');
+});
+
+test('HTTP admission follows a pause, redistribution and recovery independently of node batching', async ({ page }, info) => {
+  const data = frame();
+  const fn = makeFixtures(3, 0).functions[0];
+  data.Functions = [fn];
+  data.LiveActivitySamplingRatio = 0.1;
+  fn.Name = 'inference';
+  fn.NumberParallelRequest = 24;
+  fn.Admission = { Mode: 'Strict', Waiting: 0, Remaining: 18, Dispatches: 60, WindowSeconds: 30 };
+  const requests = { CpuMillis: 250, MemoryBytes: 134217728, KnownPods: 1, UnknownPods: 0 };
+  fn.Pods.forEach((pod, i) => Object.assign(pod, { Name: 'inference-' + 'abc'[i], Lifecycle: 'Ready', Requests: requests,
+    Admission: { State: 'Available', InFlight: 2, Limit: 8, Configured: 10, Reported: 8, Usable: 6, Dispatches: 20,
+      Scrape: { Mode: 'Active', Reason: 'Executing', IntervalMs: 1000, AgeMs: 125 } } }));
+  const [a, b, c] = fn.Pods.map(p => p.Admission);
+  Object.assign(data.SlimFaasNodes[0], { IsLocal: true, Requests: requests, Batching: {
+    Mode: 'PartitionedByKey', PartitionCount: 4, RequestsPerSecond: 412.6, FastPathEnabled: true, FastPathActive: false,
+    DelayMs: 100, CoalesceMs: 3, QueueItems: 7, QueueBytes: 14336 } });
+  data.SlimFaasNodes[1].IsLocal = false;
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await viewer(page, data);
+  const dialog = page.getByRole('dialog');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const capture = async (name, bottom) => {
+    const box = await dialog.boundingBox(), last = await bottom.boundingBox();
+    await page.screenshot({ path: info.outputPath(name + '.png'), clip: { ...box, height: last.y + last.height + 16 } });
+  };
+  await button('Actors').click();
+  await button('inference').click();
+  const table = dialog.locator('.replica-table');
+  const counts = table.locator('.dispatch-count strong');
+  await expect(counts).toHaveText(['20', '20', '20']);
+  await expect(table.locator('.dispatch-count span')).toHaveText(['33.3%', '33.3%', '33.3%']);
+  await capture('balanced', table);
+  Object.assign(b, { State: 'Paused', InFlight: 1, Usable: 0, Dispatches: 0, Rule: { Index: 1, Value: 5, StopAt: 5, ResumeAt: 1 } });
+  for (const pod of [a, b, c]) pod.Scrape = { Mode: 'Pressure', Reason: 'Waiting', IntervalMs: 250, AgeMs: 85 };
+  a.Dispatches = c.Dispatches = 30;
+  Object.assign(fn.Admission, { Waiting: 1, Remaining: 12 });
+  await state(page, data);
+  await expect(counts).toHaveText(['30', '0', '30']);
+  await expect(table.locator('.dispatch-count span')).toHaveText(['50%', '0%', '50%']);
+  await expect(table.getByRole('row').filter({ hasText: 'inference-b' })).toContainText('Paused');
+  await capture('redistributed', table);
+  await dialog.getByRole('link', { name: 'inference-b' }).press('Enter');
+  const admission = dialog.getByRole('region', { name: 'HTTP admission' });
+  await expect(admission).toContainText('StopAt ≥ 5 · ResumeAt ≤ 1');
+  await expect(admission).toContainText('Waiting requests speed up scraping for every ready pod');
+  await expect(admission).toContainText('12 shared slots left');
+  await capture('paused', admission);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await admission.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await button('inference').click();
+  Object.assign(b, { State: 'Available', Rule: null, InFlight: 2, Usable: 6 });
+  for (const pod of [a, b, c]) {
+    pod.Dispatches = 24;
+    pod.Scrape = { Mode: 'Active', Reason: 'Executing', IntervalMs: 1000, AgeMs: 110 };
+  }
+  Object.assign(fn.Admission, { Dispatches: 72, Waiting: 0, Remaining: 18 });
+  await state(page, data);
+  await expect(counts).toHaveText(['24', '24', '24']);
+  await expect(table.getByText('Available')).toHaveCount(3);
+  await capture('recovered', table);
+  Object.assign(a, { State: 'NearCapacity', InFlight: 7, Usable: 1 });
+  Object.assign(b, { State: 'Full', InFlight: 8, Usable: 0 });
+  Object.assign(c, { State: 'Stale', Reported: null, Limit: null, Usable: 0, Scrape: { ...c.Scrape, AgeMs: 3000 } });
+  fn.Admission.Remaining = 1;
+  await state(page, data);
+  await expect(table.locator('.capacity strong')).toHaveText(['Near capacity', 'Full', 'Stale sample']);
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await button('Show replicas').click();
+  for (let i = 0; i < 2; i++) await button('Zoom in').click();
+  await expect.poll(() => page.evaluate(() => [...window.__mapLabels])).toEqual(expect.arrayContaining([
+    'Near capacity', '7/8', 'Full', '8/8', 'Stale sample', '2/?',
+  ]));
+  const group = buildTopology([fn], [], [], data.SlimFaasNodes).byId.get('function:inference');
+  const clip = await page.locator('canvas').evaluate((canvas, { x, y, width, height }) => {
+    const view = canvas.getBoundingClientRect(), { k, x: left, y: top } = canvas.__zoom;
+    return { x: view.left + left + x * k - 8, y: view.top + top + y * k - 8, width: width * k + 16, height: height * k + 16 };
+  }, group);
+  await page.screenshot({ path: info.outputPath('capacity-map.png'), clip });
+  await button('Actors').click();
+  await button('slimfaas-0').click();
+  const batching = dialog.getByRole('region', { name: 'SlimData batching' });
+  await expect(batching).toContainText('412.6');
+  await expect(batching).toContainText('7 · 14.0 KiB');
+  await expect(admission).toHaveCount(0);
+  await capture('batching', batching);
+  await page.keyboard.press('Escape');
+  await button('slimfaas-1').click();
+  await expect(batching).toContainText('Only the node serving this dashboard');
+  await expect(batching).not.toContainText('412.6');
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await page.getByRole('button', { name: 'Views' }).click();
+  await page.getByRole('link', { name: 'Overview' }).click();
+  await expect(page.getByRole('row').filter({ hasText: 'inference' })).toContainText('1 shared slot left');
+  await button('inference').click();
+  await expect(table.locator('.capacity strong')).toHaveText(['Near capacity', 'Full', 'Stale sample']);
+  Object.assign(a, { State: 'NotReady', Usable: 0 });
+  Object.assign(b, { State: 'Draining' });
+  Object.assign(c, { State: 'Missing', Scrape: null });
+  fn.Admission.Remaining = 0;
+  await state(page, data);
+  await expect(table.locator('.capacity strong')).toHaveText(['Not ready', 'Draining', 'No sample']);
+  await dialog.getByRole('searchbox').fill('draining');
+  await expect(counts).toHaveText(['24']);
+  await expect(table.locator('.dispatch-count span')).toHaveText(['33.3%']);
+  expect(errors).toEqual([]);
+});
+
+for (const width of [360, 390, 1280]) {
+  test(`live scaling keeps surviving circles and readable 100-slot counters at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    // Record actual screen coordinates (including the toolbar and camera) per paint.
+    await page.addInitScript(() => {
+      const proto = CanvasRenderingContext2D.prototype;
+      const { fillRect, arc, fillText } = proto;
+      let circle, counter;
+      const point = (ctx, x, y) => {
+        const pos = ctx.getTransform().transformPoint({ x, y });
+        const rect = ctx.canvas.getBoundingClientRect();
+        return [rect.left + pos.x / devicePixelRatio, rect.top + pos.y / devicePixelRatio];
+      };
+      proto.fillRect = function(...args) {
+        if (this.canvas.classList.contains('traffic-canvas__surface')) window.__paintedPods = {};
+        return fillRect.apply(this, args);
+      };
+      proto.arc = function(x, y, radius, ...args) {
+        if (radius === 7) { circle = point(this, x, y); counter = undefined; }
+        return arc.call(this, x, y, radius, ...args);
+      };
+      proto.fillText = function(text, x, y, maxWidth) {
+        if (this.canvas.classList.contains('traffic-canvas__surface')) {
+          if (/^\d+\/\d+$/.test(text)) counter = { text, fits: this.measureText(text).width <= maxWidth };
+          if (/^worker-/.test(text)) window.__paintedPods[text] = { circle, counter, name: point(this, x, y) };
+        }
+        return fillText.apply(this, arguments);
+      };
+    });
+    const data = frame();
+    const fn = data.Functions[0];
+    const sample = makeFixtures(10, 0).functions[0].Pods;
+    fn.Name = 'worker';
+    const load = (letters, count, limit = 100) => {
+      fn.NumberReady = fn.NumberRequested = letters.length;
+      fn.Admission = { Mode: 'Strict', Waiting: 0, Remaining: (limit - count) * letters.length,
+        Dispatches: count * letters.length, WindowSeconds: 30 };
+      fn.Pods = [...letters].map((letter, i) => ({ ...sample[i], Name: 'worker-' + letter,
+        Admission: { State: count === limit ? 'Full' : count >= 0.8 * limit ? 'NearCapacity' : 'Available',
+          InFlight: count, Limit: limit, Configured: limit, Usable: limit - count, Dispatches: count } }));
+    };
+    load('b', 0);
+    await viewer(page, data);
+    const button = name => page.getByRole('button', { name, exact: true });
+    await button('Actors').click();
+    await button('worker').click();
+    await page.keyboard.press('Escape');
+    await button('Close list').click();
+    await button('Show replicas').click();
+    const read = () => page.evaluate(() => window.__paintedPods);
+    const check = async (letters, count, limit = 100) => {
+      load(letters, count, limit);
+      await state(page, data);
+      await expect.poll(async () => Object.entries(await read()).map(([key, { counter }]) =>
+        [key, counter?.text, counter?.fits]).sort()).toEqual([...letters].sort().map(l => ['worker-' + l, count + '/' + limit, true]));
+      return read();
+    };
+    const position = pod => [pod.circle, pod.name];
+    const first = await check('b', 0);
+    const three = await check('dbc', 79);
+    expect(position(three['worker-b'])).toEqual(position(first['worker-b']));
+    for (const [letters, count] of [['bd', 80], ['adb', 99], ['dbafe', 100]]) {
+      const pods = await check(letters, count);
+      for (const name of ['worker-b', 'worker-d']) expect(position(pods[name])).toEqual(position(three[name]));
+      if (letters === 'adb') expect(pods['worker-a'].circle).toEqual(three['worker-c'].circle);
+    }
+    const last = await check('d', 8, 8);
+    expect(position(last['worker-d'])).toEqual(position(three['worker-d']));
+    await page.mouse.click(...three['worker-d'].circle);
+    await expect(page.getByRole('dialog').getByRole('heading', { level: 2 })).toHaveText('worker-d');
+  });
+}
+
+test('live scaling keeps overflow replicas reachable without refitting on each snapshot', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const data = frame();
+  const fn = data.Functions[0];
+  const pods = makeFixtures(12, 0).functions[0].Pods.map((pod, i) => ({ ...pod, Name: 'part-' + String(i).padStart(2, '0'),
+    Admission: { State: 'Full', InFlight: 100, Limit: 100, Configured: 100, Usable: 0, Dispatches: 100 } }));
+  fn.Admission = { Mode: 'Strict', Waiting: 0, Remaining: 0, Dispatches: 100, WindowSeconds: 30 };
+  fn.Pods = pods.slice(0, 1);
+  await viewer(page, data);
+  // Reproduce the space left when the mobile toolbars wrap, regardless of
+  // the browser's system fonts. The overflow block fits at about 1.21×.
+  await page.addStyleTag({ content: '.traffic-canvas { max-height: 572px }' });
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('Actors').click();
+  await button(fn.Name).click();
+  await page.keyboard.press('Escape');
+  await button('Close list').click();
+  await button('Show replicas').click();
+  const camera = () => page.locator('canvas').evaluate(canvas => ({ ...canvas.__zoom }));
+  const before = await camera();
+  fn.Pods = pods;
+  fn.NumberReady = fn.NumberRequested = 12;
+  fn.Admission.Dispatches = 1200;
+  await state(page, data);
+  await expect(button('Cycle replicas')).toBeVisible();
+  expect(await camera()).toEqual(before);
+  await page.evaluate(() => window.__mapLabels.clear());
+  await button('Cycle replicas').click();
+  const labels = () => page.evaluate(() => [...window.__mapLabels]);
+  await expect.poll(labels).toEqual(expect.arrayContaining(['MORE REPLICAS', 'part-08', 'part-09', 'part-10', 'part-11', '100/100']));
+  const block = await camera();
+  fn.Pods = pods.slice(-1);
+  fn.NumberReady = fn.NumberRequested = 1;
+  fn.Admission.Dispatches = 100;
+  await page.evaluate(() => window.__mapLabels.clear());
+  await state(page, data);
+  await expect.poll(labels).toContain('1 / 1 ready');
+  expect(await camera()).toEqual(block);
+  await button('Fit map').click();
+  await page.evaluate(() => window.__mapLabels.clear());
+  await button('Cycle replicas').click();
+  await expect.poll(labels).toContain('part-11');
+  await button('Actors').click();
+  await expect(button(fn.Name)).toHaveCount(1);
+  await expect(button('part-00')).toHaveCount(0);
+  await button('part-11').click();
+  await expect(page.getByRole('dialog').getByRole('heading', { level: 2 })).toHaveText('part-11');
+});

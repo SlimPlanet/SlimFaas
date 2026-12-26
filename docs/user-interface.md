@@ -63,6 +63,92 @@ Overview lists functions detected from deployments, statefulsets, daemonsets and
 
 Replica and execution lists support search and pagination instead of expanding every instance into the main page. The side panel supports Escape to close and returns keyboard focus to its trigger.
 
+### Why the replica count changed
+
+Zoom in on a Deployment or StatefulSet in **Live Stream**. Under the function
+name, the first line shows the leader's decision. The next line gives its
+reason. The separate **ready** badge counts ready pods against the number
+requested from the orchestrator.
+
+| What the card shows | How to read it |
+| --- | --- |
+| **↑ Scale up · 1 → 3** · 18 requests · 8 per pod | The controller accepted a target of three pods. Eight running calls and ten waiting calls need more capacity. With **1 / 3 ready**, two pods still need to start. |
+| **Hold · 3 pods** · 5 s stabilization window | The controller keeps the higher recent recommendation. Five seconds is the configured window. The time until a reduction depends on subsequent samples. |
+| **↓ Scale down · 3 → 2** · 0 requests · 5 s stabilization window | The controller accepted two pods after applying stabilization. The ready badge can stay green through a reduction. |
+| **Stable · 1 pod** · Minimum reached | The function has reached its configured minimum. |
+
+These numbers illustrate one configuration. The HTTP line uses demand and the
+per-pod threshold at decision time. Live capacity and the queue on the serving
+gateway can change before the next decision. The orange capacity warning alone
+does not trigger scaling.
+
+**Scale pending** and **Scale failed** distinguish an attempted change from an
+accepted target. A recent accepted change stays visible briefly while the new
+target settles. A newer decision takes precedence. If the leader has no fresh
+summary, the map omits these lines. Select the function and open **Scale →
+Diagnostics** for the full signal values, policy limits and decision history.
+
+### Following a replica through scaling
+
+Use **Actors** to select a function, close the details and choose **Show replicas**.
+While you stay on the map, each surviving pod keeps its place. If the middle
+pod disappears, the gap stays open until a new pod takes it. A large burst can
+add blocks to the right of the map. **Cycle replicas** visits occupied blocks
+of the selected function. **Fit map** shows the whole map again.
+
+At replica zoom, the circle color shows lifecycle and its symbol shows
+admission. Read the bar and the count together. With a limit of 100, a healthy
+pod can still accept calls at **79/100** (green) and **80/100** (amber).
+At **100/100** (red), all slots are occupied. The ratio has its own line
+so a change in the number of digits leaves the pod name in place. In a dense
+grid, the count is above the circle. Zoom in further to see the status text.
+
+### Why a ready pod can stop receiving requests
+
+For [per-pod synchronous admission](functions.md#per-pod-admission), select the
+function on the map or in **Overview**. The replica table compares HTTP capacity
+with recent traffic. Select a pod name to open its rules and scrape details.
+The lifecycle circle still shows Kubernetes readiness. At pod zoom the bar shows
+in-flight requests divided by the effective limit. Its label explains whether
+the gateway can dispatch another request.
+
+| HTTP state | What to check |
+| --- | --- |
+| Available or Near capacity | Both can receive work. Amber starts at 80% utilization and only affects the display. |
+| Full or Function full | A pod or the function has exhausted its slots. Check the reported capacity and configured cap. |
+| Paused | A rule stopped admission even if the bar shows spare capacity. Check the first blocking rule by position, its current value and its stop and resume thresholds. |
+| Stale sample or No sample | The gateway needs fresh, valid metrics. An unknown limit is shown as `?`. |
+| Not ready, Draining or Budget pending | Check readiness, rollout progress or the shared reservation state. |
+
+**In flight** uses local counts in `Local` and committed occupancy in `Strict`.
+**Usable** accounts for blockers and remaining function capacity. Several pods
+can compete for the same final slot. Read the function total instead of adding
+their individual values. Waiting requests are local to the gateway serving the
+dashboard.
+
+**Sent · share** counts synchronous dispatch attempts from this gateway to the
+current replicas over 30 one-second buckets, including the current second.
+Shares use all listed replicas, even when searching or paging. A dash means no
+dispatches in the window. Counts are independent of activity sampling and reset
+on gateway restart or pod replacement. Connecting to another gateway changes
+the observation point.
+
+**Adaptive scraping** shows the last sample's age at snapshot time, interval and
+reason. Idle means no demand. Active follows ongoing work. Pressure can mean
+a waiting request anywhere in the function, a previous sample under pressure
+or local work reaching reported capacity. A waiting request speeds up collection
+on every ready pod.
+
+Select the **SlimFaas node** marked **Serving this dashboard** to inspect
+[adaptive batching](slimdata-batch-modes.md#metrics). Local mutation rate, fast
+path, delay, coalescing window and aggregate queue depth describe SlimData writes.
+Peer nodes do not report those values through the current gateway.
+
+The optional `Admission` fields on functions and pods and `Batching` on the local
+node reuse the existing status snapshots. Reading them adds no worker scrape
+or peer request. Service routing, WebSockets and older snapshots can omit these
+fields. A missing observation never implies an idle worker.
+
 ---
 
 ## 3. Wake-Up Actions
@@ -276,6 +362,11 @@ GET /internal/activity-events?since=<unix-ms>
 ```
 
 This endpoint is intended for peer SlimFaas nodes inside the namespace.
+While Live Stream is open, a follower can add `scaling=true` to an existing
+poll of the leader. A SlimFaas peer receives an object containing `Events`
+and compact `Scaling` summaries keyed by function. Older leaders return the
+usual event array. The map uses the shared status stream for all functions.
+Only opening the scaling panel starts the dedicated diagnostics stream.
 
 ### Queue deliveries and the leader
 

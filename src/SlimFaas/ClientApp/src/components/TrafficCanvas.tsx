@@ -4,6 +4,7 @@ import type { NetworkActivityEvent } from '../types.ts';
 import { selectedEvent, type MapNode, type MapGroup, type Topology } from '../lib/topology.ts';
 
 import { TrafficPlayback, displayPath, markerProgress, type Speed } from '../lib/traffic.ts';
+import { capacityLabel, capacityStates, dispatchShare, occupancy, remainingSlots } from '../lib/admission';
 import { lifecycleColor } from '../lib/podObservation';
 import { compactLabel } from '../lib/dashboard';
 import { CLEARANCE, pointAlong, TrafficRoutes, type RoutePoint } from '../lib/trafficRoutes.ts';
@@ -43,7 +44,8 @@ function drawName(context: CanvasRenderingContext2D, group: MapGroup, box: Retur
 
 export default function TrafficCanvas(props: Props) {
   const [wakeButtons, setWakeButtons] = useState<{ name: string; x: number; y: number }[]>([]);
-  const [hover, setHover] = useState('');
+  const [hoverId, setHoverId] = useState('');
+  const hovered = props.topology.byId.get(hoverId);
   const [activityStatus, setActivityStatus] = useState('Waiting for live activity');
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const camera = useRef<Camera | null>(null);
@@ -83,13 +85,18 @@ export default function TrafficCanvas(props: Props) {
     };
     const instanceColors = { starting: colors.queue, ready: colors.success, finishing: colors.job,
       crash: colors.danger, succeeded: css.getPropertyValue('--completed').trim(), unknown: colors.external };
+    const capacityColors = { success: colors.success, warning: colors.queue, danger: colors.danger, muted: colors.external };
+    const scalingColors = { ScaleUp: colors.function, ScaleDown: colors.job, Hold: colors.queue,
+      Stable: colors.success, Pending: colors.queue, Failed: colors.danger };
     const messageColor = (kind: string) => kind === 'data' ? colors.sets : kind === 'publication' ? colors.job : kind === 'queue' ? colors.queue : kind === 'reply' ? colors.external : colors.function;
     const stateColor = (state?: string) => state === 'Sleeping' ? colors.external : state === 'Starting' || state === 'Scaling' ? colors.queue : state === 'Error' ? colors.danger : colors.success;
     const zoom = d3.zoom<HTMLCanvasElement, unknown>().scaleExtent([0.001, 12])
-      .on('zoom', event => { transform = event.transform; setHover(''); dirty.current = true; });
+      .on('zoom', event => { transform = event.transform; setHoverId(''); dirty.current = true; });
     selection.call(zoom).on('dblclick.zoom', null);
     const setTransform = (x: number, y: number, k: number) => selection.call(zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
+    let focusedBlock: string | undefined;
     const fit = () => {
+      focusedBlock = undefined;
       const model = current.current.topology;
       // Leave space for the bottom controls even when the last column fills the viewport.
       const k = Math.max(0.001, Math.min((width - 64) / model.width, (height - 112) / model.height, 1));
@@ -100,10 +107,17 @@ export default function TrafficCanvas(props: Props) {
       focus: id => {
         const n = current.current.topology.byId.get(id);
         if (!n) return;
-        const group = n as MapGroup;
-        const k = n.parent ? 2 : Math.min((width - 100) / group.width, (height - 100) / group.height, 1.5);
-        const x = n.x + (n.parent ? 0 : group.width / 2), y = n.y + (n.parent ? 0 : group.height / 2);
-        setTransform(width / 2 - x * k, height / 2 - y * k, k);
+        if (n.parent) { setTransform(width / 2 - n.x * 2, height / 2 - n.y * 2, 2); return; }
+        // Cycle through occupied blocks on explicit focus. Fitting every block at
+        // once can hide all the circles below the detail zoom on a phone.
+        const blocks = current.current.topology.groups.filter(g =>
+          (g.id === id || g.continuationOf === id) && g.children.length > 0);
+        const index = blocks.findIndex(g => g.id === focusedBlock);
+        const group = blocks.length ? blocks[(index + 1) % blocks.length] : n as MapGroup;
+        focusedBlock = group.id;
+        const margin = group.kind === 'function' && width < 500 ? 8 : 100;
+        const k = Math.max(.001, Math.min((width - margin) / group.width, (height - 100) / group.height, 1.5));
+        setTransform(width / 2 - (group.x + group.width / 2) * k, height / 2 - (group.y + group.height / 2) * k, k);
       },
     };
     const resize = new ResizeObserver(() => {
@@ -119,10 +133,12 @@ export default function TrafficCanvas(props: Props) {
       const bounds = canvas.getBoundingClientRect();
       const [x, y] = transform.invert([event.clientX - bounds.left, event.clientY - bounds.top]);
       const node = transform.k >= DETAIL_ZOOM ? index.find(x, y, Math.max(8, 14 / transform.k)) : undefined;
-      return node ?? current.current.topology.groups.find(group => {
+      if (node) return node;
+      const card = current.current.topology.groups.find(group => {
         const box = boxBounds(group, transform.k);
         return x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height;
       });
+      return card?.continuationOf ? current.current.topology.byId.get(card.continuationOf) : card;
     };
     const click = (event: MouseEvent) => {
       if (event.defaultPrevented) return;
@@ -132,11 +148,8 @@ export default function TrafficCanvas(props: Props) {
       current.current.onSelect(node.id);
     };
     canvas.addEventListener('click', click);
-    const hoverNode = (event: MouseEvent) => {
-      const node = hit(event);
-      setHover(node ? [node.label, node.status, node.requestLabel && 'Requests · ' + node.requestLabel].filter(Boolean).join(' · ') : '');
-    };
-    const clearHover = () => setHover('');
+    const hoverNode = (event: MouseEvent) => setHoverId(hit(event)?.id ?? '');
+    const clearHover = () => setHoverId('');
     canvas.addEventListener('mousemove', hoverNode);
     canvas.addEventListener('mouseleave', clearHover);
     const keydown = (event: KeyboardEvent) => {
@@ -156,9 +169,9 @@ export default function TrafficCanvas(props: Props) {
       const model = current.current.topology;
       let n = model.byId.get(id);
       if (!n) return null;
-      if (n.parent && transform.k < DETAIL_ZOOM) n = model.byId.get(n.parent)!;
+      if (n.parent && transform.k < DETAIL_ZOOM) n = model.byId.get(n.tile ?? n.parent)!;
       const group = n as MapGroup;
-      return { owner: n.parent ?? n.id, x: n.x + (n.parent ? 0 : group.width / 2), y: n.y + (n.parent ? 0 : group.height / 2) };
+      return { owner: n.tile ?? n.parent ?? n.id, x: n.x + (n.parent ? 0 : group.width / 2), y: n.y + (n.parent ? 0 : group.height / 2) };
     };
     let wakeLayout: { model: Topology; transform: typeof transform; names: ReadonlySet<string>; width: number; height: number } | null = null;
     const draw = (now: number) => {
@@ -180,7 +193,7 @@ export default function TrafficCanvas(props: Props) {
         wakeLayout = { model, transform, names: current.current.wakeable, width, height };
         const buttons = [];
         for (const group of model.groups) {
-          if (group.kind !== 'function' || !current.current.wakeable.has(group.label) ||
+          if (group.kind !== 'function' || group.continuationOf || !current.current.wakeable.has(group.label) ||
               group.width * transform.k < 165 || group.height * transform.k < 82) continue;
           const [x, y] = transform.apply([group.x + group.width, group.y]);
           if (x > 65 && x <= width && y >= 0 && y < height - 32) buttons.push({ name: group.label, x: x - 68, y: y + 4 });
@@ -245,12 +258,14 @@ export default function TrafficCanvas(props: Props) {
 
       for (const group of model.groups) {
         if (!visible(group.x, group.y, group.width, group.height)) continue;
+        const actorId = group.continuationOf ?? group.id;
         const compact = ['queue', 'stream', 'sets', 'files'].includes(group.kind);
         const box = boxBounds(group, k);
         const { x: boxX, y: boxY, width: boxWidth, height: boxHeight } = box;
-        context.fillStyle = group.state === 'Sleeping' ? colors.soft : '#fff'; context.strokeStyle = selected === group.id ? colors[group.kind] : colors.line;
-        context.lineWidth = Math.min(10, (selected === group.id ? 2 : 1) / k);
+        context.fillStyle = group.state === 'Sleeping' ? colors.soft : '#fff'; context.strokeStyle = selected === actorId ? colors[group.kind] : colors.line;
+        context.lineWidth = Math.min(10, (selected === actorId ? 2 : 1) / k);
         context.beginPath(); context.roundRect(boxX, boxY, boxWidth, boxHeight, Math.min(16 / k, 24)); context.fill(); context.stroke();
+        const admission = group.functionAdmission;
         const header = boxWidth * k > (compact ? 80 : 100) && boxHeight * k > 45;
         context.fillStyle = header ? colors.ink : colors[group.kind];
         drawName(context, group, box, k, header, compact);
@@ -260,11 +275,34 @@ export default function TrafficCanvas(props: Props) {
           if (symbol) drawSymbol(context, symbol, boxX + 10 / k, boxY + 4 / k, (compact ? 14 : 18) / k);
           context.fillStyle = colors[group.kind]; context.font = `600 ${11 / k}px system-ui`;
           const inset = (symbol ? 35 : 12) / k;
-          context.fillText(group.kind.toUpperCase(), boxX + inset, boxY + (compact ? 14 : 19) / k, boxWidth - inset - 6 / k);
-          const annotation = group.scheduleLabel ?? (k >= 1.35 && group.requestLabel ? 'Requests · ' + group.requestLabel : undefined);
+          const kindLabel = group.continuationOf ? 'MORE REPLICAS' : group.extraReplicas
+            ? `FUNCTION · +${group.extraReplicas} ON MAP` : group.kind.toUpperCase();
+          context.fillText(kindLabel, boxX + inset, boxY + (compact ? 14 : 19) / k, boxWidth - inset - 6 / k);
+          // Keep the first replica row fixed. Reveal the reason only when both lines fit above it.
+          const scaling = group.scaling;
+          if (scaling && k >= 0.62) {
+            context.font = `700 ${13 / k}px system-ui`;
+            context.fillStyle = scalingColors[scaling.action];
+            context.fillText(scaling.heading, boxX + 12 / k, boxY + 56 / k, boxWidth - 24 / k);
+            if (k >= 0.8) {
+              context.font = `${12 / k}px system-ui`;
+              context.fillStyle = colors.ink;
+              context.fillText(scaling.detail, boxX + 12 / k, boxY + 72 / k, boxWidth - 24 / k);
+            }
+          }
+          const annotationY = boxY + (group.kind === 'function' ? 32 : 0) / k;
+          const annotation = group.scheduleLabel ?? (k >= 1.35 && group.requestLabel ? (admission ? 'Resource requests · ' : 'Requests · ') + group.requestLabel : undefined);
           if (annotation && boxHeight * k > 95 && boxWidth * k > 155) {
             context.font = `${11 / k}px system-ui`; context.fillStyle = colors.external;
-            context.fillText(annotation, boxX + 12 / k, boxY + 55 / k, boxWidth - 24 / k);
+            context.fillText(annotation, boxX + 12 / k, annotationY + 55 / k, boxWidth - 24 / k);
+          }
+          if (admission && k >= 1.35) {
+            context.font = `600 ${11 / k}px system-ui`;
+            context.fillStyle = colors.ink;
+            context.fillText(`HTTP · ${admission.Waiting} waiting here · ${remainingSlots(admission)}`,
+              boxX + 12 / k, annotationY + 75 / k, boxWidth - 24 / k);
+            context.font = `${11 / k}px system-ui`; context.fillStyle = colors.external;
+            context.fillText(`Circle · lifecycle     Bar · in flight / limit     Sent · this gateway, ${admission.WindowSeconds} s`, boxX + 12 / k, annotationY + 91 / k, boxWidth - 24 / k);
           }
           if (boxHeight * k > (group.deadLetterCount !== undefined ? 65 : compact ? 53 : 68)) {
             context.font = `${11 / k}px system-ui`;
@@ -299,7 +337,7 @@ export default function TrafficCanvas(props: Props) {
         }
         if (k < DETAIL_ZOOM) continue;
         for (const child of group.children) {
-          if (!visible(child.x - 10, child.y - 10, 20, 20)) continue;
+          if (!visible(child.x - 17, child.y - 17, 34, 34)) continue;
           context.fillStyle = instanceColors[lifecycleColor(child.lifecycle ?? 'Unknown')];
           context.beginPath();
           if (group.kind === 'job') context.roundRect(child.x - 7, child.y - 7, 14, 14, 3);
@@ -319,7 +357,71 @@ export default function TrafficCanvas(props: Props) {
             context.strokeStyle = colors.success; context.lineWidth = 2 / k;
             context.beginPath(); context.arc(child.x, child.y, 10, 0, Math.PI * 2); context.stroke();
           }
-          if (k >= 2.8) {
+          // Keep the lifecycle circle and routing geometry unchanged. The bar is
+          // utilization, while its label comes from the gateway's admission decision.
+          if (child.admission) {
+            const pod = child.admission, state = capacityStates[pod.State];
+            const resources = child.requestLabel === 'Unavailable' ? 'CPU / RAM unavailable' : child.requestLabel;
+            const color = capacityColors[state.tone];
+            const roomy = group.grid?.roomy;
+            const labelWidth = roomy && group.grid ? group.width / group.grid.columns - 8 : 31;
+            const size = roomy ? 14 : 12;
+            const barWidth = roomy ? 36 : 24;
+            const bar = (width: number, fill: string) => {
+              context.fillStyle = fill;
+              context.beginPath(); context.roundRect(child.x - barWidth / 2, child.y + 10, width, 2.5, 1.25); context.fill();
+            };
+            bar(barWidth, colors.line);
+            const used = occupancy(pod);
+            if (used > 0) bar(barWidth * used, color);
+            context.textAlign = 'center';
+            context.fillStyle = '#fff';
+            const fontSize = Math.min(size, 10 * k);
+            context.font = `600 ${fontSize / k}px system-ui`;
+            // Never squeeze a ratio into the circle or move it when the limit changes.
+            // A four-row overflow block can fit below 1.35× on a phone. Roomy
+            // cells still fit the counter and name at 1× if we omit the sent line.
+            const showCounter = k >= (roomy ? 1 : 1.35);
+            const counter = showCounter ? `${pod.InFlight ?? '?'}/${pod.Limit ?? '?'}` : '';
+            context.fillText(state.icon, child.x, child.y + fontSize * .35 / k, 12);
+            if (showCounter || k >= 1.25) {
+              context.fillStyle = color;
+              context.font = `600 ${roomy ? Math.min(13 / k, 11) : 11 / k}px system-ui`;
+              // Dense rows have only one line above the circle until zoomed in.
+              if (!roomy && showCounter) {
+                context.fillText(counter, child.x, child.y - 10, 32);
+                if (k >= 3.5) context.fillText(state.label, child.x, child.y - 10 - 14 / k, labelWidth);
+              } else {
+                context.fillText(state.label, child.x, child.y - 10, labelWidth);
+                if (showCounter) context.fillText(counter, child.x, child.y + 12.5 + 13 / k, labelWidth);
+              }
+            }
+            if (roomy && admission && showCounter) {
+              const baseline = child.y + 12.5 + 27 / k;
+              context.fillStyle = colors.ink;
+              context.font = `600 ${12 / k}px system-ui`;
+              context.fillText(compactLabel(child.label, 20), child.x, baseline, labelWidth);
+              if (k >= 1.35) {
+                context.fillStyle = colors.function;
+                context.font = `${12 / k}px system-ui`;
+                context.fillText(`${pod.Dispatches} sent · ${dispatchShare(pod, admission)}`, child.x, baseline + 14 / k, labelWidth);
+              }
+              if (resources && k >= 2.8) {
+                context.fillStyle = colors.external;
+                context.fillText(resources, child.x, baseline + 28 / k, labelWidth);
+              }
+            } else if (k >= 2.8) {
+              context.fillStyle = colors.ink;
+              context.font = `${11 / k}px system-ui`;
+              const baseline = child.y + 12.5 + 12 / k;
+              context.fillText(compactLabel(child.label, 14), child.x, baseline, 31);
+              if (k >= 4.5 && resources) {
+                context.fillStyle = colors.external;
+                context.fillText(resources, child.x, baseline + 13 / k, 31);
+              }
+            }
+            context.textAlign = 'left';
+          } else if (k >= 2.8) {
             context.fillStyle = colors.ink; context.font = `${11 / k}px system-ui`; context.textAlign = 'center';
             const baseline = child.y + 7 + 12 / k;
             if (child.role !== 'Leader') {
@@ -389,6 +491,9 @@ export default function TrafficCanvas(props: Props) {
   }, []);
 
 
+  const selection = props.selected ? props.topology.byId.get(props.selected) : undefined;
+  const focusLabel = selection?.kind !== 'function' ? 'Locate actor'
+    : !selection.parent && (selection as MapGroup).extraReplicas ? 'Cycle replicas' : 'Show replicas';
   return <div className="traffic-canvas">
     <canvas ref={canvasRef} className="traffic-canvas__surface" tabIndex={0} aria-label="Live traffic map. Use arrow keys to pan, plus and minus to zoom, Home to fit. Open Actors to select an instance." />
     {wakeButtons.filter(button => props.wakeable.has(button.name)).map(button =>
@@ -399,10 +504,15 @@ export default function TrafficCanvas(props: Props) {
       <button type="button" className="button button--quiet" aria-label="Zoom in" onClick={() => camera.current?.zoom(1.4)}>+</button>
       <button type="button" className="button button--quiet" aria-label="Zoom out" onClick={() => camera.current?.zoom(1 / 1.4)}>−</button>
       <button type="button" className="button button--quiet" onClick={() => camera.current?.fit()}>Fit map</button>
-      {props.selected && <button type="button" className="button button--quiet" onClick={() => camera.current?.focus(props.selected!)}>{props.topology.byId.get(props.selected)?.kind === 'function' ? 'Show replicas' : 'Locate actor'}</button>}
+      {props.selected && <button type="button" className="button button--quiet" onClick={() => camera.current?.focus(props.selected!)}>{focusLabel}</button>}
     </div>
     <output className="traffic-canvas__activity" aria-live="off">{activityStatus}</output>
-    {hover && <output className="traffic-canvas__hover">{hover}</output>}
+    {hovered && <output className="traffic-canvas__hover">{[
+      hovered.label, hovered.status, hovered.scaling?.heading, hovered.scaling?.detail,
+      hovered.admission && capacityLabel(hovered.admission),
+      hovered.admission && hovered.functionAdmission && `${hovered.admission.Dispatches} sent here (${dispatchShare(hovered.admission, hovered.functionAdmission)}) in ${hovered.functionAdmission.WindowSeconds} s`,
+      hovered.requestLabel && 'Resource requests · ' + hovered.requestLabel,
+    ].filter(Boolean).join(' · ')}</output>}
     <p className="traffic-canvas__hint">Scroll to zoom · Drag to explore · Select an actor to inspect</p>
   </div>;
 }

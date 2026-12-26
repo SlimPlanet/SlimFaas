@@ -57,6 +57,11 @@ public static class StatusStreamEndpoints
         var events = tracker.GetLocalSince(since);
         context.Response.Headers["X-Activity-Watermark"] = watermark.ToString(System.Globalization.CultureInfo.InvariantCulture);
         context.Response.Headers["X-Activity-Instance"] = tracker.InstanceId;
+        // Old workers still get an array. A follower can opt in to the leader's
+        // compact snapshot in the same response, without one call per function.
+        if (context.Request.Query["scaling"] == "true" && ScalingEndpoints.IsPeerRequest(context, replicasService) &&
+            context.RequestServices.GetService<StatusLeader>()?.LocalScaling() is { } summaries)
+            return Results.Json(new PeerActivityFrame(events, summaries), StatusStreamSerializerContext.Default.PeerActivityFrame);
         return Results.Json(events, StatusStreamSerializerContext.Default.ListNetworkActivityEvent);
     }
 

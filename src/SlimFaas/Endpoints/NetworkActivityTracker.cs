@@ -32,11 +32,11 @@ public record NetworkActivityEvent(
     string? DataOperation = null,
     int? DataStatusCode = null);
 
-/// <summary>
-/// Represents the full stream payload sent via SSE.
-/// </summary>
-public record SlimFaasNodeInfo(string Name, string Status, string? Role = null, string? Lifecycle = null, Kubernetes.PodRequests? Requests = null);
+public record SlimFaasNodeInfo(string Name, string Status, string? Role = null, string? Lifecycle = null,
+    Kubernetes.PodRequests? Requests = null, bool IsLocal = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Database.SlimDataBatchSummary? Batching = null);
 
+/// <summary>Represents the full stream payload sent via SSE.</summary>
 public record StatusStreamPayload(
     IReadOnlyList<FunctionStatusDetailed> Functions,
     IList<QueueInfo> Queues,
@@ -62,7 +62,10 @@ public record StatusStreamPayload(
 
 public record QueueInfo(string Name, long Length);
 
+public sealed record PeerActivityFrame(List<NetworkActivityEvent> Events, Dictionary<string, Scaling.ScalingSummary> Scaling);
+
 [JsonSourceGenerationOptions(WriteIndented = false)]
+[JsonSerializable(typeof(PeerActivityFrame))]
 [JsonSerializable(typeof(StatusStreamPayload))]
 [JsonSerializable(typeof(DataStatusPage))]
 [JsonSerializable(typeof(NetworkActivityEvent))]

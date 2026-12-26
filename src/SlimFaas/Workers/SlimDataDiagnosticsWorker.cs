@@ -17,7 +17,8 @@ public sealed class SlimDataDiagnosticsWorker(
     ISlimDataProtocolCompatibility protocolCompatibility,
     IDatabaseService databaseService,
     DynamicGaugeService gauges,
-    ILogger<SlimDataDiagnosticsWorker> logger) : BackgroundService
+    ILogger<SlimDataDiagnosticsWorker> logger,
+    SlimDataBatchMetrics? batchMetrics = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(5);
     private const int RecoveryClearSamplesRequired = 2;
@@ -307,17 +308,21 @@ public sealed class SlimDataDiagnosticsWorker(
 
         if (databaseService is SlimDataService service)
         {
+            var queues = service.BatchQueueStatistics;
+            var batch = SlimDataBatchSummary.From(service.BatchMode, service.LowLoadFastPathEnabled,
+                service.BatchLoadSnapshot, queues);
+            batchMetrics?.Publish(batch);
             var batchModeLabels = new Dictionary<string, string>
             {
-                ["mode"] = service.BatchMode.ToString()
+                ["mode"] = batch.Mode
             };
             gauges.SetGaugeValue("slimdata_batch_mode", 1,
                 "Configured local SlimData batch queue topology", batchModeLabels);
-            gauges.SetGaugeValue("slimdata_batch_partition_count", service.BatchPartitionCount,
+            gauges.SetGaugeValue("slimdata_batch_partition_count", batch.PartitionCount,
                 "Number of local SlimData mutation batch queues");
             gauges.SetGaugeValue(
                 "slimdata_batch_low_load_fast_path_enabled",
-                service.LowLoadFastPathEnabled ? 1 : 0,
+                batch.FastPathEnabled ? 1 : 0,
                 "Whether zero-delay local batching is enabled under low load");
             gauges.SetGaugeValue(
                 "slimdata_batch_queue_low_latency_enabled",
@@ -328,23 +333,22 @@ public sealed class SlimDataDiagnosticsWorker(
                 service.QueueMutationMaxWait.TotalMilliseconds,
                 "Configured maximum local wait for queue-critical mutations");
 
-            var load = service.BatchLoadSnapshot;
-            gauges.SetGaugeValue("slimdata_batch_local_requests_per_second", load.RequestsPerSecond,
+            gauges.SetGaugeValue("slimdata_batch_local_requests_per_second", batch.RequestsPerSecond,
                 "Local mutation request rate measured over a rolling five-second window");
             gauges.SetGaugeValue(
                 "slimdata_batch_low_load_fast_path_active",
-                service.LowLoadFastPathEnabled && load.Level == SlimDataBatchLoadLevel.Low ? 1 : 0,
+                batch.FastPathActive ? 1 : 0,
                 "Whether zero-delay local batching is currently active");
             gauges.SetGaugeValue(
                 "slimdata_batch_local_delay_milliseconds",
-                load.Timing.Delay.TotalMilliseconds,
+                batch.DelayMs,
                 "Current local cooldown between mutation batches");
             gauges.SetGaugeValue(
                 "slimdata_batch_local_coalesce_milliseconds",
-                load.Timing.CoalesceWindow.TotalMilliseconds,
+                batch.CoalesceMs,
                 "Current local mutation coalescence window");
 
-            foreach (var queue in service.BatchQueueStatistics)
+            foreach (var queue in queues)
             {
                 var labels = new Dictionary<string, string> { ["kind"] = queue.Kind };
                 gauges.SetGaugeValue("slimdata_batch_queue_items", queue.Items,

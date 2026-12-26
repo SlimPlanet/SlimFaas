@@ -14,6 +14,7 @@ Open the skill for the workflow that applies to the change.
 | Skill | Use for |
 | --- | --- |
 | [Build and test](.agents/skills/slimfaas-build-test/SKILL.md) | SDK setup, .NET and SDK tests, dependency changes, CI and AOT validation |
+| [Live Stream](.agents/skills/slimfaas-live-stream/SKILL.md) | Dashboard map, visual stability during scaling, capacity labels and browser checks |
 | [Documentation](.agents/skills/slimfaas-documentation/SKILL.md) | Public docs, runnable examples, site changes and static export |
 | [Local runtime and bundles](.agents/skills/slimfaas-local-release/SKILL.md) | Native local mode, Compose and Kubernetes demos, release bundles and smoke tests |
 | [Benchmarks](.agents/skills/slimfaas-benchmarks/SKILL.md) | Performance measurement, recovery campaigns, result review and publication |

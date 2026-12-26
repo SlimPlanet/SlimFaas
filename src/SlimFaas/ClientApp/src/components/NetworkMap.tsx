@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { capacityLabel } from '../lib/admission';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { requestLabel } from '../lib/podObservation';
 import type { PodRequests, DataSummary, FunctionStatusDetailed, JobConfigurationStatus, QueueInfo, NetworkActivityEvent, SlimFaasNodeInfo } from '../types.ts';
 import { buildTopology, eventPath, filterNodes, isJobQueueName, jobQueues, observedFunctions, observedQueues, type ObservedFunction } from '../lib/topology.ts';
@@ -96,13 +97,16 @@ export default function NetworkMap(props: Props) {
   const nextObservedQueues = observedQueues(queues, input.activity);
   if (JSON.stringify(nextObservedQueues) !== JSON.stringify(observedQueuesRef.current)) observedQueuesRef.current = nextObservedQueues;
   const unknownQueues = observedQueuesRef.current;
+  // A speculative React render must not claim cells on the live map.
+  const lastMap = useRef<ReturnType<typeof buildTopology> | undefined>(undefined);
   const topology = useMemo(() => {
     const withDeadLetters = new Set(input.deadLetters?.map(summary => summary.Function));
     return buildTopology(input.functions, input.jobs,
       queues.filter(q => isJobQueueName(q.Name) || q.Length > 0 || input.queuesWithActivity.has(q.Name) || withDeadLetters.has(q.Name)),
-      input.slimFaasNodes, observedActors, unknownQueues, input.deadLetters, input.streams, input.dataSummary);
+      input.slimFaasNodes, observedActors, unknownQueues, input.deadLetters, input.streams, input.dataSummary, lastMap.current);
   },
   [input.functions, input.jobs, queues, input.queuesWithActivity, input.slimFaasNodes, observedActors, unknownQueues, input.deadLetters, input.streams, input.dataSummary]);
+  useLayoutEffect(() => { lastMap.current = topology; }, [topology]);
   const node = selected ? topology.byId.get(selected) : null;
   const nodes = useMemo(() => tools === 'actors' ? filterNodes(topology, search) : [], [topology, search, tools]);
   const nodePage = paginate(nodes, page);
@@ -112,7 +116,7 @@ export default function NetworkMap(props: Props) {
   const selectedDeadLetters = props.deadLettersFrontEnabled !== false && props.deadLettersAccessible !== false && (node?.kind === 'queue' || node?.kind === 'function')
     ? props.deadLetters?.find(item => item.Function === node.label) : undefined;
   const liveFunction = node?.kind === 'function' && !node.parent ? props.functions.find(fn => fn.Name === node.label) : undefined;
-  const workload = node?.kind === 'job' && !node.parent ? input.jobs.find(job => job.Name === node.label) : liveFunction;
+  const workload = node?.kind === 'job' && !node.parent ? input.jobs.find(job => job.Name === node.label) : liveFunction && input.functions.find(fn => fn.Name === liveFunction.Name);
   const wakeable = useMemo(() => new Set(props.functions.filter(canWake).map(fn => fn.Name)), [props.functions]);
   const journal = paginate(showJournal ? [...activity].reverse() : [], journalPage);
   const observed = input.activity.filter(e => e.ReceivedAt !== undefined && e.ReceivedAt > now - 1000).length;
@@ -135,7 +139,7 @@ export default function NetworkMap(props: Props) {
     <div className="traffic__bar">
       <h1 className="traffic__title">Live Stream</h1>
       <button className="button" aria-expanded={tools === 'actors'} onClick={event => toggle('actors', event.currentTarget)}>{showJournal ? 'Show actors' : 'Actors'}</button>
-      <button className="button" aria-expanded={showJournal} onClick={event => toggle('journal', event.currentTarget)}>Event journal ({activity.length.toLocaleString()})</button>
+      <button className="button" aria-expanded={showJournal} onClick={event => toggle('journal', event.currentTarget)}>Event journal <span className="traffic__count">({activity.length.toLocaleString()})</span></button>
       <button className="button" aria-expanded={tools === 'filters'} onClick={event => toggle('filters', event.currentTarget)}>Filters</button>
       <button className={`button ${frozen ? 'button--primary' : 'button--quiet'}`} type="button" onClick={() => { setNow(performance.now()); setFrozen(frozen ? null : props); setJournalPage(0); }}>{frozen ? 'Resume live' : 'Pause'}</button>
       <span className="traffic__requests">Requests · {requestLabel(input.requests)}</span>
@@ -209,7 +213,12 @@ export default function NetworkMap(props: Props) {
       </label>
       <div className="table-wrap"><table className="table"><thead className="table__head"><tr><th className="table__th">Actor</th><th className="table__th">Kind</th><th className="table__th">Status</th><th className="table__th">Details</th></tr></thead>
         <tbody>{nodePage.items.map(n => <tr className={`table__row ${selected === n.id ? 'table__row--selected' : ''}`} key={n.id}>
-          <td className="table__td"><button className="table__link" type="button" onClick={() => choose(n.id)}>{n.label}</button></td><td className="table__td">{n.parent ? n.kind === 'job' ? 'Job execution' : 'Replica' : n.kind}</td><td className="table__td">{n.status}</td><td className="table__td table__td--mono">{[n.detail, n.scheduleLabel, n.requestLabel && 'Requests · ' + n.requestLabel].filter(Boolean).join(' · ')}</td></tr>)}</tbody></table></div>
+          <td className="table__td"><button className="table__link" type="button" onClick={() => choose(n.id)}>{n.label}</button></td><td className="table__td">{n.parent ? n.kind === 'job' ? 'Job execution' : 'Replica' : n.kind}</td>
+          <td className="table__td">{n.status}
+            {n.scaling && <div>{n.scaling.heading} · {n.scaling.detail}</div>}
+            {n.admission && <div>{capacityLabel(n.admission)}</div>}
+          </td>
+          <td className="table__td table__td--mono">{[n.detail, n.scheduleLabel, n.requestLabel && 'Requests · ' + n.requestLabel].filter(Boolean).join(' · ')}</td></tr>)}</tbody></table></div>
       {nodes.length === 0 && <p className="empty-state">No actors match your search.</p>}
       <Pagination page={nodePage.page} pages={nodePage.pages} total={nodes.length} onPage={setPage} />
     </>}
