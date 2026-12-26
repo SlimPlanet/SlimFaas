@@ -379,12 +379,14 @@ export default function TrafficCanvas(props: Props) {
             const fontSize = Math.min(size, 10 * k);
             context.font = `600 ${fontSize / k}px system-ui`;
             // Never squeeze a ratio into the circle or move it when the limit changes.
-            const showCounter = k >= 1.35;
+            // A four-row overflow block can fit below 1.35× on a phone. Roomy
+            // cells still fit the counter and name at 1× if we omit the sent line.
+            const showCounter = k >= (roomy ? 1 : 1.35);
             const counter = showCounter ? `${pod.InFlight ?? '?'}/${pod.Limit ?? '?'}` : '';
             context.fillText(state.icon, child.x, child.y + fontSize * .35 / k, 12);
-            if (k >= 1.25) {
+            if (showCounter || k >= 1.25) {
               context.fillStyle = color;
-              context.font = `600 ${(roomy ? 13 : 11) / k}px system-ui`;
+              context.font = `600 ${roomy ? Math.min(13 / k, 11) : 11 / k}px system-ui`;
               // Dense rows have only one line above the circle until zoomed in.
               if (!roomy && showCounter) {
                 context.fillText(counter, child.x, child.y - 10, 32);
@@ -399,9 +401,11 @@ export default function TrafficCanvas(props: Props) {
               context.fillStyle = colors.ink;
               context.font = `600 ${12 / k}px system-ui`;
               context.fillText(compactLabel(child.label, 20), child.x, baseline, labelWidth);
-              context.fillStyle = colors.function;
-              context.font = `${12 / k}px system-ui`;
-              context.fillText(`${pod.Dispatches} sent · ${dispatchShare(pod, admission)}`, child.x, baseline + 14 / k, labelWidth);
+              if (k >= 1.35) {
+                context.fillStyle = colors.function;
+                context.font = `${12 / k}px system-ui`;
+                context.fillText(`${pod.Dispatches} sent · ${dispatchShare(pod, admission)}`, child.x, baseline + 14 / k, labelWidth);
+              }
               if (resources && k >= 2.8) {
                 context.fillStyle = colors.external;
                 context.fillText(resources, child.x, baseline + 28 / k, labelWidth);

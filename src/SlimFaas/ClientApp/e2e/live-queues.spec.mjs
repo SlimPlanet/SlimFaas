@@ -583,6 +583,9 @@ test('live scaling keeps overflow replicas reachable without refitting on each s
   fn.Admission = { Mode: 'Strict', Waiting: 0, Remaining: 0, Dispatches: 100, WindowSeconds: 30 };
   fn.Pods = pods.slice(0, 1);
   await viewer(page, data);
+  // Reproduce the space left when the mobile toolbars wrap, regardless of
+  // the browser's system fonts. The overflow block fits at about 1.21×.
+  await page.addStyleTag({ content: '.traffic-canvas { max-height: 572px }' });
   const button = name => page.getByRole('button', { name, exact: true });
   await button('Actors').click();
   await button(fn.Name).click();
@@ -600,7 +603,7 @@ test('live scaling keeps overflow replicas reachable without refitting on each s
   await page.evaluate(() => window.__mapLabels.clear());
   await button('Cycle replicas').click();
   const labels = () => page.evaluate(() => [...window.__mapLabels]);
-  await expect.poll(labels).toEqual(expect.arrayContaining(['MORE REPLICAS', 'part-11', '100/100']));
+  await expect.poll(labels).toEqual(expect.arrayContaining(['MORE REPLICAS', 'part-08', 'part-09', 'part-10', 'part-11', '100/100']));
   const block = await camera();
   fn.Pods = pods.slice(-1);
   fn.NumberReady = fn.NumberRequested = 1;
