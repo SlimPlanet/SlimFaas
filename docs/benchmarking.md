@@ -4,10 +4,14 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+The [queue dispatch replay](reliability/2026-12-28/lts-dequeue.md) compares
+enqueue and reservation timing. All twelve burst comparisons passed after
+the worker change. Six extended comparisons still exceeded limits in other
+scenarios, so [#398](https://github.com/SlimPlanet/SlimFaas/issues/398) remains open.
+
 The [Local admission and LTS qualification report](reliability/2026-12-28/lts-qualification.md)
 covers the corrected dispatch path, two 30-cycle queue tests, HTTP at 4 KiB and
-2 MiB and 15 Kubernetes interruptions. Burst latency still exceeds the release
-budget. The performance issue remains open.
+2 MiB and 15 Kubernetes interruptions. Those results precede the queue dispatch change.
 
 The [LTS follow-up](reliability/2026-12-28/lts-follow-up.md) compares matched
 Native AOT builds over 60-second windows. Five of eight HTTP comparisons

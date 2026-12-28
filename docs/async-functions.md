@@ -78,6 +78,11 @@ tracking generation cannot release a replacement dispatch's local slot.
 readiness, dependencies and capacity. A recipient's `202` continues occupying
 its slot until a callback or timeout.
 
+During a burst, a worker can include requests that arrived after its queue
+snapshot in the same dequeue. The function and per-pod limits still apply.
+Single-item dequeues, strict admission and metric-based selection keep their
+original request counts.
+
 Configure retries through the `SlimFaas/Configuration` annotation:
 
 ```json

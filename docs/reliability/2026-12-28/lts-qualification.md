@@ -1,5 +1,7 @@
 # LTS performance and recovery checks on 28 December 2026
 
+The [subsequent queue dispatch replay](lts-dequeue.md) measures the worker change and the remaining release failures.
+
 **Keep [#398](https://github.com/SlimPlanet/SlimFaas/issues/398) open.** All four comparisons after the 60-second steady tests failed the 4 KiB asynchronous burst. At concurrency 64, HTTP p95 increased by 11.75% to 54.17% against the two references. Every steady and paced case passed in this block. The [previous 503s](lts-follow-up.md) did not recur in the clean Local replay. The recovery tests found repeated deliveries and uncertain client outcomes.
 
 The [draft PR](https://github.com/SlimPlanet/SlimFaas/pull/643) builds on [#642](https://github.com/SlimPlanet/SlimFaas/pull/642) at `07d20cb8`. The native candidate was `3240246b`. Reference `799f6044` is a local build of `bfa2de56` with the same dependency versions and diagnostic marker ordering. The comparison includes the changes from #642 and the Local fixes. It cannot attribute a difference to one of them. The [0.94.0 comparison](lts-performance.md) used different builds.

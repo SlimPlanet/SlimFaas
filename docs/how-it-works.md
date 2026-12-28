@@ -369,6 +369,15 @@ sequenceDiagram
 
 Committed mutations signal workers immediately; periodic polling remains a recovery fallback. Dispatch uses a lightweight queue snapshot of counts, running IDs and reservations rather than copying every payload. Completion mailboxes group durable callbacks, release response resources promptly and perform offloaded-body cleanup separately. Results completed after leadership loss are discarded locally so the current leader controls callback and retry decisions.
 
+For an ordinary HTTP queue, the worker takes the smaller of the available
+message count and the free slots. When this count exceeds one, the worker
+can ask for up to twice that count, capped at the free slots. This lets
+SlimData include ready messages committed while the dequeue was waiting.
+The proxy reads the current pods once for that batch and updates per-target
+counts after each choice. Only messages selected at apply time acquire
+reservations. Strict and metric-filtered dispatch retain their existing
+admission checks and batch sizes.
+
 An expired Raft reservation does not release a request that the current HTTP
 worker still owns. If its snapshot no longer lists such a request as running,
 the worker drains completed responses again and defers another dequeue for that
