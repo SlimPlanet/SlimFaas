@@ -1,5 +1,7 @@
 # SlimFaas LTS performance follow-up, 28 December 2026
 
+The [subsequent qualification report](lts-qualification.md) covers the Local fixes, longer memory tests, new HTTP comparisons and Kubernetes recovery.
+
 **Keep the LTS performance gate open.** Five of eight HTTP comparisons failed. The longer tests reproduced a smaller throughput drop under Local admission and three streaming requests returned 503. All eight HTTP comparisons had usable Raft data. All measured asynchronous messages were accounted for.
 
 This follow-up to the [0.94.0 check](lts-performance.md) addresses [#398](https://github.com/SlimPlanet/SlimFaas/issues/398). It isolates [#642](https://github.com/SlimPlanet/SlimFaas/pull/642) on a common .NET dependency set. The earlier comparison with the published release stands separately.

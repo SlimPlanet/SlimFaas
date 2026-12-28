@@ -1,0 +1,21 @@
+shape,stage,count,mean_ms,p50_ms,p95_ms
+paced,receive,100,0.14293,0.090957,0.226021
+paced,local push batch,100,0.094273,0.090957,0.174046
+paced,push send to apply,100,7.05771,6.707072,10.895967
+paced,committed to pop send,100,4.219828,5.172491,6.371021
+paced,pop send to apply,100,4.709582,4.554033,6.259918
+paced,pop apply to dequeue,100,0.376227,0.360966,0.597954
+paced,dispatch,100,0.085747,0.082016,0.164986
+paced,transport to headers,100,0.434616,0.409007,0.669003
+paced,receive to transport,100,16.686296,17.144442,22.815943
+paced,receive to 202,100,8.074758,7.777572,11.954069
+burst,receive,1000,0.53959,0.042677,2.367973
+burst,local push batch,1000,9.822557,8.564472,21.408796
+burst,push send to apply,1000,14.339101,13.488412,24.091005
+burst,committed to pop send,1000,43.143694,40.31992,84.100962
+burst,pop send to apply,1000,12.303136,12.386084,20.69211
+burst,pop apply to dequeue,1000,9.188854,7.589102,23.145914
+burst,dispatch,1000,4.665949,3.926516,11.119127
+burst,transport to headers,1000,2.27345,0.740528,9.098053
+burst,receive to transport,1000,94.002881,95.116496,127.143145
+burst,receive to 202,1000,26.635271,24.592996,45.495987
