@@ -151,6 +151,165 @@ public sealed class HttpAdmissionGatewayTests
     }
 
     [Theory]
+    [InlineData(2, 1, 0, 0)]
+    [InlineData(3, 2, 0, 0)]
+    [InlineData(4, 2, 0, 0)]
+    [InlineData(5, 3, 1, 0)]
+    [InlineData(8, 4, 2, 0)]
+    [InlineData(5, 2, 0, 1)]
+    [InlineData(4, 2, 0, 2)]
+    public async Task Partial_pop_rotates_actual_http_destinations(int pods, int visible, int arriving, int occupied)
+    {
+        var gateway = new Gateway(AdmissionMode.Default);
+        var targets = Enumerable.Range(1, pods).Select(i => Pod with
+        {
+            Name = $"worker-{i}", Uid = $"uid-{i}", Ip = $"10.0.0.{i}", EndpointUrl = null
+        }).ToArray();
+        gateway.Function = gateway.Function with
+        {
+            Replicas = pods, Pods = targets, NumberParallelRequest = pods * 2, NumberParallelRequestPerPod = 2
+        };
+        if (occupied > 0)
+        {
+            await PushAsync("existing", occupied);
+            SlimDataInterpreter.Pop(new()
+            {
+                Key = "Queue:worker", NowTicks = DateTime.UtcNow.Ticks, Count = occupied,
+                TransactionId = "existing", ReservedIps = Enumerable.Repeat(targets[0].Ip, occupied).ToArray()
+            }, gateway.Data, new());
+        }
+
+        // Hold the snapshot fixed while another producer commits to the real queue.
+        var adapter = new SlimFaasQueue(gateway.Database.Object);
+        int cycle = 0, offered = 0;
+        gateway.Database.Setup(db => db.ListRightPopAsync("Queue:worker", It.IsAny<string>(), It.IsAny<int>(),
+                It.IsAny<IList<string>?>()))
+            .ReturnsAsync((string key, string transaction, int count, IList<string>? proposed) =>
+            {
+                offered = count;
+                var result = new SlimDataBatchOperationResult();
+                SlimDataInterpreter.Pop(new()
+                {
+                    Key = key, TransactionId = transaction, NowTicks = DateTime.UtcNow.Ticks,
+                    Count = count, ReservedIps = proposed!.ToArray()
+                }, gateway.Data, result);
+                return (IList<QueueData>?)result.QueueItems;
+            });
+        gateway.Queue.Setup(q => q.DequeueAsync("worker", It.IsAny<int>(), It.IsAny<IList<string>?>()))
+            .Returns(async (string key, int count, IList<string>? proposed) =>
+            {
+                if (arriving > 0 && cycle < 400) await PushAsync($"late-{cycle}", arriving);
+                return await adapter.DequeueAsync(key, count, proposed);
+            });
+        gateway.Queue.Setup(q => q.GetDispatchStateAsync("worker")).ReturnsAsync(() =>
+            SlimDataService.BuildQueueDispatchState(gateway.Data.CapturePayload(), "Queue:worker", DateTime.UtcNow.Ticks));
+        var actual = new Dictionary<string, string>(StringComparer.Ordinal);
+        using var client = RecordingClient(actual);
+        using var worker = gateway.Worker(sender: PodSender(client));
+        var progress = new Dictionary<string, SlimQueuesWorker.DispatchProgress>(StringComparer.Ordinal);
+        var active = new Dictionary<string, Dictionary<string, TrackedHttpRequest>>(StringComparer.Ordinal);
+        var awaiting = new Dictionary<string, List<Awaiting202Request>>(StringComparer.Ordinal);
+        Task Tick() => worker.DoOneCycleAsync(progress, active, awaiting, CancellationToken.None);
+        for (; cycle < 400; cycle++)
+        {
+            await PushAsync($"batch-{cycle}", visible);
+            await Tick();
+            Assert.Equal(visible == 1 ? 1 : Math.Min(visible * 2, pods * 2 - occupied), offered);
+            Assert.Equal((cycle + 1) * (visible + arriving), actual.Count);
+            var queue = gateway.Data.Queue("Queue:worker");
+            Assert.Equal(visible + arriving + occupied, queue.Count);
+            Assert.All(targets, pod => Assert.InRange(queue.Running(DateTime.UtcNow.Ticks, pod.Ip), 0, 2));
+            foreach (var item in queue.Active.Where(row => !row.Id.StartsWith("existing", StringComparison.Ordinal)))
+                Assert.Equal(item.GetLastReservedIp(), actual[item.Id]);
+            await Tick();
+            Assert.Equal(occupied, gateway.Data.Queue("Queue:worker").Count);
+        }
+        int[] counts = targets.Select(pod => actual.Values.Count(ip => ip == pod.Ip)).ToArray();
+        if (occupied > 0) Assert.Equal(0, counts[0]);
+        int[] equal = occupied > 0 ? counts[1..] : counts;
+        Assert.True(equal.Max() - equal.Min() <= 1, $"Transport counts [{string.Join(", ", counts)}]");
+
+        // A new inventory replaces every target, contracts the global limit
+        // and leaves only one usable slot in addition to pre-existing work.
+        var replacement = Pod with { Ip = "10.0.1.1", EndpointUrl = null, Uid = "replacement" };
+        gateway.Function = gateway.Function with
+        {
+            Pods = [replacement, Pod with { Ready = false }], Replicas = 2,
+            NumberParallelRequest = occupied + 1, NumberParallelRequestPerPod = occupied + 1
+        };
+        await PushAsync("replacement", 2);
+        await Tick();
+        Assert.Equal(1, offered);
+        Assert.Equal(replacement.Ip, actual["replacement-0"]);
+        Assert.False(actual.ContainsKey("replacement-1"));
+        gateway.Function = gateway.Function with { NumberParallelRequest = occupied + 2, NumberParallelRequestPerPod = occupied + 2 };
+        await Tick();
+        Assert.Equal(replacement.Ip, actual["replacement-1"]);
+        await Tick();
+        Assert.Equal(occupied, gateway.Data.Queue("Queue:worker").Count);
+
+        async Task PushAsync(string prefix, int count)
+        {
+            var batch = new ListLeftPushBatchCommand { Items = [] };
+            for (int i = 0; i < count; i++)
+                batch.Items.Add(WorkItem($"{prefix}-{i}"));
+            await SlimDataInterpreter.DoListLeftPushBatchAsync(batch, gateway.Data);
+        }
+    }
+
+    private static ListLeftPushBatchCommand.BatchItem WorkItem(string id) => new()
+    {
+        Key = "Queue:worker", Identifier = id, NowTicks = DateTime.UtcNow.Ticks, RetryTimeout = 120,
+        Value = MemoryPackSerializer.Serialize(new CustomRequest([], [1], "worker", "/work", "POST", "")),
+        Retries = [], HttpStatusCodesWorthRetrying = []
+    };
+
+    private static HttpClient RecordingClient(Dictionary<string, string> actual) =>
+        new(new HttpMessageHandlerStub(request =>
+        {
+            actual.Add(request.Headers.GetValues(SlimQueuesWorker.SlimfaasElementId).Single(), request.RequestUri!.Host);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+        }));
+
+    private static SendClient PodSender(HttpClient client) => new(client, NullLogger<SendClient>.Instance,
+        Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions()), Mock.Of<INamespaceProvider>(), new());
+
+    [Theory]
+    [InlineData(AdmissionMode.Strict)]
+    [InlineData(AdmissionMode.Local)]
+    public async Task Eligible_equal_pods_share_committed_async_admissions(AdmissionMode mode)
+    {
+        var fixture = new RoutingFixture(mode);
+        var gateway = fixture.Gateway;
+        gateway.Function = gateway.Function with
+        {
+            NumberParallelRequest = 2, NumberParallelRequestPerPod = 1,
+            Admission = gateway.Function.Admission! with { Async = new(true) }
+        };
+        fixture.Sample("A", 1);
+        fixture.Sample("B", 1);
+        fixture.Sample("C", 1);
+        gateway.Queue.Setup(q => q.GetDispatchStateAsync("worker")).ReturnsAsync(() =>
+            SlimDataService.BuildQueueDispatchState(gateway.Data.CapturePayload(), "Queue:worker", gateway.State.Clock.GetUtcNow().Ticks));
+        var actual = new Dictionary<string, string>(StringComparer.Ordinal);
+        using var client = RecordingClient(actual);
+        using var worker = gateway.Worker(sender: PodSender(client));
+        var progress = new Dictionary<string, SlimQueuesWorker.DispatchProgress>(StringComparer.Ordinal);
+        var active = new Dictionary<string, Dictionary<string, TrackedHttpRequest>>(StringComparer.Ordinal);
+        for (int i = 0; i < 120; i++)
+        {
+            var item = WorkItem($"filtered-{i}");
+            await SlimDataInterpreter.DoListLeftPushBatchAsync(new() { Items = [item] }, gateway.Data);
+            await worker.DoOneCycleAsync(progress, active, [], CancellationToken.None);
+            Assert.Equal(gateway.Data.Queue("Queue:worker").Find(item.Identifier)!.GetLastReservedIp(), actual[item.Identifier]);
+            await worker.DoOneCycleAsync(progress, active, [], CancellationToken.None);
+            Assert.Equal(0, gateway.Data.Queue("Queue:worker").Count);
+        }
+        int[] counts = gateway.Function.Pods.Select(p => actual.Values.Count(ip => ip == p.Ip)).ToArray();
+        Assert.True(counts.All(count => count == 40), $"Transport counts [{string.Join(", ", counts)}]");
+    }
+
+    [Theory]
     [InlineData(AdmissionMode.Local, false)]
     [InlineData(AdmissionMode.Local, true)]
     [InlineData(AdmissionMode.Strict, false)]

@@ -406,7 +406,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
 
     internal async Task<IList<QueueData>> DequeueAsync(DeploymentInformation f, ISlimFaasQueue queue,
         IReadOnlyList<QueueRunningReservation> running, int count, Leadership? leadership = null,
-        CancellationToken stoppingToken = default)
+        string? lastReserved = null, CancellationToken stoppingToken = default)
     {
         var original = leadership ?? CaptureLeadership();
         if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
@@ -436,38 +436,53 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 counts[key] = occupancy.OnPod(AdmissionState.Identity(candidate), key, counts.GetValueOrDefault(key));
             }
         }
-        foreach (var pod in f.Pods.Where(AdmissionState.Ready)
-                     .OrderBy(p => counts.GetValueOrDefault(Proxy.RoutingTarget(p))))
+        // A single eligible pod receives the proposal. Break ties after the last committed target.
+        int start = 0;
+        if (lastReserved is not null)
+            for (int i = 0; i < f.Pods.Count; i++)
+                if (Proxy.RoutingTarget(f.Pods[i]) == lastReserved) { start = i + 1; break; }
+        PodInformation? selected = null;
+        PodSample? sample = null;
+        int minimum = int.MaxValue, limit = 0;
+        for (int i = 0; i < f.Pods.Count; i++)
         {
-            string target = Proxy.RoutingTarget(pod);
-            int limit = state.Limit(f, pod, true, out var sample);
-            int available = Math.Min(Math.Min(count, 1024), limit - counts.GetValueOrDefault(target));
-            if (available <= 0) continue;
-            if (sample is not null && sample.Term != original.Term) continue;
-            if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
-            if (!strict && !f.Admission.Async.UseMetrics)
-                return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
-            if (strict && !eligible!.Contains((AdmissionState.Identity(pod), target))) continue;
-            var request = strict
-                ? Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available }
-                : new HttpAdmissionMutation
-                {
-                    Action = HttpAdmissionAction.DequeueFiltered, Function = f.Deployment,
-                    Id = Guid.NewGuid().ToString("N"), Term = original.Term, Count = available,
-                    Maximum = f.NumberParallelRequest,
-                    Pods = [new(target, AdmissionState.Identity(pod), limit, false, true)],
-                    ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
-                };
-            if (request.Term != original.Term || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
-            var result = await db.ExecuteHttpAdmissionAsync(request);
-            // The snapshot used to rank all targets is now stale. One proposal
-            // per pass bounds global refusals independently of the pod count.
-            if (!result.Applied || result.QueueItems is null) return [];
-            foreach (var item in result.QueueItems)
-                item.ProducerToken = StreamPublication.Token(f.Deployment, item.Id, item.TryNumber, request.Id);
-            return result.QueueItems;
+            var candidate = f.Pods[(start + i) % f.Pods.Count];
+            if (!AdmissionState.Ready(candidate)) continue;
+            string key = Proxy.RoutingTarget(candidate);
+            int used = counts.GetValueOrDefault(key);
+            if (used >= minimum || strict && !eligible!.Contains((AdmissionState.Identity(candidate), key))) continue;
+            int capacity = state.Limit(f, candidate, true, out var current);
+            if (capacity <= used || current is not null && current.Term != original.Term) continue;
+            selected = candidate;
+            minimum = used;
+            limit = capacity;
+            sample = current;
+            if (minimum == 0) break;
         }
-        return [];
+        if (selected is not { } pod || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
+        string target = Proxy.RoutingTarget(pod);
+        int available = Math.Min(Math.Min(count, 1024), limit - minimum);
+        if (available <= 0) return [];
+        if (!strict && !filtered)
+            return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
+        var request = strict
+            ? Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available }
+            : new HttpAdmissionMutation
+            {
+                Action = HttpAdmissionAction.DequeueFiltered, Function = f.Deployment,
+                Id = Guid.NewGuid().ToString("N"), Term = original.Term, Count = available,
+                Maximum = f.NumberParallelRequest,
+                Pods = [new(target, AdmissionState.Identity(pod), limit, false, true)],
+                ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
+            };
+        if (request.Term != original.Term || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
+        var result = await db.ExecuteHttpAdmissionAsync(request);
+        // The snapshot used to rank all targets is now stale. One proposal
+        // per pass bounds global refusals independently of the pod count.
+        if (!result.Applied || result.QueueItems is null) return [];
+        foreach (var item in result.QueueItems)
+            item.ProducerToken = StreamPublication.Token(f.Deployment, item.Id, item.TryNumber, request.Id);
+        return result.QueueItems;
     }
 
     internal QueueDispatchDeadline Deadline(QueueData item, DeploymentInformation function, string target, string? address,

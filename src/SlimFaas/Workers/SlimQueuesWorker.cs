@@ -94,13 +94,19 @@ public class SlimQueuesWorker(
     private Task _returning = Task.CompletedTask;
     private int _observing;
 
+    internal sealed class DispatchProgress
+    {
+        internal int Cycles { get; set; }
+        internal string? LastTarget { get; set; }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         long observedSignalVersion = _initialSignalVersion;
         await slimDataStatus.WaitForReadyAsync().ConfigureAwait(false);
         var processingRequests = new Dictionary<string, Dictionary<string, TrackedHttpRequest>>(StringComparer.Ordinal);
         var awaiting202Requests = new Dictionary<string, List<Awaiting202Request>>(StringComparer.Ordinal);
-        var lastCallCounters = new Dictionary<string, int>(StringComparer.Ordinal);
+        var progressByFunction = new Dictionary<string, DispatchProgress>(StringComparer.Ordinal);
         // Arm one drain deadline at host stop, including a publication already
         // in progress. Never resubmit the same prefix just because stop started.
         using var shutdown = new CancellationTokenSource();
@@ -124,7 +130,7 @@ public class SlimQueuesWorker(
                         : _completedRequests.IsEmpty ? "mutation" : "completion");
                 using IDisposable cycle = AsyncQueueTelemetry.MeasureCycle("http");
                 await DoOneCycleAsync(
-                    lastCallCounters,
+                    progressByFunction,
                     processingRequests,
                     awaiting202Requests,
                     stoppingToken, shutdown.Token).ConfigureAwait(false);
@@ -162,7 +168,7 @@ public class SlimQueuesWorker(
     }
 
     internal async Task DoOneCycleAsync(
-        Dictionary<string, int> lastCallCounters,
+        Dictionary<string, DispatchProgress> progressByFunction,
         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
         Dictionary<string, List<Awaiting202Request>> awaiting202Requests,
         CancellationToken stoppingToken, CancellationToken shutdown = default)
@@ -187,7 +193,7 @@ public class SlimQueuesWorker(
                 string functionName = function.Deployment;
                 Dictionary<string, TrackedHttpRequest> active = GetOrAdd(processingRequests, functionName);
                 List<Awaiting202Request> awaiting202 = GetOrAdd(awaiting202Requests, functionName);
-                lastCallCounters.TryAdd(functionName, 0);
+                var progress = GetOrAdd(progressByFunction, functionName);
 
                 if (admission is not null)
                     await admission.ExpireCallbacksAsync(functionName, QueueOffloadCleanup).ConfigureAwait(false);
@@ -228,7 +234,7 @@ public class SlimQueuesWorker(
                 int availableSlots = Math.Max(0, maximumParallelism - inFlight);
                 UpdateLastCallIfWorkRemains(
                     function.Replicas,
-                    lastCallCounters,
+                    progress,
                     functionName,
                     active.Count,
                     function.Admission?.SelectPod == true ? queueState.Available + queueState.Running : queueState.TotalPending);
@@ -253,10 +259,17 @@ public class SlimQueuesWorker(
 
                 await DispatchRequestsAsync(
                     active,
+                    progress,
                     maximumMessages,
                     queueState.RunningReservations,
                     function,
                     leadership, stoppingToken).ConfigureAwait(false);
+            }
+            if (progressByFunction.Count > deployments.Functions.Count)
+            {
+                var current = deployments.Functions.Select(f => f.Deployment).ToHashSet(StringComparer.Ordinal);
+                foreach (string key in progressByFunction.Keys)
+                    if (!current.Contains(key)) progressByFunction.Remove(key);
             }
         }
         catch (Exception exception)
@@ -270,6 +283,7 @@ public class SlimQueuesWorker(
 
     private async Task DispatchRequestsAsync(
         Dictionary<string, TrackedHttpRequest> active,
+        DispatchProgress progress,
         int maximumMessages,
         IReadOnlyList<QueueRunningReservation> runningReservations,
         DeploymentInformation function,
@@ -277,40 +291,42 @@ public class SlimQueuesWorker(
     {
         stoppingToken.ThrowIfCancellationRequested();
         string functionName = function.Deployment;
-        var proxy = new Proxy(replicasService, functionName);
+        IList<QueueData>? messages;
+        IList<string> reservedIps;
         if (UsesAdmission(function))
         {
-            var admitted = await admission!.DequeueAsync(function, slimFaasQueue, runningReservations, maximumMessages, leadership, stoppingToken);
-            if (admitted.Count > 0)
-                await DispatchReservedMessagesAsync(active, admitted, [], function, stoppingToken, leadership);
-            return;
+            reservedIps = Array.Empty<string>();
+            messages = await admission!.DequeueAsync(function, slimFaasQueue, runningReservations,
+                maximumMessages, leadership, progress.LastTarget, stoppingToken).ConfigureAwait(false);
         }
-        string[] alreadyUsedIps = runningReservations
-            .Select(reservation => reservation.ReservedIp)
-            .Where(ip => !string.IsNullOrWhiteSpace(ip))
-            .ToArray();
-        IList<string> reservedIps = proxy.ReserveNextIPs(
-            function.NumberParallelRequestPerPod,
-            maximumMessages,
-            alreadyUsedIps);
-        if (reservedIps.Count == 0)
+        else
         {
-            logger.LogAllPodsSaturatedForSkippingDequeue(functionName);
-            return;
-        }
+            var proxy = new Proxy(replicasService, functionName);
+            string[] alreadyUsedIps = runningReservations
+                .Select(reservation => reservation.ReservedIp)
+                .Where(ip => !string.IsNullOrWhiteSpace(ip))
+                .ToArray();
+            reservedIps = proxy.ReserveNextIPs(function.NumberParallelRequestPerPod,
+                maximumMessages, alreadyUsedIps, progress.LastTarget);
+            if (reservedIps.Count == 0)
+            {
+                logger.LogAllPodsSaturatedForSkippingDequeue(functionName);
+                return;
+            }
 
-        IList<QueueData>? messages;
-        using (AsyncQueueTelemetry.MeasureDequeue("http"))
-        {
-            stoppingToken.ThrowIfCancellationRequested();
-            if (leadership is { } original && !admission!.IsLeader(original)) return;
-            messages = await slimFaasQueue
-                .DequeueAsync(functionName, reservedIps.Count, reservedIps)
-                .ConfigureAwait(false);
+            using (AsyncQueueTelemetry.MeasureDequeue("http"))
+            {
+                stoppingToken.ThrowIfCancellationRequested();
+                if (leadership is { } original && !admission!.IsLeader(original)) return;
+                messages = await slimFaasQueue.DequeueAsync(functionName, reservedIps.Count, reservedIps)
+                    .ConfigureAwait(false);
+            }
         }
         if (messages is null || messages.Count == 0)
             return;
 
+        // A stream sharing these slots can also cause a proposal to be skipped within the batch.
+        progress.LastTarget = messages[^1].ReservedIp;
         if (logger.IsEnabled(LogLevel.Trace))
         {
             foreach (QueueData message in messages)
@@ -992,16 +1008,15 @@ public class SlimQueuesWorker(
 
     private void UpdateLastCallIfWorkRemains(
         int functionReplicas,
-        Dictionary<string, int> counters,
+        DispatchProgress progress,
         string functionName,
         int activeRequests,
         int queueLength)
     {
         int counterLimit = functionReplicas == 0 ? 10 : 40;
-        counters[functionName]++;
-        if (counters[functionName] <= counterLimit)
+        if (++progress.Cycles <= counterLimit)
             return;
-        counters[functionName] = 0;
+        progress.Cycles = 0;
         if (queueLength > 0 || activeRequests > 0)
             historyHttpService.SetTickLastCall(functionName, DateTime.UtcNow.Ticks);
     }

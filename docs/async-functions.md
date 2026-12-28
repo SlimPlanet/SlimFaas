@@ -83,6 +83,12 @@ snapshot in the same dequeue. The function and per-pod limits still apply.
 Single-item dequeues, strict admission and metric-based selection keep their
 original request counts.
 
+When several eligible pods have the same load, the worker resumes rotation
+after the last pod reserved by the previous successful dequeue. Unused
+proposals do not consume turns. The cursor is local to the worker and can
+reset on a leader change. With service URL routing the service still selects
+the physical destination.
+
 Configure retries through the `SlimFaas/Configuration` annotation:
 
 ```json

@@ -138,24 +138,29 @@ namespace SlimFaas
             return FindReadyPod(deploymentInformation, target)?.EndpointUrl;
         }
 
-        public IList<string> ReserveNextIPs(int maxPerPod, int count, IReadOnlyCollection<string> alreadyUsedIps)
+        public IList<string> ReserveNextIPs(int maxPerPod, int count, IReadOnlyCollection<string> alreadyUsedIps) =>
+            ReserveNextIPs(maxPerPod, count, alreadyUsedIps, null);
+
+        internal IList<string> ReserveNextIPs(int maxPerPod, int count,
+            IReadOnlyCollection<string> alreadyUsedIps, string? lastReserved)
         {
             if (count <= 0 || GetDeployment() is not { } deployment)
                 return [];
 
-            // Keep the same pod view for the batch. Update its load incrementally
-            // instead of recounting all earlier reservations for every slot.
+            // This is a proposal. Only the worker sees which targets the replicated pop actually used.
             var readyTargets = ReadyTargets(deployment);
+            if (readyTargets.Count == 0) return [];
             var activeByTarget = CountActiveTargets(alreadyUsedIps);
             var reserved = new List<string>(count);
+            int start = lastReserved is null ? 0 : readyTargets.IndexOf(lastReserved) + 1;
             for (var i = 0; i < count; i++)
             {
-                string target = SelectBestTarget(deployment.Deployment, readyTargets, maxPerPod, activeByTarget);
-                if (string.IsNullOrWhiteSpace(target))
-                    break;
-
+                int index = LeastLoaded(readyTargets, maxPerPod, activeByTarget, start);
+                if (index < 0) break;
+                string target = readyTargets[index];
                 reserved.Add(target);
                 activeByTarget[target] = activeByTarget.GetValueOrDefault(target) + 1;
+                start = index + 1;
             }
 
             return reserved;
@@ -328,39 +333,26 @@ namespace SlimFaas
                 return "";
             }
 
-            int startIndex = AdvanceRoundRobin(deployment, readyTargets);
+            int index = LeastLoaded(readyTargets, maxPerPod, activeByTarget,
+                AdvanceRoundRobin(deployment, readyTargets));
+            return index < 0 ? "" : readyTargets[index];
+        }
 
-            // Stratégie "least-connections" : parmi les pods non saturés, choisir
-            // celui qui a le moins de requêtes actives. En cas d'égalité,
-            // le premier rencontré dans l'ordre round-robin gagne.
-            string? bestIp = null;
-            double bestScore = double.MaxValue;
-            for (int i = 0; i < readyTargets.Count; i++)
+        private static int LeastLoaded(List<string> targets, int maxPerPod,
+            IReadOnlyDictionary<string, int> activeByTarget, int start)
+        {
+            int best = -1;
+            int minimum = maxPerPod;
+            for (int i = 0; i < targets.Count; i++)
             {
-                int index = (startIndex + i) % readyTargets.Count;
-                string candidateIp = readyTargets[index];
-                int active = activeByTarget.TryGetValue(candidateIp, out var count) ? count : 0;
-
-                if (active >= maxPerPod)
-                {
-                    continue;
-                }
-
-                double score = active;
-                if (score < bestScore)
-                {
-                    bestIp = candidateIp;
-                    bestScore = score;
-                }
+                int index = (start + i) % targets.Count;
+                int active = activeByTarget.GetValueOrDefault(targets[index]);
+                if (active >= minimum || string.IsNullOrWhiteSpace(targets[index])) continue;
+                best = index;
+                minimum = active;
+                if (minimum == 0) break;
             }
-
-            if (bestIp != null)
-            {
-                return bestIp;
-            }
-
-            // Tous les pods sont saturés
-            return "";
+            return best;
         }
 
         private static int AdvanceRoundRobin(string deployment, List<string> readyTargets)
