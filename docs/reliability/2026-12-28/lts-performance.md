@@ -1,5 +1,8 @@
 # SlimFaas LTS performance check, 28 December 2026
 
+The [follow-up with matched builds](lts-follow-up.md) reports the longer 4 KiB
+tests, the Raft sampling fix, the file cleanup trace and the Local and memory results.
+
 **FAIL for HTTP non-regression.** The candidate from [PR #642](https://github.com/SlimPlanet/SlimFaas/pull/642) missed the 4 KiB synchronous p99 budget in five of six evaluable comparisons with [0.94.0](https://github.com/SlimPlanet/SlimFaas/releases/tag/0.94.0). Two more comparisons lacked valid Raft data. Every evaluable 2 MiB steady case passed. The [release performance issue](https://github.com/SlimPlanet/SlimFaas/issues/398) remains open.
 
 The largest recurring difference is sensitive to the direct control. At 4 KiB the median raw gateway p99 across repetitions was 3.25 ms for the release and 3.27 ms for the candidate. A faster direct request can increase the measured overhead even when the gateway itself gets faster. The data support withholding LTS sign-off. They do not isolate a defect in the routing change.

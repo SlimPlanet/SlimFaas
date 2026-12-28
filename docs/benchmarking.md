@@ -4,7 +4,12 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
-The [28 December 2026 LTS performance check](reliability/2026-12-28/lts-performance.md)
+The [LTS follow-up](reliability/2026-12-28/lts-follow-up.md) compares matched
+Native AOT builds over 60-second windows. Five of eight HTTP comparisons
+failed. It also examines admission waits, Raft sampling, file cleanup and
+resident memory after nine queue drains.
+
+The [initial 28 December 2026 LTS performance check](reliability/2026-12-28/lts-performance.md)
 compares the candidate from PR #642 with 0.94.0 on three Native AOT nodes.
 Five of eight HTTP comparisons failed, two lacked Raft evidence and one passed.
 The report includes the direct and proxied p99 values, delivery checks and a
@@ -774,11 +779,14 @@ complete sync, async, paced/burst and scaling evidence without requiring the
 or failed reference produces **INCONCLUSIVE** (exit 2), never a passing result.
 
 Async resource collection waits for a fresh diagnostics sample on every node
-before sending measured requests. CPU and RSS come from the live process
-collectors across load and delivery drain. After drain, the collector waits for
-each node's five-second diagnostics exporter to refresh before reading the final
-Raft counter. This wait is outside the timed load and the CPU/RSS window; the
-Raft delta includes background entries within that exporter window. It does not
+before sending measured requests and again after delivery drain. The runtime
+publishes the five-second diagnostic CPU gauge after the queue and Raft gauges.
+At both boundaries, the collector starts a new scrape after every node's
+diagnostic CPU has advanced. This avoids using a scrape that read the Raft
+counter before the update and the CPU marker after it. Zero deltas remain
+visible. CPU and RSS come from live process collectors during load and drain.
+The final refresh wait falls outside that window. The Raft delta includes
+background entries within the exporter window. The wait does not
 extend the 180-second delivery deadline. Initial, final process and final
 diagnostics snapshots, including per-node timestamps and counters, are retained
 in `AsyncResources` / focused-workload `Resources` for audit. A missing counter,
