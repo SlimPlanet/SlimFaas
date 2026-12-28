@@ -4,6 +4,92 @@ namespace SlimData.Tests;
 
 public sealed class MultiRateAdaptiveBatcherTests
 {
+    [Theory]
+    [InlineData(1)]
+    [InlineData(16)]
+    [InlineData(64)]
+    [InlineData(128)]
+    [InlineData(256)]
+    [InlineData(512)]
+    [InlineData(1000)]
+    [InlineData(4096)]
+    public void Deadline_minimum_follows_the_fifo_through_partial_drains(int depth)
+    {
+        for (int shape = 0; shape < 5; shape++)
+        {
+            var deadlines = new BatchDeadlines();
+            var fifo = new Queue<long?>();
+            var sorted = new SortedDictionary<long, int>();
+            for (int i = 0; i < depth * 2; i++)
+            {
+                long? value = shape switch
+                {
+                    0 => i,
+                    1 => 42,
+                    2 => i * 31 % 73,
+                    3 when i % 2 == 0 => i * 31 % 73,
+                    _ => null
+                };
+                fifo.Enqueue(value);
+                if (value is { } timestamp)
+                {
+                    deadlines.Add(timestamp);
+                    sorted[timestamp] = sorted.GetValueOrDefault(timestamp) + 1;
+                }
+                if (fifo.Count > depth) Pop();
+                Check();
+            }
+            while (fifo.Count > 0) Pop();
+
+            void Check() => Assert.Equal(sorted.Count == 0 ? (long?)null : sorted.First().Key, deadlines.Earliest);
+            void Pop()
+            {
+                if (fifo.Dequeue() is { } timestamp)
+                {
+                    deadlines.Remove(timestamp);
+                    if (--sorted[timestamp] == 0) sorted.Remove(timestamp);
+                }
+                Check();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Partial_drains_keep_fifo_and_the_next_deadline_when_an_item_is_cancelled()
+    {
+        var time = new ManualTimeProvider();
+        var batches = new List<int[]>();
+        await using var batcher = new MultiRateAdaptiveBatcher(timeProvider: time);
+        batcher.RegisterKind<int, int>("jobs", (items, _) =>
+        {
+            batches.Add(items.ToArray());
+            return Task.FromResult(items);
+        }, maxBatchSize: 3, maxBatchBytes: 4, sizeEstimatorBytes: static _ => 2,
+           timingProvider: static () => new(TimeSpan.FromMilliseconds(100), TimeSpan.Zero));
+        Task<int> Add(int value, int? wait = null, CancellationToken token = default) =>
+            batcher.EnqueueAsync<int, int>("jobs", value, new(wait is { } ms ? TimeSpan.FromMilliseconds(ms) : null), token);
+
+        await Add(0).WaitAsync(TimeSpan.FromSeconds(5));
+        using var cancel = new CancellationTokenSource();
+        var first = Add(1);
+        var cancelled = Add(2, 5, cancel.Token);
+        var third = Add(3, 5);
+        var fourth = Add(4, 30);
+        var fifth = Add(5, 15);
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        await time.WaitForTimerAsync(TimeSpan.FromMilliseconds(5));
+        time.Advance(TimeSpan.FromMilliseconds(5));
+        await Task.WhenAll(first, third).WaitAsync(TimeSpan.FromSeconds(5));
+        await time.WaitForTimerAsync(TimeSpan.FromMilliseconds(15));
+        Assert.False(fourth.IsCompleted);
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        await Task.WhenAll(fourth, fifth).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([1, 3], batches[1]);
+        Assert.Equal([4, 5], batches[2]);
+        Assert.Equal(0, Assert.Single(batcher.GetQueueStatistics()).Bytes);
+    }
+
     [Fact]
     public async Task Rejects_item_larger_than_queue_byte_limit()
     {

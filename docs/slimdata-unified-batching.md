@@ -47,6 +47,13 @@ shorten the coalescing window, but it never overtakes normal operations already
 in front of it: the complete FIFO prefix is flushed together. Durability,
 producer sequencing, and the Raft format are unchanged.
 
+The worker tracks upcoming deadlines in FIFO order, dropping an older
+deadline from this auxiliary list when a later item must flush sooner.
+Equal deadlines keep their multiplicity. A partial drain updates the minimum
+without scanning the remaining commands. Entries without deadlines use no
+space in this list. The request queue retains every command until the
+worker drains it or shuts down.
+
 ### Queue state and ownership
 
 The HTTP worker submits up to 128 consecutive completions for one function
