@@ -279,6 +279,7 @@ public sealed class AdmissionState(TimeProvider? timeProvider = null)
         }
         _samples[key] = sample;
         if (local) _ordered.Add((sample.Sequence, sample));
+        if (_loads.TryGetValue(sample.Function, out var load)) load.WakeLocalWaiters();
         Changed.Pulse();
         return true;
     }
@@ -342,60 +343,106 @@ internal sealed class FunctionLoad
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, int> _active = new(StringComparer.Ordinal);
-    private LinkedList<long>? _waiting;
+    internal sealed class Waiter(long ordinal)
+    {
+        internal long Ordinal { get; } = ordinal;
+        internal TaskCompletionSource? Available { get; set; }
+    }
+
+    private LinkedList<Waiter>? _waiting;
     private int _executing;
     private int _cursor;
     private int _claiming;
 
     internal HttpDemand Snapshot() { lock (_gate) return new(_waiting?.Count ?? 0, _executing - _claiming); }
 
-    internal LinkedListNode<long>? TryWait(int maximum)
+    internal LinkedListNode<Waiter>? TryWait(int maximum)
     {
         lock (_gate)
         {
             if ((_waiting?.Count ?? 0) >= maximum) return null;
             _waiting ??= new();
-            return _waiting.AddLast((_waiting.Last?.Value ?? 0) + 1);
+            return _waiting.AddLast(new Waiter((_waiting.Last?.Value.Ordinal ?? 0) + 1));
         }
     }
 
     // Only the oldest window competes for strict claims. Later arrivals cannot
     // repeatedly overtake blocked requests on every capacity notification.
-    internal bool CanAttempt(LinkedListNode<long>? waiter, int parallelism)
+    internal bool CanAttempt(LinkedListNode<Waiter>? waiter, int parallelism)
     {
         lock (_gate)
         {
             if (_waiting?.First is not { } first || _waiting.Count < parallelism) return true;
-            return waiter is not null && waiter.Value - first.Value < parallelism;
+            return waiter is not null && waiter.Value.Ordinal - first.Value.Ordinal < parallelism;
         }
     }
 
-    internal void StopWaiting(LinkedListNode<long> waiter, bool confirmed = false)
+    // Arm before checking capacity so a release between selection and suspension is visible.
+    internal Task ObserveLocalSlot(Waiter waiter)
+    {
+        lock (_gate)
+        {
+            if (waiter.Available is null || waiter.Available.Task.IsCompleted)
+                waiter.Available = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return waiter.Available.Task;
+        }
+    }
+
+    // A new sample can reopen several slots at once. A single completion frees only one.
+    internal void WakeLocalWaiters()
+    {
+        lock (_gate)
+        {
+            if (_waiting is null) return;
+            foreach (var waiter in _waiting) waiter.Available?.TrySetResult();
+        }
+    }
+
+    private void WakeNextLocalWaiter()
+    {
+        if (_waiting is null) return;
+        foreach (var waiter in _waiting)
+            if (waiter.Available?.TrySetResult() == true) return;
+    }
+
+    internal void StopWaiting(LinkedListNode<Waiter> waiter, bool confirmed = false)
     {
         lock (_gate)
         {
             if (confirmed) _claiming--;
             _waiting!.Remove(waiter);
+            if (!confirmed && waiter.Value.Available?.Task.IsCompleted == true) WakeNextLocalWaiter();
         }
     }
 
     internal PodInformation? TryStart(DeploymentInformation f, AdmissionState state,
         Func<PodInformation, bool>? eligible = null, bool waiting = false, int available = int.MaxValue)
+        => TryStart(f, state, out _, eligible, waiting, available);
+
+    internal PodInformation? TryStart(DeploymentInformation f, AdmissionState state, out DispatchWindow? dispatches,
+        Func<PodInformation, bool>? eligible, bool waiting, int available)
     {
+        dispatches = null;
         lock (_gate)
         {
             // A wake-up can expose just one free slot to the entire local wait queue.
             if (waiting && _claiming >= available) return null;
             if (!f.EndpointReady || f.Pods.Count == 0 || _executing >= f.NumberParallelRequest) return null;
-            int offset = -1, selectedCount = int.MaxValue, selectedLimit = 0;
+            int offset = -1, selectedCount = int.MaxValue, selectedLimit = 0, earlierLimit = 0;
             for (int i = 0; i < f.Pods.Count; i++)
             {
                 var pod = f.Pods[(_cursor + i) % f.Pods.Count];
                 if (!AdmissionState.Ready(pod)) continue;
                 int count = _active.GetValueOrDefault(AdmissionState.Identity(pod));
-                if (count >= selectedCount) continue;
+                if (count >= selectedCount)
+                {
+                    // This pod's capacity was not read. Keep the tie check conservative.
+                    earlierLimit = f.NumberParallelRequestPerPod;
+                    continue;
+                }
                 int limit = state.Limit(f, pod, false, out _);
                 if (count >= limit || eligible is not null && !eligible(pod)) continue;
+                earlierLimit = Math.Max(earlierLimit, selectedLimit);
                 offset = i;
                 selectedCount = count;
                 selectedLimit = limit;
@@ -405,7 +452,7 @@ internal sealed class FunctionLoad
 
             // Keep least-connections ordering for unequal loads. An earlier pod
             // with more calls can tie the winner only at exactly the same utilization.
-            if (selectedCount > 0 && selectedLimit < f.NumberParallelRequestPerPod)
+            if (offset > 0 && selectedCount > 0 && selectedLimit < earlierLimit)
             {
                 for (int i = 0; i < offset; i++)
                 {
@@ -424,7 +471,9 @@ internal sealed class FunctionLoad
             int index = (_cursor + offset) % f.Pods.Count;
             var selected = f.Pods[index];
             _cursor = (index + 1) % f.Pods.Count;
-            _active[AdmissionState.Identity(selected)] = selectedCount + 1;
+            var uid = AdmissionState.Identity(selected);
+            _active[uid] = selectedCount + 1;
+            dispatches = GetDispatchWindow(uid, state.Clock);
             _executing++;
             if (waiting) _claiming++;
             return selected;
@@ -435,12 +484,14 @@ internal sealed class FunctionLoad
 
     internal DispatchWindow DispatchesFor(string uid, TimeProvider clock)
     {
-        lock (_gate)
-        {
-            _dispatches ??= new(StringComparer.Ordinal);
-            if (!_dispatches.TryGetValue(uid, out var window)) _dispatches.Add(uid, window = new(clock));
-            return window;
-        }
+        lock (_gate) return GetDispatchWindow(uid, clock);
+    }
+
+    private DispatchWindow GetDispatchWindow(string uid, TimeProvider clock)
+    {
+        _dispatches ??= new(StringComparer.Ordinal);
+        if (!_dispatches.TryGetValue(uid, out var window)) _dispatches.Add(uid, window = new(clock));
+        return window;
     }
 
     internal long RecentDispatches(string uid, long nowMs)
@@ -475,7 +526,7 @@ internal sealed class FunctionLoad
         }
     }
 
-    internal void Finish(string uid, bool waiting = false)
+    internal void Finish(string uid, bool waiting = false, bool notify = true)
     {
         lock (_gate)
         {
@@ -484,6 +535,7 @@ internal sealed class FunctionLoad
             else _active[uid] = count - 1;
             _executing--;
             if (waiting) _claiming--;
+            if (notify) WakeNextLocalWaiter();
         }
     }
 }
