@@ -179,6 +179,47 @@ internal sealed class IndexedQueue
         }
     }
 
+    private static QueueElement NewMessage(SlimDataBatchOperation push) =>
+        new(push.Value, push.ElementId, push.NowTicks, push.RetryTimeoutSeconds,
+            push.Retries.ToImmutableArray(), [], push.HttpStatusRetries.ToImmutableHashSet());
+
+    internal IndexedQueue Append(ReadOnlySpan<SlimDataBatchOperation> pushes)
+    {
+        if (pushes.Length == 1)
+            return _ids.ContainsKey(pushes[0].ElementId) ? this : Set(NewMessage(pushes[0]));
+
+        // Only new, never-attempted messages enter these three indexes.
+        // Builders cannot escape the command or mutate an already published view.
+        var ids = _ids.ToBuilder();
+        var items = _items.ToBuilder();
+        var ready = _ready.ToBuilder();
+        var copy = (IndexedQueue)MemberwiseClone();
+        SlimDataBatchOperation? previous = null;
+        QueueElement? last = null;
+        foreach (var push in pushes)
+        {
+            if (ids.ContainsKey(push.ElementId)) continue;
+            // Reuse only immutable metadata from the last insertion in this run.
+            var element = previous is not null && push.Retries.AsSpan().SequenceEqual(previous.Retries) &&
+                          push.HttpStatusRetries.AsSpan().SequenceEqual(previous.HttpStatusRetries)
+                ? new QueueElement(push.Value, push.ElementId, push.NowTicks, push.RetryTimeoutSeconds,
+                    last!.TimeoutRetriesSeconds, [], last.HttpStatusRetries)
+                : NewMessage(push);
+            previous = push;
+            last = element;
+            long ordinal = copy._next++;
+            ids.Add(element.Id, ordinal);
+            items.Add(ordinal, element);
+            ready.Add(ordinal);
+            copy.Bytes += element.Value.Length;
+        }
+        if (copy._next == _next) return this;
+        copy._ids = ids.ToImmutable();
+        copy._items = items.ToImmutable();
+        copy._ready = ready.ToImmutable();
+        return copy;
+    }
+
     internal IndexedQueue Set(QueueElement item)
     {
         var copy = (IndexedQueue)MemberwiseClone();

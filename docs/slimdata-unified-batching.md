@@ -30,6 +30,12 @@ contains:
 - `RequestId`: stable identifier retained across transport retries;
 - an ordered array of mutations, each with its own request ID.
 
+Adjacent pushes to one queue build the ID, item and ready indexes together.
+Only immutable retry data from the preceding insertion can be shared.
+The interpreter publishes a new immutable view before the next different
+operation, so a pop in the same log entry sees the preceding pushes.
+Replay uses the same producer sequence checks and snapshot format.
+
 The leader's single-reader queue determines the total RAFT log order. Several
 producer batches can be coalesced into one composite log entry, but requests
 and their mutations are applied in queue order.

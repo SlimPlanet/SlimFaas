@@ -697,38 +697,35 @@ public static class SlimDataInterpreter
                 continue;
             }
 
-            var end = i + 1;
-            while (end < request.Operations.Length &&
-                   request.Operations[end].Kind == SlimDataBatchOperationKind.ListLeftPush)
+            // Publish once for the adjacent push run. Stop at every other operation:
+            // a pop in the same Raft entry must see all and only preceding pushes.
+            var snapshot = state.Capture();
+            var queues = snapshot.Indexes;
+            while (i < request.Operations.Length && request.Operations[i].Kind == SlimDataBatchOperationKind.ListLeftPush)
             {
-                end++;
-            }
-
-            List<ListLeftPushBatchCommand.BatchItem> items = [with(capacity: end - i)];
-            for (var index = i; index < end; index++)
-            {
-                SlimDataBatchOperation operation = request.Operations[index];
-                items.Add(new ListLeftPushBatchCommand.BatchItem
+                string key = request.Operations[i].Key;
+                int start = i;
+                do
                 {
-                    Key = operation.Key,
-                    Identifier = operation.ElementId,
-                    NowTicks = operation.NowTicks,
-                    RetryTimeout = operation.RetryTimeoutSeconds,
-                    Retries = operation.Retries.ToList(),
-                    HttpStatusCodesWorthRetrying = operation.HttpStatusRetries.ToList(),
-                    Value = operation.Value
-                });
-                results[index] = new SlimDataBatchOperationResult
-                {
-                    Kind = operation.Kind,
-                    RequestId = operation.RequestId,
-                    Applied = true,
-                    ElementId = operation.ElementId
-                };
-            }
+                    var operation = request.Operations[i];
+                    results[i++] = new SlimDataBatchOperationResult
+                    {
+                        Kind = operation.Kind,
+                        RequestId = operation.RequestId,
+                        Applied = true,
+                        ElementId = operation.ElementId
+                    };
+                }
+                while (i < request.Operations.Length && request.Operations[i].Kind == SlimDataBatchOperationKind.ListLeftPush &&
+                       request.Operations[i].Key == key);
 
-            Apply(DoListLeftPushBatchAsync(new ListLeftPushBatchCommand { Items = items }, state));
-            i = end;
+                var queue = queues.GetValueOrDefault(key, IndexedQueue.Empty);
+                var updated = queue.Append(request.Operations.AsSpan(start, i - start));
+                if (updated != queue)
+                    queues = queues.SetItem(key, updated);
+            }
+            if (queues != snapshot.Indexes)
+                state.Replace(new(snapshot.Hashsets, snapshot.KeyValues, queues));
         }
 
         var response = new SlimDataCommandBatchResponse
@@ -874,28 +871,6 @@ public static class SlimDataInterpreter
                         DictionaryKey = operation.DictionaryKey
                     },
                     state));
-                break;
-
-            case SlimDataBatchOperationKind.ListLeftPush:
-                Apply(DoListLeftPushBatchAsync(
-                    new ListLeftPushBatchCommand
-                    {
-                        Items =
-                        [
-                            new ListLeftPushBatchCommand.BatchItem
-                            {
-                                Key = operation.Key,
-                                Identifier = operation.ElementId,
-                                NowTicks = operation.NowTicks,
-                                RetryTimeout = operation.RetryTimeoutSeconds,
-                                Retries = operation.Retries.ToList(),
-                                HttpStatusCodesWorthRetrying = operation.HttpStatusRetries.ToList(),
-                                Value = operation.Value
-                            }
-                        ]
-                    },
-                    state));
-                result.ElementId = operation.ElementId;
                 break;
 
             case SlimDataBatchOperationKind.ListRightPop:

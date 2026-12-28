@@ -55,6 +55,111 @@ public sealed class SlimDataCommandBatchTests
     }
 
     [Fact]
+    public async Task Push_and_partial_pop_share_one_entry_and_replay_after_snapshot_without_a_second_attempt()
+    {
+        const string key = "Queue:jobs";
+        var pushes = Enumerable.Range(0, 4).Select(i => new SlimDataBatchOperation
+        {
+            Kind = SlimDataBatchOperationKind.ListLeftPush, Key = key,
+            ElementId = $"id-{i}", RequestId = $"push-{i}", NowTicks = 10,
+            Value = [(byte)i, 255], RetryTimeoutSeconds = 60,
+            Retries = i == 2 ? [3] : [1, 2], HttpStatusRetries = [500, 503]
+        }).ToArray();
+        var pop = Operation(SlimDataBatchOperationKind.ListRightPop, "pop", key);
+        pop.Count = 2;
+        pop.TransactionId = "tx";
+        pop.ReservedIps = ["pod-b", "pod-d"];
+        pop.NowTicks = 11;
+        var consumer = NewRequest(pop);
+        consumer.ProducerId = "consumer";
+        consumer.RequestId = "dequeue";
+        var command = new ExecuteBatchCommand
+        {
+            Payload = SlimDataRaftBatchEnvelopeCodec.Serialize(new()
+            {
+                Requests = [NewRequest(pushes), consumer]
+            })
+        };
+        var original = NewState();
+        var earlier = original.Capture();
+        await ApplyAndCheck(original, false);
+        Assert.Empty(earlier.Indexes);
+        await ApplyAndCheck(NewState(), false);
+
+        await using var stream = new MemoryStream();
+        await SlimDataSnapshotSerializer.WriteAsync(DotNext.IO.IAsyncBinaryWriter.Create(stream, new byte[256]),
+            original.Capture(), CancellationToken.None);
+        stream.Position = 0;
+        var restored = NewState();
+        restored.Replace(await SlimDataSnapshotSerializer.ReadAsync(
+            DotNext.IO.IAsyncBinaryReader.Create(stream, new byte[256]), CancellationToken.None));
+        await ApplyAndCheck(restored, true);
+
+        async Task ApplyAndCheck(SlimDataState state, bool duplicate)
+        {
+            var context = new SlimDataCommandBatchContext();
+            await SlimDataInterpreter.DoExecuteBatchAsync(command, state, context);
+            Assert.All(context.Responses, r => Assert.Equal(duplicate, r.Duplicate));
+            var deliveries = Assert.Single(context.Responses[1].Results).QueueItems!;
+            Assert.Equal(["id-0", "id-1"], deliveries.Select(d => d.Id));
+            Assert.Equal(pop.ReservedIps, deliveries.Select(d => d.ReservedIp));
+            var queue = state.Queue(key);
+            Assert.Equal(4, queue.Count);
+            Assert.Equal(8, queue.Bytes);
+            Assert.Equal(["id-2", "id-3"], queue.Ready(11, 4).Select(d => d.Id));
+            Assert.Equal(["id-0", "id-1"], queue.Transaction("tx").Select(d => d.Id));
+            for (int i = 0; i < pushes.Length; i++)
+            {
+                var item = queue.Find(pushes[i].ElementId)!;
+                Assert.Equal(pushes[i].Value, item.Value.ToArray());
+                Assert.Equal(pushes[i].Retries, item.TimeoutRetriesSeconds);
+                Assert.True(item.HttpStatusRetries.SetEquals(pushes[i].HttpStatusRetries));
+                Assert.Equal(i < 2 ? 1 : 0, item.NumberOfTries());
+                if (i < 2) Assert.Equal(pop.ReservedIps[i], item.GetLastReservedIp());
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Push_runs_keep_old_views_and_deduplicate_only_within_their_queue()
+    {
+        static SlimDataBatchOperation Push(string key, string id, byte value) => new()
+        {
+            Kind = SlimDataBatchOperationKind.ListLeftPush,
+            Key = key, ElementId = id, RequestId = $"push-{value}", NowTicks = 10,
+            Value = [value], Retries = [1, 2], HttpStatusRetries = [500, 503]
+        };
+
+        var state = NewState();
+        var initial = IndexedQueue.Empty.Append([Push("a", "old", 0)]);
+        state.Queues = state.Queues.SetItem("a", initial.Items.ToImmutableArray());
+        var earlier = state.Capture();
+        var response = await ApplyAsync(state, NewRequest(
+            Push("a", "old", 1), Push("a", "one", 2), Push("a", "one", 3),
+            Push("b", "one", 4), Push("a", "two", 5), Push("a", "three", 6)));
+        Assert.Equal(6, response.Results.Length);
+        Assert.Equal([0, 2, 5, 6], state.Queue("a").Ready(10, 10).Select(e => (int)e.Value.Span[0]));
+        Assert.Equal(4, Assert.Single(state.Queue("b").Items).Value.Span[0]);
+        Assert.Equal(4, state.Queue("a").Bytes);
+        Assert.Equal("old", Assert.Single(earlier.Indexes["a"].Items).Id);
+        Assert.Single(earlier.Indexes);
+
+        var first = Push("c", "one", 1);
+        var second = Push("c", "two", 2);
+        var different = Push("c", "three", 3);
+        different.HttpStatusRetries = [429];
+        var appended = initial.Append([first, second, different]);
+        first.Retries[0] = 60;
+        second.HttpStatusRetries[0] = 400;
+        Assert.Single(initial.Items);
+        Assert.Same(appended, appended.Append([first, second]));
+        Assert.Equal(new[] { 1, 2 }, appended.Find("one")!.TimeoutRetriesSeconds);
+        Assert.Equal(new[] { 1, 2 }, appended.Find("two")!.TimeoutRetriesSeconds);
+        Assert.True(appended.Find("two")!.HttpStatusRetries.SetEquals([500, 503]));
+        Assert.True(appended.Find("three")!.HttpStatusRetries.SetEquals([429]));
+    }
+
+    [Fact]
     public async Task Pop_results_include_only_the_running_transaction_and_keep_payload_ownership_and_order()
     {
         long now = DateTime.UtcNow.Ticks;
