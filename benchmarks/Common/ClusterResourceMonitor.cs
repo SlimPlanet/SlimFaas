@@ -101,7 +101,13 @@ internal sealed class ClusterResourceMonitor : IAsyncDisposable
             ValidateContinuity(last, current);
             if (current.Nodes.Zip(previous.Nodes).All(pair =>
                     pair.First.DiagnosticsCpuSeconds > pair.Second.DiagnosticsCpuSeconds))
-                return current;
+            {
+                // A scrape can read Raft before the tick and its CPU marker afterwards.
+                // Start a separate scrape after every node has published the marker.
+                ClusterResourceSnapshot confirmed = await ReadAsync(client, nodeUrls, token).ConfigureAwait(false);
+                ValidateContinuity(current, confirmed);
+                return confirmed;
+            }
             last = current;
             await Task.Delay(250, token).ConfigureAwait(false);
         }

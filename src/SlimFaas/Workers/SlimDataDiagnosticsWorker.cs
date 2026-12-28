@@ -109,10 +109,7 @@ public sealed class SlimDataDiagnosticsWorker(
             "SlimData process private memory in bytes");
         gauges.SetGaugeValue("slimdata_process_managed_heap_bytes", GC.GetTotalMemory(forceFullCollection: false),
             "SlimData managed heap in bytes");
-        gauges.SetGaugeValue(
-            "slimdata_process_cpu_seconds_total",
-            process.TotalProcessorTime.TotalSeconds,
-            "Total CPU time consumed by the SlimData process in seconds");
+        double cpuSeconds = process.TotalProcessorTime.TotalSeconds;
 
         var state = persistentState.GetStateMetrics();
         gauges.SetGaugeValue("slimdata_state_payload_bytes", state.PayloadBytes,
@@ -397,6 +394,10 @@ public sealed class SlimDataDiagnosticsWorker(
             commandBatch.LastPayloadBytes,
             "Estimated HTTP payload bytes included in the latest composite RAFT entry");
 
+        // Resource monitors use a change in diagnostic CPU as the refresh marker.
+        // Publish it only after the queue and Raft gauges for this tick are visible.
+        gauges.SetGaugeValue("slimdata_process_cpu_seconds_total", cpuSeconds,
+            "Total CPU time consumed by the SlimData process in seconds");
         RecordCgroupMemory();
     }
 
