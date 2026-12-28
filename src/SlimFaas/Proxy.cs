@@ -140,20 +140,22 @@ namespace SlimFaas
 
         public IList<string> ReserveNextIPs(int maxPerPod, int count, IReadOnlyCollection<string> alreadyUsedIps)
         {
-            var reserved = new List<string>(Math.Max(0, count));
-            // Copie mutable que l'on enrichit au fur et à mesure pour simuler la réservation.
-            var working = new List<string>(alreadyUsedIps);
+            if (count <= 0 || GetDeployment() is not { } deployment)
+                return [];
 
+            // Keep the same pod view for the batch. Update its load incrementally
+            // instead of recounting all earlier reservations for every slot.
+            var readyTargets = ReadyTargets(deployment);
+            var activeByTarget = CountActiveTargets(alreadyUsedIps);
+            var reserved = new List<string>(count);
             for (var i = 0; i < count; i++)
             {
-                var ip = GetNextIP(maxPerPod, working);
-                if (string.IsNullOrWhiteSpace(ip))
-                {
+                string target = SelectBestTarget(deployment.Deployment, readyTargets, maxPerPod, activeByTarget);
+                if (string.IsNullOrWhiteSpace(target))
                     break;
-                }
 
-                reserved.Add(ip);
-                working.Add(ip);
+                reserved.Add(target);
+                activeByTarget[target] = activeByTarget.GetValueOrDefault(target) + 1;
             }
 
             return reserved;
@@ -287,41 +289,32 @@ namespace SlimFaas
                 return "";
             }
 
-            var readyTargets = new List<string>(deploymentInformation.Pods.Count);
-            foreach (PodInformation pod in deploymentInformation.Pods)
-            {
-                if (pod.Ready == true)
-                {
-                    readyTargets.Add(RoutingTarget(pod));
-                }
-            }
-
-            if (readyTargets.Count == 0)
-            {
-                return "";
-            }
-
-            // Comptage des requêtes actives par pod, dérivé directement de l'état fourni
-            // (ex: IPs réservées par les éléments "Running" en DB).
-            var activeByTarget = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            if (alreadyUsedIps != null)
-            {
-                foreach (var target in alreadyUsedIps)
-                {
-                    if (string.IsNullOrWhiteSpace(target))
-                    {
-                        continue;
-                    }
-                    activeByTarget[target] =
-                        activeByTarget.TryGetValue(target, out var count) ? count + 1 : 1;
-                }
-            }
-
             return SelectBestTarget(
                 deploymentInformation.Deployment,
-                readyTargets,
+                ReadyTargets(deploymentInformation),
                 maxPerPod,
-                activeByTarget);
+                CountActiveTargets(alreadyUsedIps));
+        }
+
+        private static List<string> ReadyTargets(DeploymentInformation deployment)
+        {
+            var targets = new List<string>(deployment.Pods.Count);
+            foreach (PodInformation pod in deployment.Pods)
+                if (pod.Ready == true)
+                    targets.Add(RoutingTarget(pod));
+            return targets;
+        }
+
+        private static Dictionary<string, int> CountActiveTargets(IReadOnlyCollection<string>? alreadyUsedIps)
+        {
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (alreadyUsedIps is null)
+                return counts;
+
+            foreach (string target in alreadyUsedIps)
+                if (!string.IsNullOrWhiteSpace(target))
+                    counts[target] = counts.GetValueOrDefault(target) + 1;
+            return counts;
         }
 
         private static string SelectBestTarget(

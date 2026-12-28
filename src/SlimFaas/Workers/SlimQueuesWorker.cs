@@ -242,9 +242,18 @@ public class SlimQueuesWorker(
                 if (!hasReadyContainer || !function.EndpointReady)
                     continue;
 
+                int maximumMessages = Math.Min(availableSlots, queueState.Available);
+                if (maximumMessages > 1 && !UsesAdmission(function))
+                {
+                    // More pushes can commit between this snapshot and the replicated pop.
+                    // Offer up to one more batch of the observed size, bounded by free slots.
+                    // The state machine reserves only ready items at apply time.
+                    maximumMessages += Math.Min(maximumMessages, availableSlots - maximumMessages);
+                }
+
                 await DispatchRequestsAsync(
                     active,
-                    Math.Min(availableSlots, queueState.Available),
+                    maximumMessages,
                     queueState.RunningReservations,
                     function,
                     leadership, stoppingToken).ConfigureAwait(false);

@@ -450,6 +450,46 @@ public sealed class AsyncQueueWorkerTests
         finally { await worker.StopAsync(CancellationToken.None); }
     }
 
+    [Theory]
+    [InlineData(2, 8, 0, 4)]
+    [InlineData(2, 3, 0, 3)]
+    [InlineData(3, 5, 1, 4)]
+    [InlineData(1, 8, 0, 1)]
+    [InlineData(8, 4, 1, 3)]
+    [InlineData(8, 20, 1, 9)]
+    public async Task Dequeue_allows_arrivals_during_a_burst_within_free_slots(
+        int available, int parallelism, int running, int expected)
+    {
+        var signal = new SlimDataQueueSignal();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requested = new TaskCompletionSource<(int Count, IList<string>? Targets)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var queue = new Mock<ISlimFaasQueue>();
+        QueueRunningReservation[] reservations = running == 0 ? [] : [new("active", "10.0.0.42")];
+        queue.Setup(value => value.GetDispatchStateAsync("function"))
+            .ReturnsAsync(new QueueDispatchState(available, running, 0, reservations));
+        queue.Setup(value => value.DequeueAsync("function", It.IsAny<int>(), It.IsAny<IList<string>?>()))
+            .Callback<string, int, IList<string>?>((_, count, targets) => requested.TrySetResult((count, targets)))
+            .ReturnsAsync([]);
+        using var worker = BuildWorker(queue.Object, signal, Task.CompletedTask,
+            readyObserved: ready, parallelism: parallelism);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            signal.Pulse();
+            var (count, targets) = await requested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(expected, count);
+            Assert.NotNull(targets);
+            Assert.Equal(expected, targets.Count);
+            Assert.All(targets, target => Assert.Equal("10.0.0.42", target));
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
     [Fact]
     public async Task Durable_signal_wakes_worker_and_uses_one_lightweight_snapshot()
     {
