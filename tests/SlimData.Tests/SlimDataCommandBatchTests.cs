@@ -8,6 +8,26 @@ namespace SlimData.Tests;
 
 public sealed class SlimDataCommandBatchTests
 {
+    [Fact]
+    public async Task Shutdown_resolves_the_head_producer_even_during_coalescing()
+    {
+        var cluster = Moq.Mock.Of<DotNext.Net.Cluster.Consensus.Raft.IRaftCluster>();
+        for (int i = 0; i < 32; i++)
+        {
+            var coordinator = new SlimDataCommandBatchCoordinator(cluster,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<SlimDataCommandBatchCoordinator>.Instance);
+            var pending = coordinator.EnqueueAsync(NewRequest(KeyValue("set", "key", "value")), 100,
+                CancellationToken.None);
+            await Task.Yield();
+            await coordinator.DisposeAsync();
+            var failure = await Record.ExceptionAsync(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.NotNull(failure);
+            Assert.IsNotType<TimeoutException>(failure);
+            Assert.Equal(0, coordinator.GetStatistics().QueueRequests);
+            Assert.Equal(0, coordinator.GetStatistics().QueueBytes);
+        }
+    }
+
     [Theory]
     [InlineData(0, false)]
     [InlineData(1, false)]
