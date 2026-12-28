@@ -842,6 +842,13 @@ python3 .bin/run-platform-matrix.py --config artifacts/platform-macos.json \
   --output artifacts/platform-macos
 ```
 
+To observe more low-rate wake-ups in each HTTP role, add
+`"workload_args": ["--async-paced-messages", "600"]` to the matrix configuration
+and run with `--blocks http`. Append the two arguments to an existing
+`workload_args` array if present. The driver accepts 1 to 100,000 messages
+and defaults to 100. The interval stays at 100 ms and the burst stays at
+1,000 messages. Use the same count for both builds in a new output directory.
+
 The matrix writes every run and all four cross-comparisons. Contradictory
 guardrails against the two surrounding references trigger one complete ABBA
 repeat for that block; both attempts remain available. `--resume` continues an

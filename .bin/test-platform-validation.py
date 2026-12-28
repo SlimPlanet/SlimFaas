@@ -63,6 +63,26 @@ class MemoryLabTarget(BaseHTTPRequestHandler):
 class PlatformTests(unittest.TestCase):
     LOG_WINDOW_START = calendar.timegm((2026, 11, 15, 12, 0, 0))
 
+    def test_platform_http_paced_count_only_overrides_driver_when_requested(self):
+        arguments = ["workload", "--suite", "http", "--runtime", "runtime", "--benchmark", "driver.dll",
+                     "--memorylab", "lab", "--output", "results"]
+        option = "--async-paced-messages"
+        for count in (None, "1", "600", "100000"):
+            extra = [] if count is None else [option, count]
+            with self.subTest(count=count), patch.object(sys, "argv", arguments + extra):
+                options = WORKLOAD.parse_arguments()
+                command = WORKLOAD.http_command(options, "entry", "direct", ["node"])
+                if count is None:
+                    self.assertNotIn(option, command)
+                else:
+                    self.assertEqual(1, command.count(option))
+                    self.assertEqual(count, command[command.index(option) + 1])
+        for count in ("0", "100001"):
+            with self.subTest(count=count), patch.object(sys, "argv", arguments + [option, count]), \
+                    patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                WORKLOAD.parse_arguments()
+            self.assertEqual(2, error.exception.code)
+
     def test_receipt_fixture_accepts_a_64_connection_burst_before_handlers_start(self):
         class EmptyHandler(BaseRequestHandler):
             def handle(self):
