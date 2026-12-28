@@ -4,6 +4,12 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+The [28 December 2026 LTS performance check](reliability/2026-12-28/lts-performance.md)
+compares the candidate from PR #642 with 0.94.0 on three Native AOT nodes.
+Five of eight HTTP comparisons failed, two lacked Raft evidence and one passed.
+The report includes the direct and proxied p99 values, delivery checks and a
+separate mixed HTTP and streaming comparison against the PR base.
+
 ## Function activity and Raft barriers
 
 The [three-gateway experiment](reliability/2026-12-18/function-activity.md)
