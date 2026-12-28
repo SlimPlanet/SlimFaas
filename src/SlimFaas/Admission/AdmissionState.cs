@@ -52,6 +52,7 @@ internal static class AdmissionTelemetry
     internal static readonly Counter<long> PeerRequests = Meter.CreateCounter<long>("peer_requests");
     internal static readonly Counter<long> PeerBytes = Meter.CreateCounter<long>("peer_payload_bytes", "By");
     internal static readonly Counter<long> Rejections = Meter.CreateCounter<long>("rejections");
+    internal static readonly Counter<long> Reselections = Meter.CreateCounter<long>("local_reselections");
     internal static readonly Counter<long> Unexpected = Meter.CreateCounter<long>("uncertain");
 }
 

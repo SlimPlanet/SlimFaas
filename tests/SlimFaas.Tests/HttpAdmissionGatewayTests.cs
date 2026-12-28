@@ -723,6 +723,7 @@ public sealed class HttpAdmissionGatewayTests
         internal readonly SendClient Sender;
         internal int Sends;
         internal Stream? Body;
+        internal Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? OnSend;
         private readonly HttpClient _client;
 
         internal PausedDiscovery()
@@ -734,9 +735,10 @@ public sealed class HttpAdmissionGatewayTests
             });
             _client = new HttpClient(new H2cNegotiationHandler(cache, true)
             {
-                InnerHandler = new HttpMessageHandlerStub((_, _) =>
+                InnerHandler = new HttpMessageHandlerStub((request, token) =>
                 {
                     Interlocked.Increment(ref Sends);
+                    if (OnSend is not null) return OnSend(request, token);
                     var response = new HttpResponseMessage(HttpStatusCode.OK);
                     if (Body is not null) response.Content = new StreamContent(Body) { Headers = { ContentType = new("text/event-stream") } };
                     return Task.FromResult(response);
@@ -750,6 +752,64 @@ public sealed class HttpAdmissionGatewayTests
         {
             Probe.TrySetResult(false);
             _client.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData("replace", 200, 1)]
+    [InlineData("expired", 503, 0)]
+    [InlineData("policy", 503, 0)]
+    [InlineData("transport", 503, 1)]
+    [InlineData("cancelled", 499, 0)]
+    public async Task Local_chat_can_change_target_only_before_transmission_within_the_original_budget(
+        string scenario, int status, int sends)
+    {
+        var clock = new ManualClock();
+        var gateway = new Gateway(AdmissionMode.Local, clock: clock);
+        using var discovery = new PausedDiscovery();
+        using var cancellation = new CancellationTokenSource();
+        await using var services = new ServiceCollection().AddSingleton(gateway.Service).BuildServiceProvider();
+        var context = new DefaultHttpContext { RequestServices = services, RequestAborted = cancellation.Token };
+        context.Request.Method = "POST";
+        using var body = new MemoryStream("message"u8.ToArray());
+        context.Request.Body = body;
+        context.Request.ContentLength = body.Length;
+        string? target = null;
+        string? received = null;
+        TimeSpan? remaining = null;
+        discovery.OnSend = async (request, token) =>
+        {
+            target = request.RequestUri!.Host;
+            received = await request.Content!.ReadAsStringAsync(token);
+            remaining = context.Features.Get<DispatchLease>()!.Deadline!.Value.Remaining;
+            if (scenario == "transport") throw new DispatchInvalidatedException();
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        };
+        var call = SyncFunctionEndpoints.HandleSyncFunction("worker", "/v1/chat/completions", context,
+            NullLogger<SyncFunction>.Instance, new(), discovery.Sender, gateway.Replicas.Object, Mock.Of<IJobService>(),
+            Mock.Of<IWebSocketSendClient>(), Mock.Of<IWebSocketFunctionRepository>(), new());
+        await discovery.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        clock.Elapsed += (scenario == "expired" ? 5 : 4) * clock.TimestampFrequency;
+        if (scenario != "transport")
+        {
+            var replacement = Pod with { Uid = "B", Ip = "10.0.0.2", EndpointUrl = "http://10.0.0.2:80" };
+            gateway.Function = gateway.Function with { Pods = [replacement] };
+            gateway.State.Publish(new("worker", "B", 1, 2, gateway.State.Now, 5000, 1, true, false,
+                gateway.Function.Admission!.Shared.Version));
+        }
+        if (scenario == "policy") gateway.Function = gateway.Function with { Admission = new AdmissionPolicy() };
+        if (scenario == "cancelled") await cancellation.CancelAsync();
+        discovery.Probe.SetResult(false);
+        var result = await call.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(status, (result as IStatusCodeHttpResult)?.StatusCode ?? context.Response.StatusCode);
+        Assert.Equal(sends, discovery.Sends);
+        Assert.Equal(0, gateway.State.Demand("worker").Total);
+        if (sends == 0) Assert.Equal(0, body.Position);
+        else
+        {
+            Assert.Equal(scenario == "transport" ? Pod.Ip : "10.0.0.2", target);
+            Assert.Equal("message", received);
+            Assert.Equal(TimeSpan.FromSeconds(1), remaining);
         }
     }
 

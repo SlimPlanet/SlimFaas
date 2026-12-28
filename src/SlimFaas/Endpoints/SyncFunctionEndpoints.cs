@@ -170,20 +170,39 @@ public static class SyncFunctionEndpoints
                     sourcePod: activityCaller.SourcePod, correlationId: requestInId);
             }
 
-            var proxy = lease.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
-            ct.ThrowIfCancellationRequested();
-            context.Features.Set(lease);
-            using var responseMessage = await sendClient.SendHttpRequestSync(
-                context,
-                functionName,
-                functionPath,
-                context.Request.QueryString.ToUriComponent(),
-                syncConfiguration,
-                lease.BaseUrl,
-                proxy,
-                NetworkActivityTracker.Actors.SlimFaas,
-                activityCaller.SourcePod, requestInId).ConfigureAwait(false);
+            HttpResponseMessage response;
+            for (int selection = 0; ; selection++)
+            {
+                ct.ThrowIfCancellationRequested();
+                context.Features.Set(lease);
+                var proxy = lease.BaseUrl is null ? new Proxy(replicasService, functionName, function) : null;
+                try
+                {
+                    response = await sendClient.SendHttpRequestSync(
+                        context, functionName, functionPath, context.Request.QueryString.ToUriComponent(),
+                        syncConfiguration, lease.BaseUrl, proxy, NetworkActivityTracker.Actors.SlimFaas,
+                        activityCaller.SourcePod, requestInId).ConfigureAwait(false);
+                    break;
+                }
+                catch (DispatchInvalidatedException) when (selection == 0 && admission is not null &&
+                    function.Admission?.Sync.Mode == AdmissionMode.Local && !context.Response.HasStarted &&
+                    lease is { TransportStarted: false, Uid: not null, Reservation: null } &&
+                    lease.Deadline?.Started is long started)
+                {
+                    // Discovery invalidated an unsent local target. Release it before waiting
+                    // again, preserving the original monotonic deadline and the unread body.
+                    var previous = lease;
+                    lease = null;
+                    context.Features.Set<DispatchLease>(null);
+                    await admission.FinishAsync(functionName, previous, false);
+                    ct.ThrowIfCancellationRequested();
+                    AdmissionTelemetry.Reselections.Add(1);
+                    lease = await admission.EnterAsync(function, ct, started);
+                    if (lease.Error != 0) return Results.StatusCode(lease.Error);
+                }
+            }
 
+            using var responseMessage = response;
             context.Response.StatusCode = (int)responseMessage.StatusCode;
             CopyFromTargetResponseHeaders(context, responseMessage);
 

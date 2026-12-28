@@ -80,13 +80,15 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     internal string Address(PodInformation pod) => pod.EndpointUrl ??
         SendClient.BuildPodTargetUrl(options.Value.BaseFunctionUrl, "", pod.Ip, pod.Ports!);
 
-    internal async Task<DispatchLease> EnterAsync(DeploymentInformation initial, CancellationToken token)
+    internal async Task<DispatchLease> EnterAsync(DeploymentInformation initial, CancellationToken token,
+        long? localReselectionStarted = null)
     {
         string name = initial.Deployment;
         var sync = initial.Admission!.Sync;
         var timeout = TimeSpan.FromSeconds(sync.MaxWaitSeconds ?? initial.Configuration.DefaultSync.HttpTimeout);
         var load = state.Load(name);
-        long started = state.Clock.GetTimestamp();
+        long started = localReselectionStarted ?? state.Clock.GetTimestamp();
+        long waitingSince = localReselectionStarted is null ? started : state.Clock.GetTimestamp();
         LinkedListNode<long>? waiter = null;
         try
         {
@@ -97,7 +99,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 var remaining = timeout - state.Clock.GetElapsedTime(started);
                 if (remaining <= TimeSpan.Zero) return Reject(503);
                 var f = replicas.Deployments.FindFunction(name);
-                if (f?.Admission is null) return Reject(503);
+                if (f?.Admission is null ||
+                    localReselectionStarted.HasValue && f.Admission.Sync.Mode != AdmissionMode.Local) return Reject(503);
                 if (f.EndpointReady)
                 {
                     if (f.Admission.Sync.Mode == AdmissionMode.Default && f.Pods.Any(p => p.Ready == true))
@@ -116,7 +119,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                             {
                                 load.StopWaiting(waiter, confirmed: true);
                                 waiter = null;
-                                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
+                                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(waitingSince).TotalMilliseconds);
                             }
                             return lease;
                         }
@@ -135,7 +138,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             if (waiter is not null)
             {
                 load.StopWaiting(waiter);
-                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
+                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(waitingSince).TotalMilliseconds);
             }
         }
     }
