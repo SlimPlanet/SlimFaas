@@ -41,13 +41,23 @@ internal sealed class SlimDataBatchLoadController(
     private SlimDataBatchLoadLevel _level = SlimDataBatchLoadLevel.Low;
     private double _requestsPerSecond;
 
-    public void RecordArrival()
+    private long? _lastPush;
+
+    public bool RecordArrival(bool queuePush = false)
     {
         lock (_gate)
         {
             var now = _timestampProvider();
             _arrivals.Enqueue(now);
             Refresh(now);
+
+            // A leader also receives pops and callbacks. Those are not more pushes
+            // to combine with an isolated producer's request.
+            if (!queuePush) return false;
+            long? previous = _lastPush;
+            _lastPush = now;
+            return _level == SlimDataBatchLoadLevel.Medium &&
+                   (!previous.HasValue || now - previous.Value >= _timestampFrequency / lowLoadRequestsPerSecond);
         }
     }
 

@@ -384,7 +384,8 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
         SlimDataBatchOperation operation,
         bool latencySensitive = false)
     {
-        _loadController.RecordArrival();
+        bool isolatedPush = _loadController.RecordArrival(
+            _lowLoadFastPathEnabled && operation.Kind == SlimDataBatchOperationKind.ListLeftPush);
         var partition = _batchPartitions.Length == 1
             ? _batchPartitions[0]
             : _batchPartitions[GetPartitionIndex(operation.Key, _batchPartitions.Length)];
@@ -397,7 +398,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
                     partition.Kind,
                     operation,
                     enqueueOptions: latencySensitive && _queueLowLatencyEnabled
-                        ? new AdaptiveBatchEnqueueOptions(_queueMutationMaxWait)
+                        ? new AdaptiveBatchEnqueueOptions(isolatedPush ? TimeSpan.Zero : _queueMutationMaxWait)
                         : default,
                     cancellationToken: CancellationToken.None)
                 .ConfigureAwait(false);
