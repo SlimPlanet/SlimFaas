@@ -683,6 +683,14 @@ and [repeat](reliability/2026-11-18/benchmark-repetition.md#comparisons).
 Keep the geometry used at creation when reopening an existing WAL. Preserve
 the marker in backups and use a reader that supports it.
 
+The recorded size must be a power of two of at least 4,096 bytes. DotNext
+uses a bit mask and a shift to locate bytes in a chunk. A 24 KiB marker
+can therefore give inconsistent reads across replicas even when a single
+entry replays successfully. SlimData rejects an incompatible marker before
+opening the WAL. Preserve the affected volume and recover from a verified
+backup with its original valid geometry. Editing or deleting the marker
+can change the addresses used to read existing entries.
+
 Windows strategy controls show faster large publications with explicit
 `PrivateMemory`, but later recovery checks still failed. A trial Windows default
 change was therefore withdrawn; see the

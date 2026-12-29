@@ -296,8 +296,9 @@ New Windows WAL directories use 64 KiB data chunks to avoid creating and flushin
 hundreds of 4 KiB files for each large message. The `wal/slimdata-chunk-size` file
 records this geometry and must be preserved with the WAL. Existing unmarked WALs
 retain their original system-page chunk size; they are not migrated automatically.
-New Linux and macOS WALs retain their existing defaults. A recorded size is honored
-on every platform, and an invalid marker stops startup. Do not edit or remove it,
+New Linux and macOS WALs retain their existing defaults. Every platform checks that
+the recorded size is a power of two of at least 4,096 bytes. An invalid marker
+stops startup, including a 24 KiB value. Do not edit or remove it,
 or open a marked WAL with an older runtime that does not understand this marker.
 See the [Windows benchmark investigation](reliability/2026-11-13/windows-benchmark.md).
 

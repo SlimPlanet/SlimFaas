@@ -668,6 +668,13 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual("FAIL", MATRIX.combine_verdicts([{"verdict": "FAIL"}, {"verdict": "PASS"}]))
         self.assertEqual("OBSERVED", MATRIX.combine_verdicts([{"verdict": "OBSERVED"}, {"verdict": "PASS"}]))
 
+    def test_wal_tuning_rejects_non_power_of_two_before_creating_volumes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            with self.assertRaisesRegex(ValueError, "Unsupported benchmark WAL geometry"):
+                WORKLOAD.prepare_fresh_wal(root, 24576)
+            self.assertFalse(root.exists())
+
     def test_tuning_changes_one_factor_and_never_rewrites_existing_wal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
