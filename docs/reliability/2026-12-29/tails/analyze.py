@@ -42,11 +42,11 @@ def journal_lines(path):
             yield from stream
 
 
-def measurements(folder):
+def measurements(folder, concurrency=64, request_ids=None):
     result = json.loads((folder / "results.json").read_bytes())
     run, = (r for r in result["LatencyRuns"] if r["Mode"] == "async")
-    require((run["PayloadBytes"], run["Concurrency"], run["Repetition"]) == (4096, 64, 1),
-            "Expected one 4 KiB C64 repetition")
+    require((run["PayloadBytes"], run["Concurrency"], run["Repetition"]) == (4096, concurrency, 1),
+            f"Expected one 4 KiB C{concurrency} repetition")
     require(not (run["Failed"] or run["AsyncMissing"] or run["AsyncDuplicates"])
             and run["Completed"] == run["AsyncDelivery"]["UniqueCount"], "Delivery gap")
     samples = {}
@@ -79,10 +79,12 @@ def measurements(folder):
                 f"Invalid exchange: {key}")
         unique(requests, response["QueueElementId"],
                (latency, intent["MonotonicTimestamp"], response["MonotonicTimestamp"]))
+        if request_ids is not None:
+            unique(request_ids, response["QueueElementId"], key)
     return p99, requests
 
 
-def read_nodes(files, end=0, storage=None):
+def read_nodes(files, end=0, storage=None, slots=None, coverage=None):
     events = defaultdict(dict)
     sequences = {}
     snapshots = []
@@ -92,14 +94,17 @@ def read_nodes(files, end=0, storage=None):
         cycle = None
         with path.open() as stream:
             # Process shutdown can cut the final buffer. Keep the raw file.
-            # Reject the role unless each node extends beyond measured HTTP
-            # and every measured ID has a complete path through reservation.
+            # Default to full HTTP coverage. Worker-only callers can request
+            # the last timestamps to check leader and gateway paths separately.
             rows = csv.reader(line for line in stream if line.endswith("\n"))
             last = 0
             require(next(rows) == ["clock", str(FREQUENCY)], "Incompatible node clock")
             for stage, key, stamp, pause, *extra in rows:
                 t = int(stamp)
                 last = max(last, t)
+                if stage == "slots" and slots is not None:
+                    slots.append((t, node, *map(int, extra)))
+                    continue
                 # Worker transport IDs are empty with Trace disabled.
                 if stage == "transport" and not key:
                     continue
@@ -138,7 +143,10 @@ def read_nodes(files, end=0, storage=None):
                         generation, producer, sequence = extra[:3]
                         unique(sequences, (generation, producer, int(sequence)), key)
         require(not cycle or cycle["scheduled"] > end, "Unfinished snapshot during load")
-        require(last >= end, f"Short process trace: {path}")
+        if coverage is None:
+            require(last >= end, f"Short process trace: {path}")
+        else:
+            coverage[node] = last
         require(opened is None or opened > end, "Unclosed snapshot during load")
     return events, sequences, snapshots
 
