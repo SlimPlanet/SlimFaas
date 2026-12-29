@@ -30,6 +30,11 @@ the first seconds of low traffic from sustained paced CPU. It counts
 committed command batches across three replicas and explains why 32 KiB
 chunks can increase Raft entries at the same offered rate.
 
+The [producer grouping experiment](reliability/2026-12-29/lts-ready.md)
+matches queued operations to the batches selected by the leader. Waking
+the local producer during the existing timer reduced steady Raft entries
+slightly. Paced memory and burst failures ruled out keeping the change.
+
 The [earlier queue dispatch replay](reliability/2026-12-28/lts-dequeue.md)
 compares enqueue and reservation timing. Its twelve passing bursts apply to
 the builds and profiles in that report.

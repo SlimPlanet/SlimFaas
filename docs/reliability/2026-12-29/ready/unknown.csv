@@ -1,0 +1,2 @@
+campaign,block,role,Stage,Utc,Id,Exchange,Method,Uri,Error
+continuous,1,2-after,unknown,2026-12-29T22:13:59.131699+00:00,950165c46db64ac9bf65a6bbede8af4b-415730,415730,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.

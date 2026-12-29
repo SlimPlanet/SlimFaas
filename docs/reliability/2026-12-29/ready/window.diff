@@ -1,0 +1,198 @@
+diff --git a/src/SlimData/MultiRateAdaptiveBatcher.cs b/src/SlimData/MultiRateAdaptiveBatcher.cs
+index 9b466d26..dd2cb48f 100644
+--- a/src/SlimData/MultiRateAdaptiveBatcher.cs
++++ b/src/SlimData/MultiRateAdaptiveBatcher.cs
+@@ -66,6 +66,7 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
+         public ConcurrentQueue<long> Arrivals { get; } = new();
+         public long NextAllowedDequeueTimestamp;
+         public BatchDeadlines Deadlines { get; } = new();
++        public Task? LeaderWindow;
+         public long LatencySensitiveOperations;
+         public long ForcedFlushes;
+         public long LastLatencySensitiveWaitMicroseconds;
+@@ -430,10 +431,30 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
+         }
+     }
+
++    // The local leader has already armed its timer. Never wait for a busy
++    // producer or carry a flush request into a later batch.
++    internal void TryJoinLeaderWindow(string name, Task window)
++    {
++        if (!_kinds.TryGetValue(name, out Kind? kind) || !Monitor.TryEnter(kind.QueueGate))
++            return;
++        try
++        {
++            if (!kind.Deadlines.Earliest.HasValue || window.IsCompleted)
++                return;
++            kind.LeaderWindow = window;
++        }
++        finally
++        {
++            Monitor.Exit(kind.QueueGate);
++        }
++        _signal.Pulse();
++    }
++
+     private static List<PendingItem> DrainBatch(Kind kind)
+     {
+         lock (kind.QueueGate)
+         {
++            kind.LeaderWindow = null;
+             var batch = new List<PendingItem>(Math.Min(kind.Queue.Count, kind.MaxBatchSize));
+             long usedBytes = 0;
+             while (batch.Count < kind.MaxBatchSize && kind.Queue.TryPeek(out PendingItem? next))
+@@ -485,7 +506,7 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
+     private static long? GetEarliestDeadline(Kind kind)
+     {
+         lock (kind.QueueGate)
+-            return kind.Deadlines.Earliest;
++            return kind.LeaderWindow is { IsCompleted: false } ? long.MinValue : kind.Deadlines.Earliest;
+     }
+
+     private long AddTimestamp(long timestamp, TimeSpan duration)
+diff --git a/src/SlimData/SlimDataCommandBatchCoordinator.cs b/src/SlimData/SlimDataCommandBatchCoordinator.cs
+index 1a17669f..a7afde12 100644
+--- a/src/SlimData/SlimDataCommandBatchCoordinator.cs
++++ b/src/SlimData/SlimDataCommandBatchCoordinator.cs
+@@ -26,6 +26,7 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
+     private const int Capacity = 256;
+     private const int MaxAggregateRequestBytes = 15 * 1024 * 1024;
+     private static readonly TimeSpan CoalesceWindow = TimeSpan.FromMilliseconds(2);
++    internal event Action<Task>? Coalescing;
+
+     private readonly IRaftCluster _cluster;
+     private readonly ILogger<SlimDataCommandBatchCoordinator> _logger;
+@@ -103,7 +104,9 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
+             {
+                 // Keep the head in the channel until the cancellable wait completes.
+                 // Shutdown can then fail every pending producer, including this one.
+-                await Task.Delay(CoalesceWindow, _shutdown.Token).ConfigureAwait(false);
++                Task window = Task.Delay(CoalesceWindow, _shutdown.Token);
++                Coalescing?.Invoke(window);
++                await window.ConfigureAwait(false);
+                 if (!_channel.Reader.TryRead(out var first))
+                     continue;
+
+diff --git a/src/SlimFaas/Database/SlimDataService.cs b/src/SlimFaas/Database/SlimDataService.cs
+index 13c189b0..11feaf56 100644
+--- a/src/SlimFaas/Database/SlimDataService.cs
++++ b/src/SlimFaas/Database/SlimDataService.cs
+@@ -38,6 +38,7 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
+     private readonly TimeSpan _queueMutationMaxWait;
+     private readonly SlimDataBatchLoadController _loadController;
+     private readonly SlimDataBatchCapacityLimiter? _partitionCapacityLimiter;
++    private readonly SlimDataCommandBatchCoordinator? _localCoordinator;
+     private readonly string _generationId = Guid.NewGuid().ToString("N");
+     private readonly Lock _leaderEpochLock = new();
+     private CancellationTokenSource? _leaderEpoch = new();
+@@ -61,7 +62,8 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
+         ISlimDataProtocolCompatibility protocolCompatibility,
+         SlimDataInfo slimDataInfo,
+         IOptions<SlimDataOptions> slimDataOptions,
+-        ILogger<SlimDataService> logger)
++        ILogger<SlimDataService> logger,
++        SlimDataCommandBatchCoordinator? localCoordinator = null)
+     {
+         _httpClientFactory = httpClientFactory;
+         _serviceProvider = serviceProvider;
+@@ -116,9 +118,17 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
+                 coalesceWindow: TimeSpan.FromMilliseconds(3),
+                 timingProvider: _lowLoadFastPathEnabled ? _loadController.GetTiming : null);
+         }
++        if (_queueLowLatencyEnabled && partitionCount == 1 && localCoordinator is not null)
++        {
++            _localCoordinator = localCoordinator;
++            _localCoordinator.Coalescing += OnLeaderWindow;
++        }
+         _cluster.LeaderChanged += OnLeaderChanged;
+     }
+
++    private void OnLeaderWindow(Task window) =>
++        _batchPartitions[0].Batcher.TryJoinLeaderWindow(UnifiedBatchKind, window);
++
+     // SlimPersistentState is a singleton: cache the resolution instead of querying
+     // the DI container on every read. Resolution stays lazy (not in the constructor)
+     // to preserve the startup initialization order; the potential race is benign,
+@@ -983,6 +993,8 @@ public sealed class SlimDataService : IDatabaseService, IActivityReader, IAsyncD
+
+     public async ValueTask DisposeAsync()
+     {
++        if (_localCoordinator is not null)
++            _localCoordinator.Coalescing -= OnLeaderWindow;
+         try
+         {
+             foreach (var partition in _batchPartitions)
+diff --git a/tests/SlimData.Tests/MultiRateAdaptiveBatcherTests.cs b/tests/SlimData.Tests/MultiRateAdaptiveBatcherTests.cs
+index 7d3d4e6b..adc89bb9 100644
+--- a/tests/SlimData.Tests/MultiRateAdaptiveBatcherTests.cs
++++ b/tests/SlimData.Tests/MultiRateAdaptiveBatcherTests.cs
+@@ -4,6 +4,69 @@ namespace SlimData.Tests;
+
+ public sealed class MultiRateAdaptiveBatcherTests
+ {
++    [Fact]
++    public async Task Leader_window_only_advances_one_ready_fifo_prefix_within_the_byte_limit()
++    {
++        var clock = new ManualTimeProvider();
++        var batches = new List<int[]>();
++        await using var batcher = new MultiRateAdaptiveBatcher(timeProvider: clock);
++        batcher.RegisterKind<int, int>("jobs", (items, _) =>
++        {
++            batches.Add(items.ToArray());
++            return Task.FromResult(items);
++        }, maxBatchBytes: 4, sizeEstimatorBytes: static _ => 2,
++            timingProvider: static () => new(TimeSpan.FromMilliseconds(100), TimeSpan.Zero));
++        Task<int> Add(int value, int? wait = null) =>
++            batcher.EnqueueAsync<int, int>("jobs", value, new(wait is { } ms ? TimeSpan.FromMilliseconds(ms) : null));
++
++        await Add(0).WaitAsync(TimeSpan.FromSeconds(5));
++        var window = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
++        batcher.TryJoinLeaderWindow("jobs", window.Task);
++        Task<int> first = Add(1);
++        await clock.WaitForTimerAsync(TimeSpan.FromMilliseconds(100));
++        batcher.TryJoinLeaderWindow("jobs", window.Task);
++        Task<int> second = Add(2, 5);
++        Task<int> third = Add(3, 10);
++        await clock.WaitForTimerAsync(TimeSpan.FromMilliseconds(5));
++        Assert.False(first.IsCompleted);
++        batcher.TryJoinLeaderWindow("jobs", window.Task);
++        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5));
++        await clock.WaitForTimerAsync(TimeSpan.FromMilliseconds(10));
++        Assert.False(third.IsCompleted);
++        window.SetResult();
++        clock.Advance(TimeSpan.FromMilliseconds(10));
++        Assert.Equal(3, await third.WaitAsync(TimeSpan.FromSeconds(5)));
++        Assert.Equal([1, 2], batches[1]);
++        Assert.Equal([3], batches[2]);
++    }
++
++    [Fact]
++    public async Task Expired_leader_window_does_not_replace_a_deadline_behind_an_inflight_batch()
++    {
++        var clock = new ManualTimeProvider();
++        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
++        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
++        await using var batcher = new MultiRateAdaptiveBatcher(timeProvider: clock);
++        batcher.RegisterKind<int, int>("jobs", async (items, token) =>
++        {
++            entered.TrySetResult();
++            await release.Task.WaitAsync(token);
++            return items;
++        }, timingProvider: static () => new(TimeSpan.FromMilliseconds(100), TimeSpan.Zero));
++        Task<int> first = batcher.EnqueueAsync<int, int>("jobs", 1);
++        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
++        Task<int> second = batcher.EnqueueAsync<int, int>("jobs", 2, new(TimeSpan.FromMilliseconds(5)));
++        var window = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
++        batcher.TryJoinLeaderWindow("jobs", window.Task);
++        window.SetResult();
++        release.SetResult();
++        Assert.Equal(1, await first.WaitAsync(TimeSpan.FromSeconds(5)));
++        await clock.WaitForTimerAsync(TimeSpan.FromMilliseconds(5));
++        Assert.False(second.IsCompleted);
++        clock.Advance(TimeSpan.FromMilliseconds(5));
++        Assert.Equal(2, await second.WaitAsync(TimeSpan.FromSeconds(5)));
++    }
++
+     [Theory]
+     [InlineData(1)]
+     [InlineData(16)]
