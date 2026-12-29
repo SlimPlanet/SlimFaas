@@ -20,6 +20,11 @@ measures how long a reservation occupies a worker slot at a controlled
 request rate. Larger confirmation groups helped later requests in a group
 but delayed the first 128 on large drains. Both settings remain unchanged.
 
+The [worker reservation and WAL sizing trials](reliability/2026-12-29/lts-refill.md)
+tested refilling the first 128 confirmed slots. Burst failures and higher
+CPU at low load ruled out changing the defaults. SlimData now rejects WAL
+markers that cannot address pages correctly.
+
 The [earlier queue dispatch replay](reliability/2026-12-28/lts-dequeue.md)
 compares enqueue and reservation timing. Its twelve passing bursts apply to
 the builds and profiles in that report.
