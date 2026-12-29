@@ -4,10 +4,15 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
-The [queue dispatch replay](reliability/2026-12-28/lts-dequeue.md) compares
-enqueue and reservation timing. All twelve burst comparisons passed after
-the worker change. Six extended comparisons still exceeded limits in other
-scenarios, so [#398](https://github.com/SlimPlanet/SlimFaas/issues/398) remains open.
+The [28–29 December LTS qualification](reliability/2026-12-28/lts-final.md)
+records the worker fairness fix, SlimData allocation measurements, 30 memory
+cycles and recovery with the production ARM64 image. The candidate passed
+the aligned historical long comparison. Burst, steady tail and stable-release
+checks still block [#398](https://github.com/SlimPlanet/SlimFaas/issues/398).
+
+The [earlier queue dispatch replay](reliability/2026-12-28/lts-dequeue.md)
+compares enqueue and reservation timing. Its twelve passing bursts apply to
+the builds and profiles in that report.
 
 The [Local admission and LTS qualification report](reliability/2026-12-28/lts-qualification.md)
 covers the corrected dispatch path, two 30-cycle queue tests, HTTP at 4 KiB and

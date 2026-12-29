@@ -1,0 +1,33 @@
+diff --git a/Directory.Packages.props b/Directory.Packages.props
+index 0f053a95..402982bc 100644
+--- a/Directory.Packages.props
++++ b/Directory.Packages.props
+@@ -46,2 +46,2 @@
+-    <PackageVersion Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.21.0" />
+-    <PackageVersion Include="OpenTelemetry.Instrumentation.Http" Version="1.21.0" />
++    <PackageVersion Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.22.0" />
++    <PackageVersion Include="OpenTelemetry.Instrumentation.Http" Version="1.22.0" />
+@@ -72 +72 @@
+-    <PackageVersion Include="NodaTime" Version="3.3.7" />
++    <PackageVersion Include="NodaTime" Version="3.3.9" />
+@@ -87 +87 @@
+-    <PackageVersion Include="DotNext.AspNetCore.Cluster" Version="6.17.1" />
++    <PackageVersion Include="DotNext.AspNetCore.Cluster" Version="6.18.1" />
+@@ -92 +92 @@
+-    <PackageVersion Include="MailKit" Version="5.1.0" />
++    <PackageVersion Include="MailKit" Version="5.2.0" />
+diff --git a/src/SlimFaas/Workers/SlimDataDiagnosticsWorker.cs b/src/SlimFaas/Workers/SlimDataDiagnosticsWorker.cs
+index d9a2e100..c852c91f 100644
+--- a/src/SlimFaas/Workers/SlimDataDiagnosticsWorker.cs
++++ b/src/SlimFaas/Workers/SlimDataDiagnosticsWorker.cs
+@@ -111,4 +111 @@ public sealed class SlimDataDiagnosticsWorker(
+-        gauges.SetGaugeValue(
+-            "slimdata_process_cpu_seconds_total",
+-            process.TotalProcessorTime.TotalSeconds,
+-            "Total CPU time consumed by the SlimData process in seconds");
++        double cpuSeconds = process.TotalProcessorTime.TotalSeconds;
+@@ -395,0 +393,4 @@ public sealed class SlimDataDiagnosticsWorker(
++        // Resource monitors use a change in diagnostic CPU as the refresh marker.
++        // Publish it only after the queue and Raft gauges for this tick are visible.
++        gauges.SetGaugeValue("slimdata_process_cpu_seconds_total", cpuSeconds,
++            "Total CPU time consumed by the SlimData process in seconds");

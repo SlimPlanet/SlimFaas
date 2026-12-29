@@ -1,0 +1,17 @@
+name,mode,role,rep,source,route,count,failed,http503,latency_p50_ms,latency_p95_ms,latency_p99_ms,ttfb_p50_ms,ttfb_p95_ms,ttfb_p99_ms
+Metrics-1-ref,Metrics,ref,1,799f604499f5c5113c6f138c7901cb85a81fe40e,async-function/fibonacci2/compute,3000,0,0,15.31485,29.124355,40.609347,,,
+Metrics-1-ref,Metrics,ref,1,799f604499f5c5113c6f138c7901cb85a81fe40e,function/fibonacci2/hello/admission,3000,0,0,7.92005,52.45659,119.29371,7.90985,52.42768,119.278877
+Metrics-1-ref,Metrics,ref,1,799f604499f5c5113c6f138c7901cb85a81fe40e,function/fibonacci2/tour/events?delay=50,3000,0,0,58.58705,100.840175,162.618339,7.55905,51.063895,112.512627
+Metrics-1-ref,Metrics,ref,1,799f604499f5c5113c6f138c7901cb85a81fe40e,function/fibonacci2/v1/chat/completions?delay=50,3000,0,0,57.7423,98.30608,155.013419,6.8624,49.05066,104.826126
+Metrics-2-final,Metrics,final,1,9e577094656d9953d6d559610287037b9206afd5,async-function/fibonacci2/compute,3000,0,0,14.65815,27.10151,36.358489,,,
+Metrics-2-final,Metrics,final,1,9e577094656d9953d6d559610287037b9206afd5,function/fibonacci2/hello/admission,3000,0,0,7.73245,49.23798,173.733819,7.7239,49.23778,173.732824
+Metrics-2-final,Metrics,final,1,9e577094656d9953d6d559610287037b9206afd5,function/fibonacci2/tour/events?delay=50,3000,0,0,58.2861,96.284735,221.396733,7.3988,45.88273,172.233681
+Metrics-2-final,Metrics,final,1,9e577094656d9953d6d559610287037b9206afd5,function/fibonacci2/v1/chat/completions?delay=50,3000,0,0,57.40385,91.120245,218.290033,6.56035,40.660095,166.687412
+Metrics-3-final,Metrics,final,2,9e577094656d9953d6d559610287037b9206afd5,async-function/fibonacci2/compute,3000,0,0,14.60395,25.347615,33.298409,,,
+Metrics-3-final,Metrics,final,2,9e577094656d9953d6d559610287037b9206afd5,function/fibonacci2/hello/admission,3000,0,0,7.7429,24.983735,49.111113,7.7325,24.98344,49.099527
+Metrics-3-final,Metrics,final,2,9e577094656d9953d6d559610287037b9206afd5,function/fibonacci2/tour/events?delay=50,3000,0,0,58.27885,72.17937,98.226188,7.41245,21.455095,47.372985
+Metrics-3-final,Metrics,final,2,9e577094656d9953d6d559610287037b9206afd5,function/fibonacci2/v1/chat/completions?delay=50,3000,0,0,57.34525,69.33902,93.042859,6.56415,18.698175,43.087237
+Metrics-4-ref,Metrics,ref,2,799f604499f5c5113c6f138c7901cb85a81fe40e,async-function/fibonacci2/compute,3000,0,0,14.9817,29.14977,54.948309,,,
+Metrics-4-ref,Metrics,ref,2,799f604499f5c5113c6f138c7901cb85a81fe40e,function/fibonacci2/hello/admission,3000,0,0,8.1742,50.419805,103.444046,8.16675,50.417695,103.443744
+Metrics-4-ref,Metrics,ref,2,799f604499f5c5113c6f138c7901cb85a81fe40e,function/fibonacci2/tour/events?delay=50,3000,0,0,58.72385,95.98382,146.728623,7.81195,46.13675,100.107161
+Metrics-4-ref,Metrics,ref,2,799f604499f5c5113c6f138c7901cb85a81fe40e,function/fibonacci2/v1/chat/completions?delay=50,3000,0,0,57.7667,95.185855,148.952985,6.99635,45.596705,99.665096

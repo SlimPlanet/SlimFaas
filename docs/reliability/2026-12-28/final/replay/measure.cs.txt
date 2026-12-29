@@ -1,0 +1,50 @@
+using System.Diagnostics;
+using SlimData;
+using SlimFaas.Benchmarks;
+
+string version = args[0];
+Console.WriteLine("variant,workload,depth,shape,repetition,visits,locks,gate_us,elapsed_us,alloc_b,cpu_us");
+if (version is "original" or "batch")
+{
+    foreach (var depth in new[] { 1,16,64,128,256,512,1000,4096 })
+    foreach (var shape in new[] { "ascending","equal","unordered","none","mixed" })
+    {
+        var bench = new DeadlineBenchmarks { Depth = depth, Shape = shape };
+        bench.Setup();
+        int repeat = 1 + 256 / depth;
+        await Run("drain", depth, shape, repeat, bench.FillAndDrain);
+    }
+}
+if (version is not "batch")
+{
+    foreach (int depth in new[] { 1,16,128,512 })
+    foreach (bool vary in new[] {false,true})
+    {
+        var bench = new PushRunBenchmarks { Count = depth, AlternateRetries = vary };
+        bench.Setup();
+        await Run("apply", depth, vary ? "alternate" : "identical", 1 + 4096 / depth, async () =>
+        {
+            if (await bench.ApplyEntry() != depth) throw new InvalidDataException();
+        });
+    }
+}
+async Task Run(string work, int depth, string shape, int repeat, Func<Task> op)
+{
+    using var process = Process.GetCurrentProcess();
+    for (int rep = -2; rep < 7; rep++)
+    {
+        MultiRateAdaptiveBatcher.ProbeTicks = 0;
+        MultiRateAdaptiveBatcher.ProbeVisits = 0;
+        MultiRateAdaptiveBatcher.ProbeLocks = 0;
+        var cpu = process.TotalProcessorTime;
+        long allocated = GC.GetTotalAllocatedBytes(true);
+        var started = Stopwatch.GetTimestamp();
+        for (int i = 0; i < repeat; i++) await op();
+        double elapsed = Stopwatch.GetElapsedTime(started).TotalMicroseconds / repeat;
+        long bytes = GC.GetTotalAllocatedBytes(true) - allocated;
+        double use = (process.TotalProcessorTime - cpu).TotalMicroseconds / repeat;
+        double gate = MultiRateAdaptiveBatcher.ProbeTicks * 1e6 / Stopwatch.Frequency / repeat;
+        if (rep >= 0)
+            Console.WriteLine(FormattableString.Invariant($"{version},{work},{depth},{shape},{rep},{MultiRateAdaptiveBatcher.ProbeVisits / repeat},{MultiRateAdaptiveBatcher.ProbeLocks / repeat},{gate:F4},{elapsed:F4},{(double)bytes/repeat:F1},{use:F4}"));
+    }
+}

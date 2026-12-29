@@ -1,5 +1,7 @@
 # Async queue dispatch on 28 December 2026
 
+The [subsequent qualification](lts-final.md) includes the direct long worker comparison, fairness regression tests and the final candidate.
+
 **The 4 KiB burst passed all 12 comparisons.** The short profile passed all four pairs against the previous branch head. The extended profile passed two of eight pairs against the matched reference. Sync overhead, steady async latency and paced requests still block [#398](https://github.com/SlimPlanet/SlimFaas/issues/398). Keep [#643](https://github.com/SlimPlanet/SlimFaas/pull/643) in draft.
 
 ## What took 43 ms
