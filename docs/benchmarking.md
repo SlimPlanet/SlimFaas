@@ -10,6 +10,11 @@ cycles and recovery with the production ARM64 image. The candidate passed
 the aligned historical long comparison. Burst, steady tail and stable-release
 checks still block [#398](https://github.com/SlimPlanet/SlimFaas/issues/398).
 
+The [64-client investigation](reliability/2026-12-29/lts-tails.md) follows
+individual HTTP requests through producer batching, Raft application and
+worker reservation. Larger WAL chunks improved acceptance on fresh macOS
+volumes. Delivery and memory checks still failed in individual comparisons.
+
 The [earlier queue dispatch replay](reliability/2026-12-28/lts-dequeue.md)
 compares enqueue and reservation timing. Its twelve passing bursts apply to
 the builds and profiles in that report.

@@ -1,0 +1,3 @@
+campaign,block,role,Utc,Id,Exchange,Method,Uri,Error
+geometry,1,1-before,2026-12-29T07:38:48.458369+00:00,c0c47347907745a2917007d64b7cc15d-424293,424293,GET,http://127.0.0.1:31021/metrics,TaskCanceledException: The operation was canceled.
+wal32,1,1-before,2026-12-29T08:14:24.362517+00:00,2bde9c89cc3349108ca5fbc4a145fa66-424421,424421,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
