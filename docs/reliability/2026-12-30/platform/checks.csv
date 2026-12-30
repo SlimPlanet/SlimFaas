@@ -11,3 +11,27 @@ macos,m64,1,a4-b2,PASS,,PASS
 macos,m64,1,a4-b3,PASS,,PASS
 macos,m64,1,1-before-4-before,FAIL,Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 16.,
 macos,m64,1,2-after-3-after,PASS,,
+podman,l32,1,a1-b2,PASS,,FAIL
+podman,l32,1,a1-b3,PASS,,FAIL
+podman,l32,1,a4-b2,FAIL,Async paced workload guardrail failed at concurrency 1.,FAIL
+podman,l32,1,a4-b3,FAIL,Async paced workload guardrail failed at concurrency 1.,FAIL
+podman,l32,2,a1-b2,PASS,,FAIL
+podman,l32,2,a1-b3,PASS,,FAIL
+podman,l32,2,a4-b2,PASS,,FAIL
+podman,l32,2,a4-b3,PASS,,FAIL
+podman,l32,1,1-before-4-before,FAIL,"Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 16. | Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 16. | Async burst workload guardrail failed at concurrency 64. | Async resource guardrail failed: CPU +20.4%, memory -4.1%, Raft x0.99.",
+podman,l32,1,2-after-3-after,FAIL,Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 16. | Async burst workload guardrail failed at concurrency 64.,
+podman,l32,2,1-before-4-before,PASS,,
+podman,l32,2,2-after-3-after,FAIL,Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 16. | Async burst workload guardrail failed at concurrency 64.,
+podman,l16,1,a1-b2,FAIL,Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 16.,FAIL
+podman,l16,1,a1-b3,PASS,,FAIL
+podman,l16,1,a4-b2,FAIL,Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 16.,FAIL
+podman,l16,1,a4-b3,PASS,,FAIL
+podman,l16,1,1-before-4-before,FAIL,Async burst workload guardrail failed at concurrency 64. | Async paced workload guardrail failed at concurrency 1.,
+podman,l16,1,2-after-3-after,PASS,,
+podman,l64,1,a1-b2,PASS,,PASS
+podman,l64,1,a1-b3,PASS,,PASS
+podman,l64,1,a4-b2,PASS,,PASS
+podman,l64,1,a4-b3,PASS,,PASS
+podman,l64,1,1-before-4-before,FAIL,Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 16.,
+podman,l64,1,2-after-3-after,PASS,,
