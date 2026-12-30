@@ -1,0 +1,13 @@
+platform,campaign,block,pair,verdict,failures,campaign_result
+macos,m32,1,a1-b2,PASS,,FAIL
+macos,m32,1,a1-b3,FAIL,Async paced workload guardrail failed at concurrency 1.,FAIL
+macos,m32,1,a4-b2,PASS,,FAIL
+macos,m32,1,a4-b3,FAIL,Async paced workload guardrail failed at concurrency 1.,FAIL
+macos,m32,1,1-before-4-before,PASS,,
+macos,m32,1,2-after-3-after,FAIL,Async burst workload guardrail failed at concurrency 64. | Async paced workload guardrail failed at concurrency 1.,
+macos,m64,1,a1-b2,PASS,,PASS
+macos,m64,1,a1-b3,PASS,,PASS
+macos,m64,1,a4-b2,PASS,,PASS
+macos,m64,1,a4-b3,PASS,,PASS
+macos,m64,1,1-before-4-before,FAIL,Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 16.,
+macos,m64,1,2-after-3-after,PASS,,
