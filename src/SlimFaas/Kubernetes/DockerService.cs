@@ -1115,7 +1115,7 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
             const int MaxLength = 20;
             const int MinSuffixLength = 12;
             int prefixLength = Math.Min(deployment.Length, MaxLength - MinSuffixLength - 1);
-            var prefix = deployment.AsSpan(0, prefixLength).TrimEnd('-');
+            ReadOnlySpan<char> prefix = deployment.AsSpan(0, prefixLength).TrimEnd('-');
             string suffix = RandomNumberGenerator.GetHexString(MaxLength - prefix.Length - 1, lowercase: true);
             return string.Concat(prefix, "-", suffix);
         }
@@ -1123,7 +1123,7 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
         private Task<CreateContainerResponse?> CreateReplicaAsync(string deployment, string name,
             CreateContainerRequest config)
         {
-            var request = config with
+            CreateContainerRequest request = config with
             {
                 Name = name,
                 NetworkingConfig = _networkName is null ? null : new()
@@ -1136,6 +1136,22 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
                 request,
                 DockerJson.Default.CreateContainerRequest,
                 DockerJson.Default.CreateContainerResponse);
+        }
+
+        private async Task LogReplicaStartFailureAsync(HttpRequestException failure, string name, string id)
+        {
+            // Diagnostics must not mask the start error or prevent the existing port retry.
+            string logs;
+            try
+            {
+                logs = await GetContainerLogsAsync(id);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+            {
+                logs = $"Container logs unavailable ({ex.Message})";
+            }
+
+            _logger.LogStartFailedForReplicaIdLogs(failure, name, id, logs);
         }
 
         private async Task CreateAndStartReplicaFromTemplateAsync(string deployment, string ns,
@@ -1200,8 +1216,7 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
     }
     catch (HttpRequestException ex)
     {
-        string logs = await GetContainerLogsAsync(id);
-        _logger.LogStartFailedForReplicaIdLogs(ex, name, id, logs);
+        await LogReplicaStartFailureAsync(ex, name, id);
 
         if (createBody.HostConfig?.PortBindings is not null)
         {
@@ -1213,7 +1228,7 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
             catch { /* best effort */ }
 
             MakeBindingsRandomHostPort(createBody);
-            var retry = await CreateReplicaAsync(deployment, name, createBody);
+            CreateContainerResponse? retry = await CreateReplicaAsync(deployment, name, createBody);
 
             string id2 = retry?.Id ?? throw new InvalidOperationException("Create container retry returned no Id.");
             await PostAsync($"{_apiPrefix}/containers/{id2}/start", null);
