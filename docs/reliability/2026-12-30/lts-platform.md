@@ -204,3 +204,109 @@ The half-hour runs also used the [host sampler](../2026-12-29/account/host_usage
 writing to `$W/<run>-host.jsonl`. Run [stalls.py](platform/stalls.py) with an output CSV
 and the completed run directories, or [failure.py](platform/failure.py) with an incomplete
 directory followed by an output CSV. No request-level confidence interval is appropriate.
+
+## Linux replication and grouping
+
+[The flow counter](platform/flows.c) follows the earlier
+[loopback probe](../2026-11-08/scripts/raft-traffic-probe.py) with per-connection and 100 ms bins.
+It counts one outgoing copy per observed TCP packet, including pure ACKs. It writes no application content.
+The diagnostic runtime records private HTTP operation labels and port pairs. The
+[analyzer](platform/traffic.py) joins them with socket owners, retaining ambiguous, unknown and
+same-process flows separately. A connection carrying both heartbeats and entries stays in Raft.
+Protocol checks and producer batches stay separate. We cannot assign exact byte counts to individual
+HTTP/2 streams on a multiplexed connection. See [RPC counts](platform/rpc.csv),
+[flows](platform/by-flow.csv), [node totals](platform/by-node.csv), [entry distributions](platform/traffic.csv)
+and [instrumented rates](platform/instrumented.csv). All four Linux runs reported zero kernel drops,
+invalid records and receiver shortfalls. The retransmission delta covers the namespace, including the driver.
+
+The table covers the complete 100 ms bins inside each 1,900/s resource window, including drain.
+All 22,800 IDs were accepted and delivered once per run. Counts use one copy per applied index
+with replica agreement. Frame sizes include the loopback link header. Offload and coalescing affect
+packet counts. Physical network cost is unknown.
+
+| KiB | Accepted/s | Ops/batch | Batches/entry | Items/reservation | Entries/msg | Serialized B/msg | Raft TCP B/msg | Raft frame B/msg | Producer frame B/msg | Replication p50 / p95 / p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4 | 1259 | 57.6 | 1.70 | 194.9 | 0.0205 | 5319 | 10651 | 10866 | 3441 | 10.1 / 112.9 / 156.4 |
+| 16 | 1896 | 15.0 | 2.57 | 86.0 | 0.0522 | 5344 | 10720 | 10799 | 3952 | 6.4 / 13.9 / 24.1 |
+| 32 | 1899 | 10.9 | 2.54 | 55.9 | 0.0732 | 5353 | 10801 | 10871 | 3849 | 4.2 / 7.7 / 10.2 |
+| 64 | 1893 | 9.7 | 2.30 | 44.8 | 0.0907 | 5357 | 10776 | 10847 | 3568 | 3.0 / 5.0 / 7.0 |
+
+The 4 KiB row is overloaded. At matched 500/s, 4 to 32 KiB raises entries/message
+from 0.2415 to 0.3687 and Raft frame bytes/message from 11,441 to 11,622.
+At 1,900/s the matched 16 to 32 KiB increase is about 40% in entries and **0.66%** in frames.
+Extrapolating the latter delta gives roughly 72 kB, 7.2 MB and 72 MB extra Raft traffic for
+1,000, 100,000 and one million messages respectively (decimal units).
+At idle we observed 10.6–11.1 kB/s of Raft traffic. At 32 KiB the leader handled 4,229 successful
+producer RPCs and the followers completed 3,331 append RPCs and 108 heartbeats in the 1,900/s window.
+Replication wall time includes waiting for quorum. Whole-cluster CPU/message rose from 0.94 to
+1.02 ms in this diagnostic. The counters cannot isolate CPU consumed only by replication.
+These figures do not justify a new pass threshold or a conversion from entry count to physical bytes.
+
+The [producer ledger](../2026-12-29/ready/join.py) requires a previous acknowledgement before
+another drain. With 32 KiB at 1,900/s, 38,267 of 46,041 operations were queued by that acknowledgement.
+3,337 of 4,233 batches were already complete, 680 held only a prefix. A producer can speculate about
+encoding a prefix, but it does not know the final boundary. Concurrently sealing that prefix could
+split larger batches. Median time from acknowledgement to send for ready work was 46 µs, versus
+4.17 ms for replication. Replacing the intermediate object and typed arrays in
+`MultiRateAdaptiveBatcher` would leave the replication count unchanged. At the observed 10.9
+operations/batch, removing even two 64-bit reference slots per operation would save about
+32 B/message in element storage against roughly 224 kB allocated per message. This estimate
+excludes array headers, boxing and payloads.
+
+The leader left zero requests behind. No producer hit 512 operations. Only 86 operations arrived
+between drain and sealing. 832 entries already mixed operation categories and three carried
+maintenance alone. Even removing those three whole entries would save under 0.2%.
+A small reservation is bounded by the current queue head, free slots and the replicated admission
+decision. The ledger cannot certify that more items were simultaneously eligible. A later push or
+confirmation is insufficient evidence. The adaptive batching tiers react to load while the coordinator
+takes compatible ready requests. With the leader queue empty at selection, using observed replication
+latency to wait for future arrivals would add a new delay. Keep FIFO, producer retries, confirmation
+limits and the durable HTTP 202 boundary unchanged. No producer change was selected.
+
+## Snapshot and memory probes
+
+[Independent samples](platform/memory.csv) report sums for three nodes in MiB, mapping costs and time
+offsets. [Snapshot records](platform/snapshots.csv) time serialization, durable flush, publication
+and retirement of prior snapshot files. [Matched deltas](platform/snapshot-deltas.csv) use the
+nearest mapping samples to trigger and publication plus 0.5 and 2 seconds. They pool overlapping
+replica events descriptively. A WAL mapping disappearing is evidence of unmapping, not proof of
+the exact filesystem unlink time.
+
+On Linux at 32 KiB the paced phase after saturation began at 1,101 MiB RSS, including
+96 MiB of resident WAL and 736 MiB anonymous. It ended at 1,010 MiB with only 1 MiB of WAL and
+741 MiB anonymous. GC committed stayed at 672 MiB. Over the same phase, cgroup file cache
+fell from 612 to 256 MiB. It includes other processes and files. Adding it to RSS would
+double count mapped pages. After the subsequent bursts and rests, 300 s of idle reduced RSS
+from 925 to 559 MiB and committed GC memory from 579 to 250 MiB. At 4 KiB the corresponding
+final RSS was 556 MiB. The initial peak includes a real transient mapping cost.
+Anonymous and committed memory can take much longer to fall.
+
+`smaps` separates mapped WAL, other file mappings and anonymous pages.
+`/proc/status` also reports shared memory. The GC gauges represent the last collection and
+include LOH and fragmentation. Committed, live and resident memory overlap. These measurements
+cannot assign the remainder uniquely to native buffers, managed pools, old immutable views or indexes.
+The persistent growth during the interrupted run has independent evidence of a live backlog.
+No forced GC, altered snapshot trigger, discarded peak or disabled flush was used.
+
+### Recreate the instrumented Linux runs
+
+Apply [diagnostic.py](platform/diagnostic.py) to a fresh archive of the runtime SHA.
+Publish the instrumented application to `stage/meter` with the production ARM64 .NET flags and
+the diagnostic driver to `stage/sweep`. Copy `flows.c`, `local.sh`, `resident.py` and
+`diag.Dockerfile` from the platform directory into `stage`. Prepare a new writable directory
+in the VM for every run. Only the diagnostic container needs the raw packet capability.
+
+```bash
+podman build --platform linux/arm64 --build-arg TOOLS="$TI" -f stage/diag.Dockerfile -t localhost/study stage
+export SLIMFAAS_SWEEP=idlex15,pacedx60,500x12,1900x12,pacedx60,4000x12,pacedx60,idlex15,burstx1000,burstx1000,idlex60,pacedx60,idlex300,burstx1000
+podman run --rm --cpus 6 --memory 8g --user 0:0 --cap-add NET_RAW \
+  -e SLIMFAAS_SWEEP -e WAL=32 -e SOURCE="$G" -v "$VM_DIR:/evidence:Z" \
+  --entrypoint sh localhost/study /study/local.sh meter
+```
+
+For 4 KiB the overload stage used 2,500/s. The 16 and 64 KiB runs ended after the second
+paced stage. Order was 32, 4, 16, 64. Use `guard` with UID 1000 and no extra capability for
+a fixed-rate diagnostic on the production image. Export after shutdown, save the plan as
+`<name> linux <KiB> <guard|meter> <comma-separated-plan>` in file `plan`, then pass an output
+directory followed by run directories to `rates.py`, `traffic.py` and `memory.py`.
+The last two require instrumented evidence.

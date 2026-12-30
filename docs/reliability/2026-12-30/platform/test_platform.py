@@ -1,0 +1,57 @@
+"""Run with python3 -B -m unittest discover -s docs/reliability/2026-12-30/platform."""
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from matrix import config
+from rates import schedule
+from resident import mappings
+from traffic import classify
+
+
+class PlatformTests(unittest.TestCase):
+    def test_matched_binaries_with_explicit_candidate(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            (root / "guard.commit").write_text("a" * 40)
+            (root / "image-id").write_text("b" * 64 + " abc\n" + "c" * 64 + " def\n")
+            for platform, size in (("macos", 16), ("podman", 4)):
+                cfg = config(root, "sample", platform, size, 32, 12, "16", "4096", 60)
+                self.assertNotIn("before_settings", cfg)
+                self.assertEqual(cfg["after_settings"], {"wal-chunk-bytes": 32768})
+                self.assertEqual(cfg["before"], cfg["after"])
+                self.assertNotIn("--no-http-journal", cfg["workload_args"])
+
+    def test_schedule(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            path = Path(dirname) / "test.ticks"
+            path.write_bytes(struct.pack("<qqqqqq", 10000000, 11500000, 0, 15000000, 15200000, 0))
+            result, bins = schedule(path, {12: 1, 21: 1}, 2, 1, 2)
+            self.assertEqual(result["sent_s"], 2)
+            self.assertEqual(result["peak_outstanding"], 1)
+            self.assertEqual(result["arrivals_by_deadline"], 1)
+            self.assertEqual(bins[0]["outstanding"], 1)
+            with self.assertRaises(ValueError):
+                schedule(path, {}, 2, 1, 1)
+            path.write_bytes(struct.pack("<qqq", 0, 0, 0))
+            with self.assertRaises(ValueError):
+                schedule(path, {}, 1, 1, 0)
+
+    def test_mapping_buckets(self):
+        values = mappings(["100-200 rw-s 0 00:01 1 /data/wal/data", "Rss: 12 kB", "Anonymous: 0 kB",
+                           "Shared_Dirty: 4 kB", "200-300 rw-p 0 00:00 0", "Rss: 32 kB", "Anonymous: 32 kB"])
+        self.assertEqual(values["map_rss"], 44 * 1024)
+        self.assertEqual(values["map_wal"], 12 * 1024)
+        self.assertEqual(values["wal_dirty"], 4 * 1024)
+        self.assertEqual(values["map_anon"], 32 * 1024)
+
+    def test_no_invented_attribution(self):
+        self.assertEqual(classify({"heartbeat", "appendRpc"}), "raft")
+        self.assertEqual(classify({"batch"}), "producer")
+        self.assertEqual(classify({"batch", "heartbeat"}), "mixed")
+        self.assertEqual(classify(set()), "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()
