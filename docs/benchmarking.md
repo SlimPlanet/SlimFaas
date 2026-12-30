@@ -35,6 +35,12 @@ matches queued operations to the batches selected by the leader. Waking
 the local producer during the existing timer reduced steady Raft entries
 slightly. Paced memory and burst failures ruled out keeping the change.
 
+The [ARM64 platform study](reliability/2026-12-30/lts-platform.md)
+compares fresh WAL volumes on macOS, Podman and three kind workers. At
+matched load, larger chunks improved short latency tails and increased
+entry counts much more than network bytes. Repeated controls and endurance
+results preclude a general change to the default page size.
+
 The [earlier queue dispatch replay](reliability/2026-12-28/lts-dequeue.md)
 compares enqueue and reservation timing. Its twelve passing bursts apply to
 the builds and profiles in that report.

@@ -121,7 +121,7 @@ def matrix(roots, out):
             comp = json.loads((block / "comparison.json").read_text())
             for pair, decision in comp["pairs"].items():
                 checks.append(dict(**key, pair=pair, verdict=decision["verdict"],
-                                   failures=" | ".join(decision.get("Failures", [])), campaign_result=campaign["verdict"]))
+                                   failures=" | ".join(decision.get("Failures") or []), campaign_result=campaign["verdict"]))
         with (root.parent / (root.name + "-review/controls.csv")).open() as stream:
             for c in csv.DictReader(stream):
                 checks.append(dict(**prefix, block=int(c["block"].split("-")[-1]), pair=c["start"] + "-" + c["end"],

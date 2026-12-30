@@ -1,9 +1,11 @@
 """Run with python3 -B -m unittest discover -s docs/reliability/2026-12-30/platform."""
 from pathlib import Path
+import json
 import struct
 import tempfile
 import unittest
 
+from deliveries import reconcile, stream_tail
 from matrix import config
 from rates import schedule
 from resident import mappings
@@ -11,6 +13,28 @@ from traffic import classify
 
 
 class PlatformTests(unittest.TestCase):
+    def test_sse_tail_excludes_chat(self):
+        samples = [dict(Route="tour/events", FirstByte=t) for t in (10, 20)]
+        samples.append(dict(Route="chat/completions", FirstByte=700))
+        self.assertAlmostEqual(stream_tail(samples, "/events"), 19.9)
+        samples.append(dict(Route="tour/events", FirstByte=None))
+        with self.assertRaises(ValueError):
+            stream_tail(samples, "/events")
+
+    def test_unambiguous_receipts(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            (root / "receipts").mkdir()
+            worker = root / "receipts/worker.jsonl"
+            record = dict(id="request", element_id="queue", function="chaos", sha256="abc", expected_sha256="abc")
+            lines = [json.dumps(dict(**record, event=event)) + "\n" for event in ("started", "completed")]
+            worker.write_text("".join(lines))
+            self.assertEqual(reconcile(root, {"request": "queue"}, "chaos"), [1])
+            for attempt in (lines[:1], lines[::-1], lines + lines[1:]):
+                worker.write_text("".join(attempt))
+                with self.assertRaises(ValueError):
+                    reconcile(root, {"request": "queue"}, "chaos")
+
     def test_matched_binaries_with_explicit_candidate(self):
         with tempfile.TemporaryDirectory() as dirname:
             root = Path(dirname)

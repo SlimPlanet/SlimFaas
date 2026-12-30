@@ -1,6 +1,6 @@
 # WAL geometry and replication on ARM64
 
-This continues [the producer and memory study](../2026-12-29/lts-ready.md) for #398 and #615.
+This continues [the producer and memory study](../2026-12-29/lts-ready.md) for [#398](https://github.com/SlimPlanet/SlimFaas/issues/398) and [#615](https://github.com/SlimPlanet/SlimFaas/issues/615).
 All runtime comparisons use `4e63871b67436d5210a934504bccc9d8abf838a1` on both sides.
 The campaign started at `cf743b1896be3d3c9a1d82ad3893bc351562ebe2`.
 There is no change to the runtime, to the gate or to existing volumes.
@@ -48,7 +48,7 @@ python3 -B "$Q/review.py" "$W" "$W/m32" "$W/m64"
 
 ## Linux calibration and disk budget
 
-The comparison uses a Fedora Podman VM (Linux 7.1.3, aarch64, 4 KiB pages, 7 CPUs,
+The comparison uses a Fedora Podman 6.1.4 VM (Linux 7.1.3, aarch64, 4 KiB pages, 7 CPUs,
 15 GiB) on the same host. The three local replicas, function, supervisor and driver
 share one 6 CPU, 8 GiB cgroup and use loopback. Storage is VM-native XFS.
 This is the production Dockerfile's self-contained trimmed managed build for linux-musl-arm64.
@@ -313,7 +313,7 @@ The last two require instrumented evidence.
 
 ## Kubernetes and controlled inter-pod delay
 
-A dedicated kind v1.37.0 cluster in the same ARM64 VM ran one control plane and three workers.
+A dedicated kind v0.33.0 cluster running Kubernetes v1.37.0 in the same ARM64 VM ran one control plane and three workers.
 Required anti-affinity placed the SlimFaas StatefulSet replicas on distinct workers.
 Each had its own 2 GiB nominal hostPath PV backed by XFS and a 1 GiB memory limit.
 The generator ran on the control plane with a 2 GiB limit. Functions and generator used the
@@ -409,3 +409,76 @@ python3 -B "$Q/pods.py" "$W" "$W/kn32b" "$W/kd5"
 The delay argument is in microseconds. The additional runs used 1000, 2000 and 5000.
 The VM and host must have room for the original volumes and export. The pod network disappears
 with each pod. The commands never modify the worker's or VM's root network namespace.
+
+## Admission, memory cycles and extended official profiles
+
+The following macOS blocks compare 16 and 64 KiB with independent volumes, using the
+stock driver without the optional per-request journal. Signals include steady HTTP,
+4 KiB paced requests and the 1,000-request 4 KiB burst even in the large steady case.
+A comparison can fail multiple checks. See [checks](platform/checks.csv) for each reason.
+
+| Campaign | Steady payload | Clients | Seconds | AB passed | A/A passed | Matrix |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| long64 | 4 KiB | 16 | 60 | 4/4 | 2/2 | PASS |
+| wide64 | 4 KiB | 1, 32, 64, 128 | 12 | 0/4 | 0/2 | FAIL |
+| large64 | 2 MiB | 1, 16 | 12 | 1/8 | 0/4 | FAIL |
+
+The long profile uses five seconds of warm-up and 600 paced messages. High concurrency
+failed on async steady and burst tails. The 2 MiB runs failed on steady cases even at one
+client. The three campaigns recorded 308,638, 438,594 and 24,271 distinct async deliveries
+respectively, zero missing and zero duplicates within each case. All 16 scaling runs accepted
+200/200, reached four ready workers and drained before timeout. The scaling messages are separate.
+
+Earlier attempts `big64` (2 MiB) and `many64` (four concurrencies) were inconclusive.
+A 23 GiB free-space cutoff interrupted five and four roles respectively. Three complete roles
+in `big64` remain in the data. For the fresh `large64` replay, completed spilled payloads were
+transparently compressed on APFS between roles (`ditto --hfsCompression`) only after writer
+shutdown, file-by-file SHA-256 verification and a check for smaller physical storage.
+Reserve space for every role's three copies of spilled files on top of active WAL and snapshot
+generations. No payload compression took place in the measured request path.
+
+[Admission runs](platform/admission.csv) used three local gateways and three real Fibonacci workers,
+32 balanced clients, equal counts of GET, SSE, chat and async requests, and a 50 ms stream delay.
+Each mode used one ABBA block, with 60,000 requests per Local role and 12,000 per other role.
+Metrics uses Local sync admission and async metrics. The driver reports a combined streaming p99.
+The table separates the SSE endpoint, showing the two role p99s per geometry in milliseconds.
+
+| Mode | 16 KiB SSE | 64 KiB SSE |
+| --- | --- | --- |
+| Default | 2.34, 2.48 | 3.07, 2.80 |
+| Local | 86.75, 123.17 | 149.37, 197.31 |
+| Strict | 857.25, 873.30 | 883.66, 834.90 |
+| Metrics | 105.36, 105.21 | 200.40, 202.40 |
+
+All 384,000 requests succeeded. Each of the 96,000 async receipts matched the ID, queue ID and
+payload SHA-256 with one start and one completion. Jain's index across the three async destinations
+exceeded 0.9995 in every role. The counts in the CSV are sorted by share. They do not measure
+the split for sync traffic. The Metrics and Local TTFB results are adverse even with fair async delivery.
+
+[Thirty cycles](platform/cycles.csv) filled the same three-node 64 KiB cluster to 1,000, 5,500
+and 10,000 queue items ten times in succession with Strict admission, 32 clients and 128-byte
+payloads. All three replicas reached each depth and returned to zero with unchanged process starts.
+All 165,000 deliveries matched their receipts. Median drain times by depth were 4.99, 10.01 and
+15.13 seconds. After 60 seconds of cooldown, median RSS was 550, 547 and 565 MiB respectively.
+The initial pre-load idle ended at 348 MiB. Cycle three ended at 524 MiB, cycle 30 at 563 MiB.
+There is warm-up growth and a higher empty-queue footprint. Thirty cycles cannot exclude a slow leak.
+
+Recreate the matrix configs with [matrix.py](platform/matrix.py), then use the same commands as
+in short calibration. Run the independent fixtures from the repository root. The worker is the
+framework-dependent Release publish of `samples/Fibonacci` at `9e577094656d9953d6d559610287037b9206afd5`
+with AOT and trimming disabled (DLL SHA-256 `430ad2ba6420e999a880c9bb6bae8e69e817dad6520c6a680cd29b7b52c205fe`).
+The [fixture generator](platform/fixtures.py) reuses the 28 December launchers. Keep the two
+reference files identical to the runtime source string.
+
+```bash
+python3 "$Q/matrix.py" "$W" long64 macos 16 64 --duration 60 --paced 600 --no-journal
+python3 "$Q/matrix.py" "$W" wide64 macos 16 64 --clients 1,32,64,128 --no-journal
+python3 "$Q/matrix.py" "$W" large64 macos 16 64 --sizes 2097152 --clients 1,16 --no-journal
+export R="$W" D="$W/official/SlimFaas.Benchmarks.dll" RUNTIME="$W/guard/SlimFaas"
+cp "$W/guard.commit" "$W/ref.commit"
+cp "$W/guard.commit" "$W/final.commit"
+python3 -B "$Q/fixtures.py" "$W" --candidate 64
+python3 -B "$W/admit.py" admit64 Default Local Strict Metrics
+python3 -B "$W/depths.py" depths64
+python3 -B "$Q/deliveries.py" "$W" "$W"
+```

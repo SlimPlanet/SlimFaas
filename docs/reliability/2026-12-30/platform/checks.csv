@@ -65,3 +65,45 @@ kubernetes,k64,1,a4-b2,PASS,,PASS
 kubernetes,k64,1,a4-b3,PASS,,PASS
 kubernetes,k64,1,1-before-4-before,PASS,,
 kubernetes,k64,1,2-after-3-after,FAIL,Async paced workload guardrail failed at concurrency 1.,
+macos,long64,1,a1-b2,PASS,,PASS
+macos,long64,1,a1-b3,PASS,,PASS
+macos,long64,1,a4-b2,PASS,,PASS
+macos,long64,1,a4-b3,PASS,,PASS
+macos,long64,1,1-before-4-before,PASS,,
+macos,long64,1,2-after-3-after,PASS,,
+macos,big64,1,a1-b2,INCONCLUSIVE,,INCONCLUSIVE
+macos,big64,1,a1-b3,PASS,,INCONCLUSIVE
+macos,big64,1,a4-b2,INCONCLUSIVE,,INCONCLUSIVE
+macos,big64,1,a4-b3,INCONCLUSIVE,,INCONCLUSIVE
+macos,big64,2,a1-b2,INCONCLUSIVE,,INCONCLUSIVE
+macos,big64,2,a1-b3,INCONCLUSIVE,,INCONCLUSIVE
+macos,big64,2,a4-b2,INCONCLUSIVE,,INCONCLUSIVE
+macos,big64,2,a4-b3,INCONCLUSIVE,,INCONCLUSIVE
+macos,big64,1,1-before-4-before,INCONCLUSIVE,,
+macos,big64,1,2-after-3-after,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16. | Async burst workload guardrail failed at concurrency 64.,
+macos,big64,2,1-before-4-before,INCONCLUSIVE,,
+macos,big64,2,2-after-3-after,INCONCLUSIVE,,
+macos,many64,1,a1-b2,INCONCLUSIVE,,INCONCLUSIVE
+macos,many64,1,a1-b3,INCONCLUSIVE,,INCONCLUSIVE
+macos,many64,1,a4-b2,INCONCLUSIVE,,INCONCLUSIVE
+macos,many64,1,a4-b3,INCONCLUSIVE,,INCONCLUSIVE
+macos,many64,1,1-before-4-before,INCONCLUSIVE,,
+macos,many64,1,2-after-3-after,INCONCLUSIVE,,
+macos,wide64,1,a1-b2,FAIL,"Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 128. | Async burst workload guardrail failed at concurrency 64. | Async paced workload guardrail failed at concurrency 1. | Async resource guardrail failed: CPU -24.5%, memory -3.0%, Raft x1.00.",FAIL
+macos,wide64,1,a1-b3,FAIL,"Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 64. | Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 128. | Async burst workload guardrail failed at concurrency 64. | Async paced workload guardrail failed at concurrency 1. | Async resource guardrail failed: CPU -24.5%, memory -0.5%, Raft x1.01.",FAIL
+macos,wide64,1,a4-b2,FAIL,"Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 128. | Async burst workload guardrail failed at concurrency 64. | Async paced workload guardrail failed at concurrency 1. | Async resource guardrail failed: CPU -24.5%, memory +4.0%, Raft x0.99.",FAIL
+macos,wide64,1,a4-b3,FAIL,"Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 64. | Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 128. | Async burst workload guardrail failed at concurrency 64. | Async paced workload guardrail failed at concurrency 1. | Async resource guardrail failed: CPU -24.5%, memory +6.7%, Raft x1.00.",FAIL
+macos,wide64,1,1-before-4-before,FAIL,"Async paced workload guardrail failed at concurrency 1. | Async resource guardrail failed: CPU 0.0%, memory -6.7%, Raft x1.01.",
+macos,wide64,1,2-after-3-after,FAIL,Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 64. | Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 128. | Async burst workload guardrail failed at concurrency 64.,
+macos,large64,1,a1-b2,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16.,FAIL
+macos,large64,1,a1-b3,FAIL,Sync p95/p99/throughput guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1.,FAIL
+macos,large64,1,a4-b2,PASS,,FAIL
+macos,large64,1,a4-b3,FAIL,Sync p95/p99/throughput guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1.,FAIL
+macos,large64,2,a1-b2,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16.,FAIL
+macos,large64,2,a1-b3,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16.,FAIL
+macos,large64,2,a4-b2,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16.,FAIL
+macos,large64,2,a4-b3,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16.,FAIL
+macos,large64,1,1-before-4-before,FAIL,"Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16. | Async resource guardrail failed: CPU +43.7%, memory +13.8%, Raft x1.30.",
+macos,large64,1,2-after-3-after,FAIL,Sync p95/p99/throughput guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1. | Async paced workload guardrail failed at concurrency 1.,
+macos,large64,2,1-before-4-before,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16. | Async burst workload guardrail failed at concurrency 64.,
+macos,large64,2,2-after-3-after,FAIL,Sync p95/p99/throughput guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16.,
