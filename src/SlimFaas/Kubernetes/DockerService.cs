@@ -4,6 +4,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -1108,6 +1109,35 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
 
         // ------------------ Internal helpers ------------------
 
+        private static string NewReplicaName(string deployment)
+        {
+            // Reserve at least 48 random bits even when the deployment fills the entire name.
+            const int MaxLength = 20;
+            const int MinSuffixLength = 12;
+            int prefixLength = Math.Min(deployment.Length, MaxLength - MinSuffixLength - 1);
+            var prefix = deployment.AsSpan(0, prefixLength).TrimEnd('-');
+            string suffix = RandomNumberGenerator.GetHexString(MaxLength - prefix.Length - 1, lowercase: true);
+            return string.Concat(prefix, "-", suffix);
+        }
+
+        private Task<CreateContainerResponse?> CreateReplicaAsync(string deployment, string name,
+            CreateContainerRequest config)
+        {
+            var request = config with
+            {
+                Name = name,
+                NetworkingConfig = _networkName is null ? null : new()
+                {
+                    EndpointsConfig = new() { [_networkName] = new() { Aliases = [deployment, name] } }
+                }
+            };
+            return PostJsonAsync<CreateContainerRequest, CreateContainerResponse>(
+                $"{_apiPrefix}/containers/create?name={Uri.EscapeDataString(name)}",
+                request,
+                DockerJson.Default.CreateContainerRequest,
+                DockerJson.Default.CreateContainerResponse);
+        }
+
         private async Task CreateAndStartReplicaFromTemplateAsync(string deployment, string ns,
     InspectContainerResponse template)
 {
@@ -1117,19 +1147,13 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
         ns,
         isTemplate: false);
 
-    string name = $"{deployment}-{Guid.NewGuid():N}".Substring(0, 20);
+    string name = NewReplicaName(deployment);
     string imageRef = template.Config?.Image ?? template.Image;
     var img = await InspectImageAsync(imageRef);
-
-    Dictionary<string, CreateContainer_EndpointSettings>? endpoints =
-        _networkName is not null
-            ? new() { [_networkName] = new() { Aliases = new List<string> { deployment, name } } }
-            : null;
 
     var createBody = new CreateContainerRequest
     {
         Image = imageRef,
-        Name = name,
         Labels = labels,
         Env = BuildEnvForClone(template, img),
         Cmd = template.Config?.Cmd ?? Array.Empty<string>(),
@@ -1140,10 +1164,7 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
             // Par défaut: pas de publication explicite → service joignable via réseau interne
             PortBindings = null
         },
-        ExposedPorts = BuildExposedPortsForClone(template, img),
-        NetworkingConfig = endpoints is null
-            ? null
-            : new CreateContainer_NetworkingConfig { EndpointsConfig = endpoints }
+        ExposedPorts = BuildExposedPortsForClone(template, img)
     };
 
     // Si le template a mémorisé des bindings à publier → on peut les réappliquer
@@ -1155,24 +1176,19 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
         MakeBindingsRandomHostPort(createBody); // évite 6379 déjà pris, etc.
     }
 
-    // Création (+ 1 retry si collision de port)
     CreateContainerResponse? createRes;
     try
     {
-        createRes = await PostJsonAsync<CreateContainerRequest, CreateContainerResponse>(
-            $"{_apiPrefix}/containers/create?name={Uri.EscapeDataString(name)}",
-            createBody,
-            DockerJson.Default.CreateContainerRequest,
-            DockerJson.Default.CreateContainerResponse);
+        createRes = await CreateReplicaAsync(deployment, name, createBody);
     }
-    catch (HttpRequestException)
+    catch (HttpRequestException ex)
     {
+        // Only a confirmed conflict warrants a new name. A lost response may hide a successful create.
+        if (ex.StatusCode == HttpStatusCode.Conflict)
+            name = NewReplicaName(deployment);
+
         MakeBindingsRandomHostPort(createBody);
-        createRes = await PostJsonAsync<CreateContainerRequest, CreateContainerResponse>(
-            $"{_apiPrefix}/containers/create?name={Uri.EscapeDataString(name)}",
-            createBody,
-            DockerJson.Default.CreateContainerRequest,
-            DockerJson.Default.CreateContainerResponse);
+        createRes = await CreateReplicaAsync(deployment, name, createBody);
     }
 
     string id = createRes?.Id ?? throw new InvalidOperationException("Create container returned no Id.");
@@ -1197,11 +1213,7 @@ public async Task CreateJobAsync(string kubeNamespace, string name, CreateJob cr
             catch { /* best effort */ }
 
             MakeBindingsRandomHostPort(createBody);
-            var retry = await PostJsonAsync<CreateContainerRequest, CreateContainerResponse>(
-                $"{_apiPrefix}/containers/create?name={Uri.EscapeDataString(name)}",
-                createBody,
-                DockerJson.Default.CreateContainerRequest,
-                DockerJson.Default.CreateContainerResponse);
+            var retry = await CreateReplicaAsync(deployment, name, createBody);
 
             string id2 = retry?.Id ?? throw new InvalidOperationException("Create container retry returned no Id.");
             await PostAsync($"{_apiPrefix}/containers/{id2}/start", null);

@@ -404,140 +404,125 @@ public class DockerServiceTests
     }
 
 
-    [Fact]
-    public async Task ScaleAsync_ScaleUp_UsesTemplate_AndCreatesStartsDesiredReplicas()
+    [Theory]
+    [InlineData("myapp", "myapp")]
+    [InlineData("abcdefghijklmnopqr", "abcdefg")]
+    [InlineData("abcdefghijklmnopqrs", "abcdefg")]
+    [InlineData("abcdefghijklmnopqrst", "abcdefg")]
+    [InlineData("orders-processing-worker", "orders")]
+    public async Task ScaleAsync_ScaleUp_UsesDistinctReplicaNames(string app, string prefix)
     {
-        // Arrange
-        string ns = "ns1";
-        string app = "myapp";
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var handler = ReplicaTemplate(app);
+        handler.WhenPOSTStartsWith("/containers/create?name=").RespondJsonOnce(new CreateContainerResponse("rep-1"));
+        handler.WhenPOSTStartsWith("/containers/create?name=").RespondJsonOnce(new CreateContainerResponse("rep-2"));
+        handler.WhenPOST("/containers/rep-1/start").RespondNoContent();
+        handler.WhenPOST("/containers/rep-2/start").RespondNoContent();
 
-        FakeDockerHandler handler = new();
+        var result = await MakeService(handler).ScaleAsync(new ReplicaRequest(app, "ns1", 2, PodType.Deployment));
 
-        // ctor
-        handler.WhenGET("/version").RespondJson(new DockerVersionResponse("1.43", "25.0.0"));
+        Assert.Equal(2, result!.Replicas);
+        var names = ReplicaNames(handler, app);
+        Assert.Collection(names, CheckName, CheckName);
+        Assert.NotEqual(names[0], names[1]);
+        Assert.True(handler.WasCalled(HttpMethod.Post, "/containers/rep-1/start"));
+        Assert.True(handler.WasCalled(HttpMethod.Post, "/containers/rep-2/start"));
 
-        // (optionnel) l’auto-inspect du conteneur "self" peut exister → 404 neutre
-        handler.WhenGETStartsWith("/v1.43/containers/_self_").RespondStatus(HttpStatusCode.NotFound);
-
-        // 1) LIST #1 (function=true, app=myapp, ns=ns1) → 0 running (current=0)
-        handler.WhenGETStartsWith("/v1.43/containers/json")
-            .RespondJsonOnce(new List<ContainerSummary>());
-
-        // 2) LIST #2 → 1 template
-        var upTemplateList = new List<ContainerSummary>
+        void CheckName(string name)
         {
-            new(
-                "tpl-1",
-                new List<string> { "/myapp-template" },
-                "repo:tag",
-                "exited",
-                "Exited",
-                new Dictionary<string, string>
-                {
-                    ["app"] = app,
-                    ["SlimFaas/Namespace"] = ns,
-                    ["SlimFaas/Function"] = "true",
-                    ["SlimFaas/Template"] = "true"
-                })
+            Assert.Equal(20, name.Length);
+            Assert.StartsWith(prefix + "-", name);
+            Assert.Matches("^[0-9a-f]{12,}$", name[(prefix.Length + 1)..]);
+        }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task ScaleAsync_ChangesReplicaNameOnlyOnConflict(HttpStatusCode status)
+    {
+        const string app = "orders-processing-worker";
+        var handler = ReplicaTemplate(app);
+        handler.WhenPOSTStartsWith("/containers/create?name=").RespondJsonOnce(new { message = "create failed" }, (int)status);
+        handler.WhenPOSTStartsWith("/containers/create?name=").RespondJsonOnce(new CreateContainerResponse("rep-1"));
+        handler.WhenPOST("/containers/rep-1/start").RespondNoContent();
+
+        await MakeService(handler).ScaleAsync(new ReplicaRequest(app, "ns1", 1, PodType.Deployment));
+
+        var names = ReplicaNames(handler, app);
+        Assert.Equal(2, names.Length);
+        if (status == HttpStatusCode.Conflict)
+            Assert.NotEqual(names[0], names[1]);
+        else
+            Assert.Equal(names[0], names[1]);
+        Assert.True(handler.WasCalled(HttpMethod.Post, "/containers/rep-1/start"));
+    }
+
+    [Fact]
+    public async Task ScaleAsync_PropagatesSecondReplicaNameConflict()
+    {
+        const string app = "orders-processing-worker";
+        var handler = ReplicaTemplate(app);
+        handler.WhenPOSTStartsWith("/containers/create?name=").RespondStatus(HttpStatusCode.Conflict);
+        var service = MakeService(handler);
+
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            service.ScaleAsync(new ReplicaRequest(app, "ns1", 1, PodType.Deployment)));
+
+        Assert.Equal(HttpStatusCode.Conflict, error.StatusCode);
+        var names = ReplicaNames(handler, app);
+        Assert.Equal(2, names.Length);
+        Assert.NotEqual(names[0], names[1]);
+        Assert.False(handler.WasCalledContains(HttpMethod.Post, "/start"));
+    }
+
+    private static string[] ReplicaNames(FakeDockerHandler handler, string app)
+    {
+        var names = new List<string>();
+        foreach (var (path, body) in handler._lastBodies)
+        {
+            if (!path.Contains("/containers/create", StringComparison.Ordinal)) continue;
+            var request = JsonSerializer.Deserialize<CreateContainerRequest>(body)!;
+            var name = request.Name;
+            Assert.NotNull(name);
+            Assert.EndsWith("/containers/create?name=" + name, path);
+            Assert.NotNull(request.Labels);
+            Assert.Equal(app, request.Labels["app"]);
+            Assert.Equal("ns1", request.Labels["SlimFaas/Namespace"]);
+            var aliases = request.NetworkingConfig!.EndpointsConfig!["demo-network"].Aliases;
+            Assert.Equal(new[] { app, name }, aliases);
+            names.Add(name);
+        }
+        return names.ToArray();
+    }
+
+    private static FakeDockerHandler ReplicaTemplate(string app)
+    {
+        var handler = new FakeDockerHandler();
+        handler.WhenGET("/version").RespondJson(new DockerVersionResponse("1.43", "25.0.0"));
+        handler.WhenGET($"/containers/{Dns.GetHostName()}/json").RespondJson(new InspectContainerResponse(
+            "self", "/slimfaas", "slimfaas", null, null, null,
+            new Inspect_NetworkSettings(null,
+                new Dictionary<string, Inspect_EndpointSettings> { ["demo-network"] = new("10.0.0.10") }, null)));
+
+        // Startup cleanup lists containers twice before ScaleAsync looks up the template.
+        handler.WhenGETStartsWith("/containers/json").RespondJsonOnce(Array.Empty<ContainerSummary>());
+        handler.WhenGETStartsWith("/containers/json").RespondJsonOnce(Array.Empty<ContainerSummary>());
+        var labels = new Dictionary<string, string>
+        {
+            ["app"] = app,
+            ["SlimFaas/Namespace"] = "ns1",
+            ["SlimFaas/Function"] = "true",
+            ["SlimFaas/template"] = "true"
         };
-
-// (appel #2)
-        handler.WhenGETStartsWith("/v1.43/containers/json")
-            .RespondJsonOnce(upTemplateList);
-
-// 👉 fallback pour tout appel supplémentaire
-        handler.WhenGETStartsWith("/v1.43/containers/json")
-            .RespondJson(upTemplateList);
-
-        // 2bis) Fallback pour les listes supplémentaires (ScaleAsync fait désormais plusieurs "list")
-        handler.WhenGETStartsWith("/v1.43/containers/json")
-            .RespondJson(new List<ContainerSummary>());
-
-        // 3) Inspect du template
-        handler.WhenGET("/v1.43/containers/tpl-1/json").RespondJson(
-            new InspectContainerResponse(
-                "tpl-1",
-                "/myapp-template",
-                "repo:tag",
-                now,
-                new Inspect_Config(
-                    "repo:tag",
-                    new[] { "A=B" },
-                    new[] { "dotnet", "run" },
-                    new Dictionary<string, string>
-                    {
-                        ["app"] = app,
-                        ["SlimFaas/Namespace"] = ns,
-                        ["SlimFaas/Function"] = "true",
-                        ["SlimFaas/Template"] = "true"
-                    },
-                    new Dictionary<string, object> { ["5000/tcp"] = new() }
-                ),
-                new Inspect_State(false, 0, null, null, null, null),
-                new Inspect_NetworkSettings(null, new Dictionary<string, Inspect_EndpointSettings>(),
-                    new Dictionary<string, List<Inspect_PortBinding>?>())
-            )
-        );
-
-        // 4) Pull image (best-effort) — peut être appelé 1+ fois
-        handler.WhenPOSTStartsWith("/v1.43/images/create?fromImage=repo&tag=tag").RespondText(200, "{}");
-        handler.WhenPOSTStartsWith("/v1.43/images/create?fromImage=repo&tag=tag").RespondText(200, "{}");
-
-        // (optionnel) si le service connecte au réseau compose
-        handler.WhenPOSTStartsWith("/v1.43/networks/").RespondNoContent();
-
-        // 5) Création de 2 réplicas + start
-        handler.WhenPOSTStartsWith("/v1.43/containers/create?name=")
-            .RespondJsonOnce(new CreateContainerResponse("rep-1"));
-        handler.WhenPOSTStartsWith("/v1.43/containers/create?name=")
-            .RespondJsonOnce(new CreateContainerResponse("rep-2"));
-        // --- style sans ?name= (nouveau) ---
-        handler.WhenPOSTStartsWith("/v1.43/containers/create")
-            .RespondJsonOnce(new CreateContainerResponse("rep-1"));
-        handler.WhenPOSTStartsWith("/v1.43/containers/create")
-            .RespondJsonOnce(new CreateContainerResponse("rep-2"));
-
-        handler.WhenPOST("/v1.43/containers/rep-1/start").RespondNoContent();
-        handler.WhenPOST("/v1.43/containers/rep-2/start").RespondNoContent();
-
-        // (optionnel) certains chemins inspectent les réplicas après start
-        handler.WhenGET("/v1.43/containers/rep-1/json").RespondJson(
-            new InspectContainerResponse(
-                "rep-1", "/rep-1", "repo:tag", now,
-                new Inspect_Config("repo:tag", Array.Empty<string>(), new[] { "dotnet","run" },
-                    new Dictionary<string,string>(), new Dictionary<string,object>()),
-                new Inspect_State(true,0,null,null, now, null),
-                new Inspect_NetworkSettings(null, new Dictionary<string, Inspect_EndpointSettings>(),
-                    new Dictionary<string, List<Inspect_PortBinding>?>())
-            )
-        );
-        handler.WhenGET("/v1.43/containers/rep-2/json").RespondJson(
-            new InspectContainerResponse(
-                "rep-2", "/rep-2", "repo:tag", now,
-                new Inspect_Config("repo:tag", Array.Empty<string>(), new[] { "dotnet","run" },
-                    new Dictionary<string,string>(), new Dictionary<string,object>()),
-                new Inspect_State(true,0,null,null, now, null),
-                new Inspect_NetworkSettings(null, new Dictionary<string, Inspect_EndpointSettings>(),
-                    new Dictionary<string, List<Inspect_PortBinding>?>())
-            )
-        );
-
-        DockerService svc = MakeService(handler);
-
-        // Act
-        ReplicaRequest req = new(app, ns, 2, PodType.Deployment);
-        ReplicaRequest? res = await svc.ScaleAsync(req);
-
-        // Assert
-        Assert.Equal(2, res!.Replicas);
-        Assert.True(
-            handler.WasCalledContains(HttpMethod.Post, "/containers/create?name=") ||
-            handler.WasCalled(HttpMethod.Post, "/v1.43/containers/create") ||
-            handler.WasCalled(HttpMethod.Post, "/containers/create")
-        );
-        Assert.True(handler.WasCalled(HttpMethod.Post, "/v1.43/containers/rep-1/start"));
-        Assert.True(handler.WasCalled(HttpMethod.Post, "/v1.43/containers/rep-2/start"));
+        string templateName = $"/{app}-template";
+        var template = new ContainerSummary("tpl-1", [templateName], "repo:tag", "exited", "Exited", labels);
+        handler.WhenGETStartsWith("/containers/json").RespondJson(new[] { template });
+        handler.WhenGET("/containers/tpl-1/json").RespondJson(new InspectContainerResponse(
+            "tpl-1", templateName, "repo:tag", DateTimeOffset.UtcNow,
+            new Inspect_Config("repo:tag", ["A=B"], ["dotnet", "run"], labels,
+                new Dictionary<string, object> { ["5000/tcp"] = new() }),
+            new Inspect_State(false, 0, null, null, null, null), null));
+        return handler;
     }
 
 
