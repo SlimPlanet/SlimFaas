@@ -327,6 +327,8 @@ if (slimFaasOptions.AsyncAdmission.Enabled)
         }, TimeProvider.System);
     });
     serviceCollectionSlimFaas.AddHostedService<AsyncAdmissionMonitor>();
+    if (slimFaasOptions.AsyncAdmission.FilesEnabled)
+        serviceCollectionSlimFaas.AddHostedService<AsyncAdmissionStorage>();
 }
 serviceCollectionSlimFaas.AddSingleton<DeadLetterService>();
 serviceCollectionSlimFaas.AddSingleton<IStreamService, StreamService>();

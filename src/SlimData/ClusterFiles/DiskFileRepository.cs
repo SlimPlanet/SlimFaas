@@ -12,6 +12,10 @@ public sealed class DiskFileRepository : IDurableFileRepository
     // write access to a replacement, so concurrent readers must share it too.
     private const FileShare ReadSharing = FileShare.ReadWrite | FileShare.Delete;
     private readonly string _root;
+    internal string BodyDirectory => _root;
+
+    // Observers run under the existing per-ID mutation lock, without storage I/O.
+    internal event Action<string, long?>? CurrentBodyChanged;
     private readonly ILogger<DiskFileRepository> _logger;
     private readonly IFileCacheControl _cacheControl;
     private readonly IFileDurability _durability;
@@ -211,7 +215,18 @@ public sealed class DiskFileRepository : IDurableFileRepository
                 // Fresh immutable IDs and same-hash repairs keep the historical
                 // two-file layout. They do not need extra revision metadata or links.
                 MoveIntoPlace(tmp, filePath, overwrite);
-                await WriteMetadataAsync(metaPath, meta, _logger, _durability, ct).ConfigureAwait(false);
+                CurrentBodyChanged?.Invoke(id, total);
+                try
+                {
+                    await WriteMetadataAsync(metaPath, meta, _logger, _durability, ct).ConfigureAwait(false);
+                }
+                catch when (!overwrite && previous is null && !File.Exists(metaPath))
+                {
+                    // The exclusive create has not been published or announced yet.
+                    TryDelete(filePath);
+                    if (!File.Exists(filePath)) CurrentBodyChanged?.Invoke(id, null);
+                    throw;
+                }
                 _durability.FlushDirectory(_root);
                 return new FilePutResult(shaHex, contentType, total);
             }
@@ -236,6 +251,7 @@ public sealed class DiskFileRepository : IDurableFileRepository
             {
                 FileVersionLink.Create(VersionBodyPath(id, shaHex), alias);
                 MoveIntoPlace(alias, filePath, overwrite: true);
+                CurrentBodyChanged?.Invoke(id, total);
             }
             finally
             {
@@ -427,6 +443,7 @@ public sealed class DiskFileRepository : IDurableFileRepository
         {
             var (filePath, metaPath) = GetPaths(id);
             File.Delete(filePath);
+            CurrentBodyChanged?.Invoke(id, null);
             File.Delete(metaPath);
         }
     }
@@ -440,6 +457,7 @@ public sealed class DiskFileRepository : IDurableFileRepository
 
         if (File.Exists(filePath))
             File.Delete(filePath);
+        CurrentBodyChanged?.Invoke(id, null);
 
         if (File.Exists(metaPath))
             File.Delete(metaPath);

@@ -154,6 +154,7 @@ internal sealed partial class AsyncAdmissionGate(
             {
                 if (_disposed) return;
                 _disposed = true;
+                ReleaseFile();
                 if (owner._queues.TryGetValue(function, out var pending))
                 {
                     pending.Count--;

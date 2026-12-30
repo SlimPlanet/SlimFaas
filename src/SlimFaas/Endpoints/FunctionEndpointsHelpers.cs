@@ -300,6 +300,10 @@ public static class FunctionEndpointsHelpers
         return false;
     }
 
+    internal static bool HasAsyncBody(string method) =>
+        !HttpMethods.IsGet(method) && !HttpMethods.IsHead(method) &&
+        !HttpMethods.IsDelete(method) && !HttpMethods.IsTrace(method);
+
     public static async Task<CustomRequest> InitCustomRequest(
         HttpContext context,
         HttpRequest contextRequest,
@@ -322,10 +326,7 @@ public static class FunctionEndpointsHelpers
         byte[]? requestBodyBytes = null;
         string? offloadedFileId = null;
 
-        bool hasBody = !HttpMethods.IsGet(requestMethod) &&
-                       !HttpMethods.IsHead(requestMethod) &&
-                       !HttpMethods.IsDelete(requestMethod) &&
-                       !HttpMethods.IsTrace(requestMethod);
+        bool hasBody = HasAsyncBody(requestMethod);
 
         if (!hasBody)
         {
@@ -371,7 +372,11 @@ public static class FunctionEndpointsHelpers
         logger.LogRequestBodyOffloadCheckShouldOffloadContentLength(shouldOffload, contextRequest.ContentLength, bodyOffloadThresholdBytes);
         if (shouldOffload)
         {
-            offloadedFileId = DataFileKeys.CreateInternalOffloadId();
+            using var prefix = offloadContent as PrefixedReadStream;
+            offloadedFileId = context.Items.TryGetValue(AsyncAdmissionGate.ContextKey, out var item) &&
+                              item is AsyncAdmissionGate.Lease lease
+                ? lease.ReserveFile(contextRequest.ContentLength ?? Math.Max(unknownLengthReservationBytes, bodyOffloadThresholdBytes + 1))
+                : DataFileKeys.CreateInternalOffloadId();
             var contentType = contextRequest.ContentType ?? "application/octet-stream";
             var contentLength = contextRequest.ContentLength ?? unknownLengthReservationBytes;
 

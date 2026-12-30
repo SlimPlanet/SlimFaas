@@ -15,6 +15,92 @@ public sealed class AsyncAdmissionGateTests
     }
 
     [Fact]
+    public void FilesPressureDoesNotBlockInlineAndRecoveryRequiresHeadroom()
+    {
+        var clock = new Clock();
+        var gate = new AsyncAdmissionGate(new() { MinFreeDiskBytes = 100, MaxFileBytes = 120 },
+            _ => throw new InvalidOperationException(), clock);
+        gate.Observe(true, true);
+        using var hot = gate.Begin("a", 0);
+        Assert.Throws<SlimDataUnavailableException>(() => hot.ReserveFile(60));
+        gate.StorageSample(155);
+        Assert.Throws<AsyncAdmissionRejectedException>(() => hot.ReserveFile(60));
+        using var inline = gate.Begin("b", 50);
+        inline.SizeInline(82);
+        gate.StorageSample(119);
+        Assert.Throws<AsyncAdmissionRejectedException>(() => hot.ReserveFile(1));
+        gate.StorageSample(200);
+        string id = hot.ReserveFile(100);
+        Assert.Equal(id, hot.ReserveFile(100));
+        Assert.Equal((0L, 100L), gate.FileUsage);
+        gate.BodyChanged(id, 100);
+        gate.BodyChanged(id, 100);
+        hot.Dispose();
+        Assert.Equal((100L, 0L), gate.FileUsage);
+        using var next = gate.Begin("a", 0);
+        Assert.Throws<AsyncAdmissionRejectedException>(() => next.ReserveFile(21));
+        gate.BodyChanged(id, null);
+        gate.StorageSample(201);
+        next.ReserveFile(30);
+        next.Dispose();
+        Assert.Equal((0L, 0L), gate.FileUsage);
+        clock.Now += 6;
+        gate.Observe(true, true);
+        using var stale = gate.Begin("b", 0);
+        Assert.Throws<SlimDataUnavailableException>(() => stale.ReserveFile(1));
+    }
+
+    [Fact]
+    public void InventoryNeverResurrectsAConcurrentDelete()
+    {
+        var gate = new AsyncAdmissionGate(new() { MaxFileBytes = 16 }, _ => (0, 0), TimeProvider.System);
+        string id = DataFileKeys.CreateInternalOffloadId();
+        gate.BodyChanged(id, null);
+        gate.ExistingBody(id, 50);
+        gate.ExistingBody("public", 50);
+        gate.StorageSample(1024);
+        Assert.Equal((0L, 0L), gate.FileUsage);
+    }
+
+    [Fact]
+    public async Task RestartCountsRetainedFilesUntilTheRepositoryDeletesThem()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var disk = new SlimData.ClusterFiles.DiskFileRepository(directory.FullName,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<SlimData.ClusterFiles.DiskFileRepository>.Instance);
+            string id = DataFileKeys.CreateInternalOffloadId();
+            using var body = new MemoryStream(new byte[64]);
+            var saved = await disk.SaveAsync(id, body, "application/octet-stream", false, null, CancellationToken.None);
+            var gate = new AsyncAdmissionGate(new() { MaxFileBytes = 64 }, _ => (0, 0), TimeProvider.System);
+            using var service = new AsyncAdmissionStorage(gate, disk);
+            await service.StartAsync(CancellationToken.None);
+            try
+            {
+                for (int i = 0; i < 200 && gate.FileUsage.Retained == 0; i++) await Task.Delay(10);
+                Assert.Equal(64, gate.FileUsage.Retained);
+                await disk.DeleteVersionAsync(id, saved.Sha256Hex, CancellationToken.None);
+                Assert.Equal(0, gate.FileUsage.Retained);
+                using var cancelled = new CancellationTokenSource();
+                cancelled.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    disk.SaveAsync(id, body, "application/octet-stream", false, null, cancelled.Token));
+                Assert.Empty(directory.EnumerateFiles("*.bin"));
+                Assert.Empty(directory.EnumerateFiles("*.tmp.*"));
+            }
+            finally
+            {
+                await service.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void DefaultsAreOffAndInvalidThresholdsFailValidation()
     {
         Assert.False(new AsyncAdmissionOptions().Enabled);

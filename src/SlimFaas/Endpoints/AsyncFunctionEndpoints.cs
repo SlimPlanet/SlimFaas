@@ -115,7 +115,7 @@ public static class AsyncFunctionEndpoints
         if (function.Namespace == "websocket-virtual") functionName = function.Deployment;
 
         var settings = options.Value;
-        long? length = context.Request.ContentLength;
+        long? length = FunctionEndpointsHelpers.HasAsyncBody(context.Request.Method) ? context.Request.ContentLength : 0;
         if (settings.AsyncAdmission.Enabled &&
             length > context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize)
             return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
@@ -123,6 +123,13 @@ public static class AsyncFunctionEndpoints
             ? context.RequestServices.GetRequiredService<AsyncAdmissionGate>().Begin(functionName,
                 length <= settings.AsyncBodyOffloadThresholdBytes ? length.GetValueOrDefault() : 0)
             : null;
+
+        if (settings.AsyncAdmission.FilesEnabled && lease is not null)
+        {
+            if (length > settings.AsyncBodyOffloadThresholdBytes)
+                lease.ReserveFile(length.Value);
+            context.Items[AsyncAdmissionGate.ContextKey] = lease;
+        }
 
         var defaultAsync = function.Configuration.DefaultAsync;
         var deadLetters = context.RequestServices.GetService<SlimFaas.DeadLetters.DeadLetterService>();
