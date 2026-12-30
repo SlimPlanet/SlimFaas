@@ -16,6 +16,16 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
+BOOTSTRAP = """\
+if [ "$HOSTNAME" = slimfaas-0 ] && [ -f /database/.profile-bootstrap-once ]; then
+    mv /database/.profile-bootstrap-once /database/.profile-bootstrap-consumed
+    sync /database
+    export SlimData__Configuration='{"coldStart":"true"}'
+fi
+exec "$@"
+"""
+
+
 def resources(options):
     ns = options.namespace
     labels = {"slimfaas-campaign": ns}
@@ -120,12 +130,28 @@ def resources(options):
     if chunk is not None:
         if chunk not in (4096, 8192, 16384, 32768, 65536):
             raise ValueError("Unsupported benchmark WAL geometry")
-        # This namespace and retained hostPath are new. A restart must reuse the
-        # same marker; a different value or an unmarked existing WAL is rejected.
-        init["args"][0] += (f'; wal="/database/$HOSTNAME/wal"; '
-            f'if [ -e "$wal" ]; then test "$(cat "$wal/slimdata-chunk-size")" = "{chunk}" || exit 1; '
-            f'else mkdir -p "$wal" && printf "%s" "{chunk}" > "$wal/slimdata-chunk-size"; fi; '
-            'chown -R 1000:1000 "/database/$HOSTNAME"')
+        # A marker already makes the data directory non-empty. Authorize fresh
+        # pod zero exactly once, independently of any later data PV replacement.
+        control = base + "/control"
+        storage = "slimdata_kubernetes_storage.py"
+        source = resource("ConfigMap", "storage-source", data={storage: (ROOT / ".bin" / storage).read_text()},
+                          immutable=True)
+        volume = {"name": "storage-source", "configMap": {"name": "storage-source"}}
+        mount = {"name": "storage-source", "mountPath": "/storage", "readOnly": True}
+        result.extend([source, resource("Pod", "prepare-control", {
+            "restartPolicy": "Never", "automountServiceAccountToken": False,
+            "volumes": [evidence_volume(), volume],
+            "containers": [{"name": "prepare", "image": options.controller_image, "imagePullPolicy": "IfNotPresent",
+                "workingDir": "/storage", "command": ["python3", "-B", "-c",
+                    "from slimdata_kubernetes_storage import prepare_control; import sys; prepare_control(*sys.argv[1:])",
+                    control, ns, options.source_commit],
+                "volumeMounts": [mount, {"name": "evidence", "mountPath": "/evidence"}]}]})])
+        init["volumeMounts"].append(mount)
+        init["command"] = ["sh", "-ec"]
+        init["args"][0] += (
+            f' && exec python3 -B /storage/{storage} --root /database --control {control}'
+            f' --node "$HOSTNAME" --chunk-bytes {chunk} --namespace {ns} --source {options.source_commit}')
+        runtime["command"] = ["sh", "-ec", BOOTSTRAP, "--", "/app/SlimFaas"]
     agent = {"name": "fault-agent", "image": options.controller_image, "imagePullPolicy": "IfNotPresent",
         "securityContext": {"capabilities": {"add": ["SYS_PTRACE"]}},
         "command": ["python3", "/src/.bin/slimdata_fault_agent.py"],
@@ -141,6 +167,8 @@ def resources(options):
         "terminationGracePeriodSeconds": 5,
         "affinity": {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
             "labelSelector": {"matchLabels": labels | {"app": "slimfaas"}}, "topologyKey": "kubernetes.io/hostname"}]}}}
+    if chunk is not None:
+        pod["volumes"].append(volume)
     result.append(resource("StatefulSet", "slimfaas", {"serviceName": "slimfaas", "replicas": 3,
         "podManagementPolicy": "Parallel", "selector": {"matchLabels": labels | {"app": "slimfaas"}},
         "template": {"metadata": {"labels": labels | {"app": "slimfaas"}}, "spec": pod},
@@ -467,7 +495,19 @@ def main():
         items, config = resources(options)
         (options.output / "resources.json").write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}, indent=2))
         (options.output / "backend.json").write_text(json.dumps(config, indent=2))
-        kubectl("apply", "-f", str(options.output / "resources.json"))
+        manifest = options.output / "resources.json"
+        if options.wal_chunk_bytes is not None:
+            # Run before the kubelet can create any hostPath under the new
+            # campaign root. Namespace creation must also fail on a race.
+            preflight = [r for r in items if r["kind"] == "Namespace" or
+                         r["metadata"]["name"] in ("storage-source", "prepare-control")]
+            for filename, rows in (("prepare.json", preflight), ("workload.json", [r for r in items if r not in preflight])):
+                (options.output / filename).write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": rows}, indent=2))
+            kubectl("create", "-f", str(options.output / "prepare.json"))
+            kubectl("wait", "-n", options.namespace, "--for=jsonpath={.status.phase}=Succeeded",
+                    "pod/prepare-control", "--timeout=90s")
+            manifest = options.output / "workload.json"
+        kubectl("apply", "-f", str(manifest))
         return 0
     owned = json.loads(kubectl("get", "namespace", options.namespace, "-o", "json", capture_output=True).stdout)
     if owned["metadata"].get("labels", {}).get("slimfaas-campaign") != options.namespace:

@@ -315,7 +315,8 @@ def freeze_configuration(root, config, blocks, resume):
                 "workload_sha256": hashlib.sha256((ROOT / ".bin/run-platform-workload.py").read_bytes()).hexdigest(),
                 "python": {"executable": sys.executable, "version": sys.version}}
     fixtures = [ROOT / path for path in (".bin/benchmark-sdk-target.py", ".bin/test-slimdata-local-chaos.py",
-        ".bin/run-kubernetes-campaign.py", ".bin/platform-entrypoint.sh", "tests/SlimFaas.Tests/Local/chaos_function.py")]
+        ".bin/run-kubernetes-campaign.py", ".bin/slimdata_kubernetes_storage.py",
+        ".bin/platform-entrypoint.sh", "tests/SlimFaas.Tests/Local/chaos_function.py")]
     fixtures += sorted((ROOT / "client/python/slimfaas-client/src").rglob("*.py"))
     identity["fixtures_sha256"] = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in fixtures}
     if config["environment"] == "macos":

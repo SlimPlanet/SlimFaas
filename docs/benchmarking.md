@@ -1462,6 +1462,16 @@ For browser load, build the dashboard Storybook and open **Dashboard / Live / 10
 
 ## Safe storage initialization for dedicated kind faults
 
+The kind campaign launcher uses the same storage helper for explicit
+`--wal-chunk-bytes` profiles. A pre-created marker makes the replica directory
+non-empty. Without a fresh bootstrap permission, no member starts the initial
+Raft group. The launcher creates the namespace and runs a single control pod
+before any PVC is mounted. It requires a new run directory. Only pod zero
+consumes the one-time permission before executing the production binary.
+The runtime image must provide a POSIX shell, `mv` and `sync` for these profiles.
+The default unmarked profile keeps its usual startup path. Retain the namespace
+and both manifests after a failed preflight and use a new name for a new run.
+
 The dedicated PV-content-loss fixture uses `.bin/slimdata_kubernetes_storage.py`
 to keep its one-shot bootstrap consumption record outside every data PV. The
 coordinator must first prove its owned namespace and VM run root absent before
@@ -1475,7 +1485,7 @@ python3 .bin/test-kubernetes-storage.py
 python3 .bin/test-platform-validation.py
 ```
 
-The platform suite includes the seven storage regressions on Unix. They cover
+The platform suite includes the storage and launch regressions on Unix. They cover
 fresh/repeated initialization, complete data-volume loss, incompatible/unmarked
 WALs, a missing WAL with retained state, missing control proof and lost bootstrap
 control. Windows skips this Unix directory-fsync fixture. Record the entire
