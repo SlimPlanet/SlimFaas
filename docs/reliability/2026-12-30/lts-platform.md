@@ -147,3 +147,60 @@ python3 -B "$Q/rates.py" "$W" "$W/fm32"
 ```
 
 Omit the marker argument for the native size. Use a new directory and plan for each run.
+
+## Endurance and a failed reference
+
+The [six ten-minute runs](platform/endurance.csv) use new volumes. They ran first at 1,900/s
+in order 16, 32, 64 KiB, then in reverse at 2,800, 2,400 and 1,500/s respectively.
+The latter target approximately 80% of 3,500, 3,000 and 1,900/s from the short scan.
+Those are provisional estimates. Mean rates obscure large catch-up bursts.
+
+| macOS WAL KiB | Offered/s | Accepted/s | Delivered/s | HTTP p99 ms | Arrival p99 ms | Peak outstanding | Schedule p99 ms | Entries/op |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1900 | 1899.9 | 1895.9 | 211.2 | 9559.9 | 23398 | 2092 | 0.0500 |
+| 32 | 1900 | 1900.0 | 1887.8 | 106.1 | 4393.4 | 16207 | 3884 | 0.0833 |
+| 64 | 1900 | 1900.0 | 1895.9 | 49.8 | 2471.0 | 12153 | 2686 | 0.0970 |
+| 64 | 2800 | 2800.0 | 2793.1 | 71.7 | 9335.8 | 35862 | 5314 | 0.0550 |
+| 32 | 2400 | 2399.9 | 2395.4 | 61.5 | 5524.6 | 21012 | 3519 | 0.0600 |
+| 16 | 1500 | 1500.0 | 1496.4 | 92.1 | 3008.4 | 9247 | 1542 | 0.0900 |
+
+All six reconciled with no failed requests, missing IDs or duplicates.
+For example at 32 KiB and 1,900/s, the median outstanding count over the last five seconds was
+11,077, against 46 at the first quarter. [Ten-second cumulative counts](platform/endurance-progress.csv)
+retain the intervening recoveries. A successful drain after a stop is insufficient evidence of sustained service.
+
+The half-hour order was 64 then 16 KiB, at 1,900/s. The first accepted and delivered all
+3,420,000 messages, no duplicates. HTTP p99 was 36.5 ms and arrival p99 was 722.4 ms.
+After a 1.83 s interval without a new send around 825 s, the generator fell up to 3.91 s behind.
+Four of six scrapes around the subsequent peak of 8,462 outstanding messages observed no leader lease.
+Host swap was zero and CPU busy averaged 74.8% in that window. The sum of measured GC pauses on three
+nodes was 264 ms. These are associations. A lease gauge can miss changes between scrapes.
+[Stall windows](platform/stalls.csv) use three seconds on each side including the entire gap.
+The application HTTP and arrival clocks start at issuance, excluding schedule delay.
+
+**The 16 KiB reference did not finish.** Its [three-replica queue samples](platform/incomplete.csv)
+show transient backlogs earlier in the run, then 87 items at 1,331 seconds, 30,404 at 1,421,
+91,829 at 1,512 and 498,174 at 2,008. The latest snapshot grew from 0.7 MiB to over 2.1 GiB
+per replica. Observed last durations reached seconds. Total GC committed exceeded 9.8 GiB.
+Here backlog persists across snapshots. Each new snapshot serializes a large live queue.
+`ApplyAsync` still triggers at the existing byte or entry budget. The next apply must
+finish the preceding snapshot. This is a plausible amplification mechanism under overload.
+The data do not establish which stall started the sustained divergence.
+
+At 33 minutes the driver had still not finished issuing the planned requests.
+The original disk monitor logged low space but did not stop the workload automatically.
+The run was stopped for storage pressure, with fewer than 13 GiB free at one check.
+The output contains the failed status (driver terminated), partial journal, logs and metrics.
+The complete stopped state, including in-progress snapshot files, was archived losslessly
+and verified against every file hash (6,317 paths, archive SHA-256
+`b1cb3fe0344369aa3bfc41e502bd895effa4c3491bda91fbc7c1707d198b02e3`).
+There is no final ID reconciliation or latency verdict for this run.
+Do not rerun it without a bounded disk watchdog and space for multiple live snapshot generations on all replicas.
+Preserve the partial attempt. No completed 30-minute A/B comparison can be claimed.
+
+For reproduction set `SLIMFAAS_SWEEP` to one of `1900x600`, `1500x600`, `2400x600`,
+`2800x600` or `1900x1800` and use independent plans and directories as above.
+The half-hour runs also used the [host sampler](../2026-12-29/account/host_usage.py)
+writing to `$W/<run>-host.jsonl`. Run [stalls.py](platform/stalls.py) with an output CSV
+and the completed run directories, or [failure.py](platform/failure.py) with an incomplete
+directory followed by an output CSV. No request-level confidence interval is appropriate.
