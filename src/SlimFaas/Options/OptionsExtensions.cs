@@ -17,6 +17,8 @@ public static class OptionsExtensions
             .Validate(options => options.AsyncBodyOffloadThresholdBytes > 0 &&
                                  options.AsyncBodyOffloadThresholdBytes < Array.MaxLength,
                 "SlimFaas:AsyncBodyOffloadThresholdBytes must fit the bounded request-body probe.")
+            .Validate(options => options.AsyncAdmission.Valid,
+                "SlimFaas:AsyncAdmission budgets must be nonnegative and ResumePercent must be between 1 and 99.")
             .Validate(ValidateStatusStreamOptions,
                 "SlimFaas:StatusStream values are invalid.")
             .Validate(ValidateMetricsScrapingOptions,

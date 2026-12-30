@@ -114,6 +114,16 @@ public static class AsyncFunctionEndpoints
         }
         if (function.Namespace == "websocket-virtual") functionName = function.Deployment;
 
+        var settings = options.Value;
+        long? length = context.Request.ContentLength;
+        if (settings.AsyncAdmission.Enabled &&
+            length > context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize)
+            return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+        using var lease = settings.AsyncAdmission.Enabled
+            ? context.RequestServices.GetRequiredService<AsyncAdmissionGate>().Begin(functionName,
+                length <= settings.AsyncBodyOffloadThresholdBytes ? length.GetValueOrDefault() : 0)
+            : null;
+
         var defaultAsync = function.Configuration.DefaultAsync;
         var deadLetters = context.RequestServices.GetService<SlimFaas.DeadLetters.DeadLetterService>();
         if (deadLetters is not null)
@@ -142,6 +152,7 @@ public static class AsyncFunctionEndpoints
             ct: context.RequestAborted);
 
         var bin = MemoryPackSerializer.Serialize(customRequest);
+        if (customRequest.OffloadedFileId is null) lease?.SizeInline(bin.Length);
         string requestInId = activityTracker.Record(
             NetworkActivityTracker.EventTypes.RequestIn,
             activityCaller.Actor,

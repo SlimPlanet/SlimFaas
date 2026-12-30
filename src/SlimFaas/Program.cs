@@ -315,6 +315,19 @@ serviceCollectionSlimFaas.AddHttpClient();
 serviceCollectionSlimFaas.AddSingleton<ISlimFaasQueue, SlimFaasQueue>();
 serviceCollectionSlimFaas.AddSingleton<IFileAdmissionService, FileAdmissionService>();
 serviceCollectionSlimFaas.AddHostedService<FileAdmissionReconciler>();
+if (slimFaasOptions.AsyncAdmission.Enabled)
+{
+    serviceCollectionSlimFaas.AddSingleton(sp =>
+    {
+        var state = sp.GetRequiredService<SlimPersistentState>().SlimDataState;
+        return new AsyncAdmissionGate(sp.GetRequiredService<IOptions<SlimFaasOptions>>().Value.AsyncAdmission, function =>
+        {
+            var queue = state.Queue("Queue:" + function);
+            return (queue.Count, queue.Bytes);
+        }, TimeProvider.System);
+    });
+    serviceCollectionSlimFaas.AddHostedService<AsyncAdmissionMonitor>();
+}
 serviceCollectionSlimFaas.AddSingleton<DeadLetterService>();
 serviceCollectionSlimFaas.AddSingleton<IStreamService, StreamService>();
 serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<StreamDemandStore>());

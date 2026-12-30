@@ -109,6 +109,8 @@ public class SlimFaasOptions
     /// </summary>
     public long AsyncBodyOffloadThresholdBytes { get; set; } = 1024L * 1024L;
 
+    public AsyncAdmissionOptions AsyncAdmission { get; set; } = new();
+
     public DeadLetterQueueOptions DeadLetterQueue { get; set; } = new();
     public StreamsOptions Streams { get; set; } = new();
 
