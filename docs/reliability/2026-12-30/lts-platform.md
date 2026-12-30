@@ -482,3 +482,57 @@ python3 -B "$W/admit.py" admit64 Default Local Strict Metrics
 python3 -B "$W/depths.py" depths64
 python3 -B "$Q/deliveries.py" "$W" "$W"
 ```
+
+## macOS memory by workload history
+
+The instrumented macOS runs were ordered 32, 16, 64 KiB. They use the same staged driver and
+probe overlay as Linux with Native AOT. The [resident sampler](platform/resident.py) requested
+RSS every 125 ms and `vmmap -wide -pages` every ten seconds in a separate thread. Mapping samples
+span three processes sequentially. See the [time offsets](platform/memory.csv) before associating
+a value with a particular instant. Scanning mappings can disturb scheduling. Five of the 24
+non-idle macOS stages lack at least one per-index replica apply record in the diagnostic log.
+[The ledger](platform/mac-batches.csv) omits grouping conclusions for those stages. This gap
+limits attribution even though the independent [delivery counts](platform/instrumented.csv) reconcile.
+
+| 60 paced requests after | WAL KiB | Start / peak / 6 s / end RSS MiB | Peak time s | Start / end GC committed MiB | Nearest start / end WAL MiB |
+| --- | ---: | --- | ---: | --- | --- |
+| Startup and 15 s idle | 16 | 349 / 366 / 362 / 366 | 8.52 | 87 / 89 | 1.2 / 1.2 |
+| Startup and 15 s idle | 32 | 346 / 380 / 375 / 380 | 8.54 | 75 / 98 | 0.6 / 0.6 |
+| Startup and 15 s idle | 64 | 338 / 375 / 367 / 375 | 8.59 | 77 / 85 | 0.3 / 0.3 |
+| 500 then 1,900/s | 16 | 696 / 698 / 697 / 697 | 5.22 | 354 / 355 | 70.8 / 72.0 |
+| 500 then 1,900/s | 32 | 581 / 583 / 583 / 582 | 6.92 | 297 / 297 | 16.0 / 16.5 |
+| 500 then 1,900/s | 64 | 613 / 620 / 618 / 620 | 7.66 | 301 / 301 | 50.5 / 50.5 |
+| 4,000/s offered | 16 | 1392 / 1393 / 1364 / 1364 | 5.59 | 1077 / 1077 | 28.4 / 0.4 |
+| 4,000/s offered | 32 | 1387 / 1387 / 1317 / 1317 | 0.63 | 1031 / 1031 | 70.4 / 0.5 |
+
+The 32 KiB post-overload peak preceded three snapshot publications. The last publication was
+about 6.6 s before the end of that paced interval. Applied bytes since snapshot fell from
+73.2 to 0.5 MiB. The mapping samples bracketed the change but were 4.6 and 2.8 seconds earlier
+than the corresponding RSS observations. At 16 KiB the last publication was only 2.4 s before
+the end. No subsecond mapping deltas are inferred from `vmmap`. Across 48 complete replica
+snapshot cycles at 32 KiB the median RSS change 0.5 s after publication was −41 MiB and
+after two seconds it was +13 MiB. Other requests and overlapping snapshots continued.
+
+A 15 s rest left 1,317 MiB resident at 32 KiB. Two more bursts followed by 60 s idle left
+1,239 MiB. After another paced phase and 300 s idle, RSS fell from 1,237 to 839 MiB,
+with GC committed down from 921 to 558 MiB. At 16 KiB the corresponding RSS fell from
+1,289 to 750 MiB. These are successive windows with different histories. They support both
+a transient WAL effect on early peaks and a slower release of committed memory. They cannot
+assign a leak to the earlier producer experiment or identify which individual pools retain memory.
+
+For reproduction publish the overlay to `$W/meter` and the sweep driver to `$W/sweep`.
+Use the full Linux 32 KiB plan for `nm32` and `nm16`. End `nm64` after the second paced stage.
+Create a plan as for `fm32` with `meter` replacing `guard`. Run the fixed-rate workload command
+with the instrumented runtime, prefixed by the following sampler invocation.
+
+```bash
+export SLIMFAAS_PROBES="$W/nm32/probes"
+mkdir "$SLIMFAAS_PROBES"
+python3 -B "$Q/resident.py" "$W/nm32" "$W/meter/SlimFaas" \
+  python3 .bin/run-platform-workload.py --runtime "$W/meter/SlimFaas" \
+  --benchmark "$W/sweep/SlimFaas.Benchmarks.dll" --memorylab "$W/memory/SlimFaas.MemoryLab.dll" \
+  --output "$W/nm32/workload" --source-commit "$G" --suite http --duration 12 --warmup 0 \
+  --repetitions 1 --concurrency 256 --variant before --ordinal 1 --payload-bytes 4096 --wal-chunk-bytes 32768
+python3 -B "$Q/memory.py" "$W" "$W"/{n4,n16,n32,n64,nm16,nm32,nm64}
+python3 -B "$Q/traffic.py" "$W" "$W"/{nm16,nm32,nm64}
+```

@@ -105,8 +105,12 @@ def timelines(root):
         row = dict(total_ms=(finish - start) * 1000, size=cycle["publish"][2] / MIB)
         for t, name in [(start, "trigger"), (finish + .5, "half"), (finish + 2, "two")]:
             row[name + "_rss"] = near(rss, t)[1]["rss"]
-            row[name + "_wal"] = near(maps, t)[1]["wal"]
+            # A 10 s vmmap sample cannot resolve sub-second WAL residency changes.
+            if "wal_dirty" in maps[0][1]:
+                row[name + "_wal"] = near(maps, t)[1]["wal"]
         for metric in ("rss", "wal"):
+            if "trigger_" + metric not in row:
+                continue
             for name in ("half", "two"):
                 row[name + "_" + metric] -= row["trigger_" + metric]
         deltas.append(row)

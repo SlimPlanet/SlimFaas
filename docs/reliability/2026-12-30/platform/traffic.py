@@ -121,6 +121,21 @@ def classify(labels):
     return "mixed"
 
 
+def local_batches(root):
+    probes = [read_probe(p) for p in sorted((root / "probes").glob("node-*.csv"))]
+    require(len(probes) == 3, "missing replica")
+    for stage, name, a, b, accepted, delivered, _ in intervals(root):
+        if accepted:
+            row = dict(run=root.name, part=stage, step=name, accepted=accepted, delivered=delivered)
+            try:
+                row.update(grouping(probes, a, b))
+            except ValueError as exc:
+                if not str(exc).startswith("Missing replica for "):
+                    raise
+                row["coverage_error"] = str(exc)
+            yield "mac-batches", row
+
+
 def analyze(root):
     stats = json.loads((root / "flow-stats.json").read_text())
     require(not stats["kernel_drops"] and not stats["invalid"], "capture losses")
@@ -204,7 +219,9 @@ def analyze(root):
 if __name__ == "__main__":
     reports = defaultdict(list)
     for folder in sys.argv[2:]:
-        for label, record in analyze(Path(folder)):
+        base = Path(folder)
+        reader = local_batches if (base / "plan").read_text().split()[1] == "mac" else analyze
+        for label, record in reader(base):
             reports[label].append(record)
     for label, records in reports.items():
         save(Path(sys.argv[1]) / (label + ".csv"), records)
