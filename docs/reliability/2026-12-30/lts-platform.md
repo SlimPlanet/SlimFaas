@@ -310,3 +310,102 @@ a fixed-rate diagnostic on the production image. Export after shutdown, save the
 `<name> linux <KiB> <guard|meter> <comma-separated-plan>` in file `plan`, then pass an output
 directory followed by run directories to `rates.py`, `traffic.py` and `memory.py`.
 The last two require instrumented evidence.
+
+## Kubernetes and controlled inter-pod delay
+
+A dedicated kind v1.37.0 cluster in the same ARM64 VM ran one control plane and three workers.
+Required anti-affinity placed the SlimFaas StatefulSet replicas on distinct workers.
+Each had its own 2 GiB nominal hostPath PV backed by XFS and a 1 GiB memory limit.
+The generator ran on the control plane with a 2 GiB limit. Functions and generator used the
+cluster's DNS and Services. No port forward participated. The workers share the VM's physical
+CPU, clock and disk. This simulation cannot establish multi-host durability or physical NIC cost.
+
+**Bootstrap failure and fix.** The first matrix `k32` timed out twice before measurement on the
+32 KiB roles, with term and log index zero and no leader. The default roles started.
+Pre-creating a marker made the node directory non-empty. In persistent membership mode,
+no pod was eligible to initialize the Raft group. The launcher now prepares a one-time permission
+outside the data volumes, using the existing storage safety checks. Pod zero consumes it before
+exec. The other pods never receive it. A replay cannot grant it again. The runtime binary is unchanged.
+The [launcher change](https://github.com/SlimPlanet/SlimFaas/commit/6b30eecbec2d68cc6f42b8c34883cc61ffd8f473)
+includes success, refusal and one-shot tests. The original inconclusive block remains in the CSV.
+
+After the fix, `kb32` ran two complete blocks. One of eight AB pairs failed on paced load.
+`k16` and `k64` passed all four pairs each. Seven of the eight same-geometry controls failed.
+At 64 KiB the steady roles accepted 1,389 and 1,407/s against 708 and 710/s. All official kind
+roles used `--no-http-journal` to fit the VM and host budget. Compressed latency samples, IDs
+at the target, logs and process metrics remain available. No complete individual exchange
+journal exists for those roles. Never pool them with journaled local runs.
+
+The [fixed-rate sweeps](platform/rates.csv) used the same production application with a
+separate driver and target. Native 4 KiB could not sustain even the first cold 500/s stage
+(287 sends/s). That result was worse than the warm instrumented run. Do not assign a rate limit
+from that single comparison. At 32 KiB, outstanding work rose from 1,914 to 9,116 at 3,500/s.
+At 64 KiB that stage went from 315 to 221, then 4,000/s grew from 1,772 to 8,865.
+These are screening results, without a long-duration guarantee.
+
+### Network attribution
+
+[Per-pod flow counts](platform/pod-flows.csv) count egress only, by source and destination IP.
+Sum by destination for received traffic, without adding it back into the transmitted total.
+[Application requests](platform/pod-rpc.csv) use the receiving pod and connection port.
+The [capture ledger](platform/pod-captures.csv) shows zero kernel drops across the 24 captures.
+The [traffic table](platform/pod-traffic.csv) reports namespace retransmissions over the whole run,
+including application and control traffic. It also records wall time for replication, CPU separately
+in [instrumented runs](platform/pod-instrumented.csv). The first diagnostic `kn32` failed a binary
+identity check because the instrumented binary ran outside `/app`. The corrected runs mount it at
+the original path so the fault-agent check stays enabled.
+
+At native delay and a requested 1,900/s, 16, 32 and 64 KiB accepted about 1,897–1,899/s.
+Going from 16 to 32 KiB increased leader entries from 1,089 to 1,606 but only raised frame bytes
+from 10,771 to 10,798 per accepted and delivered message. The observed delta extrapolates to
+27 kB, 2.7 MB or 27 MB for 1,000, 100,000 or one million messages. The 64 KiB run used
+10,871 B/message. Fixed costs change with request size, independent producers, delay and retries.
+
+| 32 KiB added delay per direction | Mean RTT ms | Accepted/s | Arrival p99 ms | Peak outstanding | Raft frame B/msg |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0.104 | 1898 | 69 | 125 | 10798 |
+| 0.5 | 1.421 | 1898 | 82 | 136 | 10797 |
+| 1 | 2.593 | 1895 | 2788 | 6771 | 10742 |
+| 2 | 4.737 | 1856 | 4712 | 12799 | 10704 |
+| 5 | 10.961 | 1890 | 2400 | 4562 | 10688 |
+
+Netem selected only the two peer IPs inside each owned pod's network namespace. The RTT is the mean
+of three 10-ping directed paths before the load. At 2 ms per direction two duplicate producer requests
+were recorded at leader apply, with zero sequence gaps. All three replicas agreed. That window is
+excluded from the clean grouping analysis. Each run delivered 22,800 unique IDs with no duplicate
+at the target. Delay did not produce monotonic tails in this small sample. Lower bytes/message under
+load can reflect larger batches while delivery deteriorates.
+
+### Recreate kind runs
+
+Use the repository's [dedicated kind instructions](../../benchmarking.md#safe-storage-initialization-for-dedicated-kind-faults).
+The disposable cluster name was `slimfaas-lts398-p30`. Use a private kubeconfig and the launcher's
+context alias `kind-slimfaas-pr506` pointing only to that new cluster. Mount the new VM directory
+`/var/home/core/slimfaas-pr506/runs` at `/evidence/runs` on all four nodes. Record name/UID pairs
+in `$W/kube/node-uids.json`. Load both images with containerd on every node. Verify the config
+IDs in the Linux table, then tag each imported manifest by its immutable digest. The tested
+containerd manifest digests were `sha256:a7432753d26ed63801c12dacee83bc06dfa45aa542b6499acbe89ee690f17f76`
+for production and `sha256:fc610177441776a7b6e326bbbab5a2600ca0b4e732d091c6611016acdcdb25d8` for tools.
+Write full image references to `$W/runtime.digest` and `$W/controller.digest`.
+Save the workload controller's source SHA and both manifests. On the tested cluster all 33
+namespaces had shutdown proof and a log coverage manifest before cluster removal.
+
+```bash
+python3 "$Q/matrix.py" "$W" kb32 kubernetes 4 32 --no-journal
+python3 .bin/run-platform-matrix.py --config "$W/kb32.json" --blocks http --output "$W/kb32"
+```
+
+Repeat with distinct names and 16 and 64 KiB. For diagnostics only, copy the published
+`meter`, `sweep` and static `flows` executable to `/evidence/runs/.diag` on the VM.
+Run the [kind diagnostic](platform/kind.py) with new namespaces per measurement.
+
+```bash
+python3 -B "$Q/kind.py" "$W" kf32 32 0 guard 500x12,1000x12,1400x12,1900x12,2500x12,3000x12,3500x12,4000x12
+python3 -B "$Q/kind.py" "$W" kn32b 32 0 meter idlex15,500x12,1900x12
+python3 -B "$Q/kind.py" "$W" kd5 32 500 meter idlex15,500x12,1900x12
+python3 -B "$Q/pods.py" "$W" "$W/kn32b" "$W/kd5"
+```
+
+The delay argument is in microseconds. The additional runs used 1000, 2000 and 5000.
+The VM and host must have room for the original volumes and export. The pod network disappears
+with each pod. The commands never modify the worker's or VM's root network namespace.
