@@ -5,6 +5,83 @@ All runtime comparisons use `4e63871b67436d5210a934504bccc9d8abf838a1` on both s
 The campaign started at `cf743b1896be3d3c9a1d82ad3893bc351562ebe2`.
 There is no change to the runtime, to the gate or to existing volumes.
 
+## Decision for 1.0
+
+**Keep the page-size default and the draft open.** No geometry qualifies across the requested
+workloads. 64 KiB is the fastest short latency candidate on macOS and kind. On Podman, 32 KiB is
+close to 64 KiB with slightly lower CPU and allocations. Evaluate either only on empty,
+disposable volumes. The native Linux 4 KiB geometry was overloaded at the comparison point.
+There was no native AMD64 host. No product optimization, default, recovery protocol or threshold
+changed in this study. The only retained execution change fixes fresh, marked storage initialization
+in the dedicated Kubernetes benchmark launcher.
+
+### Comparison at a requested 1,900 messages/s
+
+Each row is one 12 s fixed-rate stage with 4 KiB requests and 256 available client workers.
+Rates are messages/s. Triples are p50 / p95 / p99 in ms. Throughput includes all accepts,
+including late sends. Delivery includes drain and verification. **No maximum sustainable rate
+was established.** The final column below shows an observed short screening point followed
+by a higher load with clear backlog growth, both in messages/s. It does not specify a capacity limit.
+See [all requested metrics in one CSV](platform/decision.csv) and [the full sweep](platform/rates.csv).
+The macOS half-hour 64 KiB run recovered to its initial outstanding count at 1,900/s with
+large intermittent delays. The matching 16 KiB reference failed to finish.
+
+| Platform | KiB | Sent | Accepted | Delivered | HTTP ms | Arrival ms | Peak outstanding | Screen / overload |
+| --- | ---: | ---: | ---: | ---: | --- | --- | ---: | --- |
+| macOS | 16 | 1900 | 1898 | 1702 | 18.3 / 96.2 / 137.9 | 73.0 / 522.6 / 659.2 | 1245 | 1400 / 2500 |
+| macOS | 32 | 1900 | 1898 | 1702 | 10.4 / 19.2 / 27.0 | 25.2 / 44.6 / 62.2 | 116 | 3000 / 3500 |
+| macOS | 64 | 1900 | 1899 | 1735 | 9.3 / 15.2 / 19.5 | 21.6 / 34.1 / 43.8 | 78 | 3500 / 4000 |
+| Podman | 4 | 1332 | 1317 | 1019 | 181.3 / 325.0 / 396.2 | 8257.8 / 12546.2 / 13135.3 | 17027 | 500 / 1400 |
+| Podman | 16 | 1900 | 1895 | 1727 | 15.1 / 47.9 / 88.4 | 38.6 / 145.4 / 273.1 | 464 | 1900 / 3000 |
+| Podman | 32 | 1900 | 1898 | 1730 | 11.8 / 19.6 / 52.1 | 27.5 / 48.5 / 69.7 | 125 | 3000 / 3500 |
+| Podman | 64 | 1900 | 1898 | 1712 | 10.5 / 16.4 / 51.5 | 24.0 / 39.6 / 65.3 | 99 | 3500 / 4000 |
+| kind | 4 | 1244 | 1237 | 941 | 195.7 / 321.5 / 402.3 | 8624.0 / 13006.2 / 13327.9 | 16257 | — / 500 |
+| kind | 16 | 1900 | 1899 | 1699 | 15.0 / 37.3 / 56.8 | 38.3 / 111.6 / 162.3 | 379 | 1900 / 3000 |
+| kind | 32 | 1900 | 1898 | 1700 | 11.9 / 19.7 / 26.5 | 29.4 / 48.4 / 72.0 | 183 | 3000 / 3500 |
+| kind | 64 | 1900 | 1898 | 1733 | 10.3 / 15.4 / 18.7 | 24.4 / 37.7 / 44.9 | 79 | 3500 / 4000 |
+
+The same fixed runs supply the resource values below. RSS sums the three processes at sampled
+peak and drain end. Allocation is decimal kB per accept. Snapshot is the maximum sampled
+last-duration gauge in ms, where zero can mean no visible event. Measured serialization,
+flush and publication times are separate in [snapshot timings](platform/snapshots.csv).
+Default SSE is the median of two separate mixed-admission role p99s, in ms. Raft bytes per
+accept come from separate instrumented network windows, including replies, at the same requested
+rate. A dash means unavailable. A/A shows passes for this geometry only in the short calibration.
+The verdict is the **official short AB matrix** against the native reference on that platform.
+The reference has no AB verdict against itself. A passing AB cell cannot override unstable
+controls, other failed workloads or missing recovery evidence.
+
+| Platform | KiB | CPU ms/op | Alloc kB/op | RSS MiB peak / end | Entries/op | Raft B/op | Snapshot ms | Default SSE | A/A | Short AB |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| macOS | 16 | 1.621 | 223.3 | 663 / 637 | 0.0463 | — | 3 | 2.41 | 1/2 | INCONCLUSIVE |
+| macOS | 32 | 1.586 | 245.7 | 554 / 488 | 0.0891 | — | 4 | — | 0/1 | FAIL |
+| macOS | 64 | 1.465 | 250.9 | 539 / 539 | 0.1027 | — | 0 | 2.94 | 1/1 | PASS |
+| Podman | 4 | 1.071 | 231.0 | 919 / 883 | 0.0205 | 10866 | 29 | — | 1/4 | INCONCLUSIVE |
+| Podman | 16 | 0.946 | 221.8 | 575 / 457 | 0.0568 | 10799 | 0 | — | 1/1 | FAIL |
+| Podman | 32 | 0.961 | 230.5 | 545 / 531 | 0.0775 | 10871 | 0 | — | 0/2 | FAIL |
+| Podman | 64 | 0.993 | 232.5 | 551 / 551 | 0.0906 | 10847 | 1 | — | 1/1 | PASS |
+| kind | 4 | 1.08 | 232.6 | 1043 / 849 | 0.0196 | 10810 | 57 | — | 1/4 | INCONCLUSIVE |
+| kind | 16 | 0.923 | 228.5 | 636 / 571 | 0.0576 | 10771 | 0 | — | 0/1 | PASS |
+| kind | 32 | 0.974 | 233.3 | 632 / 518 | 0.0752 | 10798 | 0 | — | 0/2 | FAIL |
+| kind | 64 | 0.993 | 238.5 | 600 / 563 | 0.0915 | 10871 | 1 | — | 0/1 | PASS |
+
+On macOS, 16 to 32 KiB reduced arrival p99 from 659 to 62 ms and sampled peak RSS by 16%.
+CPU per accept fell 2.2% while allocations rose 10.0%. Entries per accept increased 92%.
+At 64 KiB the fixed-rate entry ratio against 16 KiB reached **2.22×**. This exceeds the
+official 2× allowance if applied to this diagnostic. The short closed-loop gate runs at
+different achieved rates. On Linux and kind the smaller 16 KiB comparison is more informative
+than treating a saturated 4 KiB run as a matched baseline. At 1,900/s, 16 to 32 KiB cut arrival
+p99 from 273 to 70 ms on Podman and from 162 to 72 ms on kind, with higher CPU per message.
+Raft frame cost increased by less than 1% in both separate network measurements.
+
+The last [worker slot study](../2026-12-29/lts-slots.md#what-holds-a-slot) used
+`9e577094656d9953d6d559610287037b9206afd5`. The only later change in the two runtime projects
+was marker validation. At 1,900/s, 16 to 32 KiB reduced push-to-reservation from 103.25
+to 14.18 ms, total slot hold from 62.82 to 26.25 ms and confirmation batch start to apply
+from 14.95 to 6.72 ms. Those are historical instrumented macOS medians of role means.
+The new cross-platform runs measure outstanding requests, reservations and drain. They do
+not track per-ID slot occupancy or time to durable confirmation across all eight rates.
+
 ## Short calibration
 
 One ABBA block uses four new three-node clusters with the same application binary.
@@ -34,6 +111,13 @@ Use .NET SDK 11.0.101. Keep all raw evidence outside the checkout's tracked file
 ```bash
 G=4e63871b67436d5210a934504bccc9d8abf838a1
 Q=docs/reliability/2026-12-30/platform
+ARCHIVE="$W/source"
+mkdir "$ARCHIVE"
+git archive "$G" | tar -xf - -C "$ARCHIVE"
+dotnet publish "$ARCHIVE/src/SlimFaas/SlimFaas.csproj" -c Release -r osx-arm64 \
+  -p:SkipClientAppBuild=true -p:SourceRevisionId="$G" -o "$W/guard"
+dotnet build "$ARCHIVE/benchmarks/SlimFaas.Benchmarks" -c Release -p:SkipClientAppBuild=true
+cp -R "$ARCHIVE/benchmarks/SlimFaas.Benchmarks/bin/Release/net11.0" "$W/official"
 echo "$G" > "$W/guard.commit"
 for n in 32 64; do
   python3 "$Q/matrix.py" "$W" "m$n" macos 16 "$n"
@@ -536,3 +620,164 @@ python3 -B "$Q/resident.py" "$W/nm32" "$W/meter/SlimFaas" \
 python3 -B "$Q/memory.py" "$W" "$W"/{n4,n16,n32,n64,nm16,nm32,nm64}
 python3 -B "$Q/traffic.py" "$W" "$W"/{nm16,nm32,nm64}
 ```
+
+## Synchronous gateway time
+
+Keep the official sync comparisons. The difference between direct and sync p99 describes
+two separate request populations. The [diagnostic overlay](platform/gateway.py) times a
+single successful `/function` request at middleware entry, immediately before dispatch,
+at the return of `SendAsync(ResponseHeadersRead)` and at middleware completion. For each
+request it adds the first and last intervals before computing percentiles. This measures
+in-process time outside the outbound wait. It includes admission and downstream response
+handling. It omits HTTP parsing before this middleware, the final socket write and outgoing
+transport work inside `SendAsync`. It is not a full client-side proxy penalty.
+
+Two fresh 16 KiB native runs reversed concurrency order. In [g3 and g4](platform/gateway.csv),
+all 222,462 spans matched the driver counts in their measured UTC windows. With one client,
+the outside interval had p50 17.5 µs and p99 31.4–32.4 µs. With 16, p50 was 19.8–20.1 µs
+and p99 78.5–83.5 µs. The concurrent outbound wait alone had p99 1.50–1.51 ms.
+These are same-host 4 KiB echo requests. The overlay and its logging can change timing.
+
+The first version flushed on activity. Three of the four windows in g1 and g2 had incomplete
+coverage at shutdown. The CSV retains their counts and leaves their percentiles empty.
+Version two flushes the diagnostic writer periodically even when idle. These are separate
+Native AOT builds at the same product SHA with SHA-256 `caf117d2cdb6ec866e2291f0946ed8d10159d0683c1a7d10dd3a5d36d7327781`
+and `87fe9d88edc76cc51e49badf27b398bebc7bce8721fb3711f1e01bf0fd09a3b4`.
+The probe does not alter WAL flushing.
+
+```bash
+python3 -B "$Q/gateway.py" --install "$ARCHIVE"
+dotnet publish "$ARCHIVE/src/SlimFaas/SlimFaas.csproj" -c Release -r osx-arm64 \
+  -p:SkipClientAppBuild=true -p:SourceRevisionId="$G" -o "$W/timer2"
+for run in g3 g4; do
+  clients=1,16
+  if [ "$run" = g4 ]; then clients=16,1; fi
+  export SLIMFAAS_PROBES="$W/$run/probes"
+  mkdir -p "$SLIMFAAS_PROBES"
+  python3 .bin/run-platform-workload.py --runtime "$W/timer2/SlimFaas" \
+    --output "$W/$run/workload" --source-commit "$G" --benchmark "$W/official/SlimFaas.Benchmarks.dll" \
+    --memorylab "$W/memory/SlimFaas.MemoryLab.dll" --suite http --duration 12 --warmup 3 \
+    --repetitions 1 --concurrency "$clients" --variant before --ordinal 1 \
+    --payload-bytes 4096 --no-http-journal --async-paced-messages 60
+done
+python3 -B "$Q/gateway.py" --output "$W/gateway.csv" "$W/g3" "$W/g4"
+```
+
+For g1 and g2, install with `--buffered` on another clean archive.
+
+## Repeatability and decision boundaries
+
+The following macOS blocks hold steady concurrency at 16 and payload at 4 KiB.
+The last three new blocks ran in order `dry64`, `long32`, `journal64`. All six
+used new processes and volumes. The long profile changes duration, warm-up and paced
+count together. Journal here refers to the optional driver trace, unrelated to WAL durability.
+Columns show the two role rates in execution order and the actual same-size verdicts.
+
+| Block | Warm / steady seconds | Journal | 16 KiB accepts/s | Candidate accepts/s | AB passed | 16 KiB A/A | Candidate A/A |
+| --- | --- | --- | --- | --- | ---: | --- | --- |
+| m32 | 3 / 12 | yes | 1141, 1115 | 1260, 1233 | 2/4 | PASS | FAIL |
+| long32 | 5 / 60 | no | 1173, 1171 | 1291, 1289 | 4/4 | FAIL | PASS |
+| m64 | 3 / 12 | yes | 1099, 1127 | 1349, 1364 | 4/4 | FAIL | PASS |
+| dry64 | 3 / 12 | no | 1176, 1173 | 1345, 1339 | 4/4 | PASS | FAIL |
+| long64 | 5 / 60 | no | 1170, 1176 | 1348, 1343 | 4/4 | PASS | PASS |
+| journal64 | 5 / 60 | yes | 1155, 1152 | 1366, 1354 | 4/4 | FAIL | FAIL |
+
+Only `long64` passed both controls. In `journal64` the reference steady rates were within
+0.3%, but burst arrival p99 moved from 120.5 to 165.1 ms. Candidate burst arrival moved
+from 110.1 to 126.6 ms. The `long64` candidate burst improved from 138.8 to 77.7 ms.
+A directional non-regression check can pass a large improvement on identical builds.
+These controls expose variability in both directions. Removing journaling alone did not
+eliminate the failures. A single block per matched setting cannot assign a causal effect to it.
+
+[Per-role sync data](platform/sync.csv) preserve raw and direct-adjusted percentiles and rate ratios.
+In `l16` the first reference and candidate raw p95s were 1.304 and 1.457 ms. Direct p95s were
+0.576 and 0.637 ms. Their respective differences were 0.728 and 0.820 ms, an increase of
+about 13%, while the raw sync p99 stayed near 42 ms. The [dispersion table](platform/dispersion.csv)
+uses min, median and max of complete roles per campaign, case and geometry. Roles reuse a
+host. Several comparisons share one role, automatic repeats depend on the first result and
+messages can share a Raft entry. There are at most two ABBA attempts for one exact config.
+There are too few independent blocks for an informative 95% interval. Request counts cannot
+supply the missing independent samples.
+
+Across the short steady async calibrations, the sampled leader occupied each of the three
+positions on macOS and Linux. It was always index zero on kind. No intra-stage lease change
+was sampled. Runtime HTTP connections at the final scrape ranged from 49–54, 49–60 and 48–58
+respectively. The highest sampled thread-pool backlog was 1, 42 and 14. Aggregate GC pauses
+ranged from 245–287, 179–361 and 221–420 ms. Delay tier changes ranged from zero to three.
+The scrapes cannot distinguish TCP congestion from scheduling delays or resolve every flush.
+After the same steady shape, `m64` candidate paced starts had almost no WAL since snapshot.
+In `dry64` they had 50–56 MiB. Use the same load history, separate cold and warm runs, reverse
+the order in an independently planned second block and require stable controls before interpreting
+small improvements. Keep all original peaks, failures and official thresholds.
+
+[Network aggregates](platform/network.csv) show traffic per accept, per delivery, per second and
+per observed packet. The 100 ms peak is scaled to B/s. The reported RPCs count server completions
+by operation, including status details in the linked RPC tables. At 32 KiB and 1,900/s the
+Linux Raft average was 18.50 MB/s with a 23.88 MB/s peak. The kind average was 18.79 MB/s with a
+23.19 MB/s peak. No snapshot transfer or election RPC was identified in these windows. Local
+snapshot writes continue independently. Preserve the 2× entry guardrail. Track frame bytes,
+retransmissions, replication latency and generator lag alongside it.
+
+Across all 73 completed official roles, scaling reached four ready workers, each run accepted
+200/200 and none timed out. The completed steady, paced and burst cases recorded 2,003,330
+target deliveries with zero reported misses or duplicates. Incomplete runs are excluded from
+that total and remain visible in the checks. No new runtime or geometry was nominated for
+integration. The conditional crash, quorum and storage migration qualification was therefore
+not repeated. Prior [recovery evidence](../2026-12-28/lts-final.md) is scoped to its original
+builds and cannot qualify a new default. The 30-minute reference, repeatability, 2 MiB and
+high-concurrency failures are blockers for release. Keep both issues open.
+
+### Evidence and replay
+
+The retained local root is `artifacts/lts-398-platform-20261230` with a retention pin.
+The platform controller was unchanged from `cf743b1896be3d3c9a1d82ad3893bc351562ebe2`
+through the initial `k32` attempt. The corrected controller is
+`6b30eecbec2d68cc6f42b8c34883cc61ffd8f473`. Each official directory has its own identity,
+role logs, status and offline report. The campaign heartbeat and per-role indexes are outside
+version control. Do not reuse the original volumes. Resume only an incomplete block with its
+matching frozen controller, config and identity using `--resume`. Completed matrices require
+a new output name. Older completed LTS request journals were archived as verified lossless
+`.jsonl.zst` files. Decompress to a separate analysis directory and check the original digest
+before replay. Earlier `confirm32` spilled files were transparently compressed with their
+original SHA-256 verified. None of these archival steps changed WAL markers.
+
+| Diagnostic artifact | SHA-256 |
+| --- | --- |
+| macOS sweep DLL | `e357c0696dfbedfe2ae7ccc10f651d8e1ab473d09fdee661711d941afd0ad71b` |
+| macOS meter | `268850e12b7dfffca4e4e6a0e08e328bcf0a39d3d7600e13b845c8eb0983b784` |
+| Linux sweep DLL | `b09aecfdd755ca9c14762553470100b296a986d9d9ec514a90129b17fe3a2e78` |
+| Linux meter | `fd818d2c63b6e1f64c68d0c86948112866c1fe71aca6ed0a509a1f39ea08a19c` |
+| Linux flow counter | `92d90bb9d4b9e23d437cc190575fc41263ea589b1b0a669e39038893ab00974c` |
+
+Run from the root with a fresh output directory. Rebuild the summary from the committed CSVs
+without needing raw journals. For new matrix inputs run `controls.py` on each completed matrix
+before `review.py`. The name suffix in the table identifies the candidate geometry.
+
+```bash
+python3 -B "$Q/matrix.py" "$W" dry64 macos 16 64 --no-journal
+python3 -B "$Q/matrix.py" "$W" long32 macos 16 32 --duration 60 --paced 600 --no-journal
+python3 -B "$Q/matrix.py" "$W" journal64 macos 16 64 --duration 60 --paced 600
+mkdir "$W/summary"
+python3 -B "$Q/summary.py" "$Q" "$W/summary"
+python3 -B -m unittest discover -s "$Q"
+python3 -B .bin/test-platform-validation.py
+python3 -B .bin/test-kubernetes-storage.py
+python3 -B .bin/test-sonar-benchmark-boundary.py
+python3 -B .bin/check-sonar-benchmark-boundary.py
+dotnet test -c Release -p:SkipClientAppBuild=true
+```
+
+After all the matching matrices and controls exist in the evidence directory, rebuild the
+role, comparison and scaling tables together. The original inconclusive attempts below
+are optional inputs for a new campaign. Never trigger a disk stop to recreate one.
+
+```bash
+python3 -B "$Q/review.py" "$W/summary" \
+  "$W"/{m32,m64,l32,l16,l64,k32,kb32,k16,k64,long64,big64,many64,wide64,large64,dry64,long32,journal64}
+```
+
+Local verification passed 3,117 .NET tests, 63 platform tests, seven Kubernetes storage tests,
+ten benchmark boundary tests, eight diagnostic tests and the Sonar boundary check.
+The site passed 17 tests and exported 24 pages. Next.js warned about 133 kB of data on
+`/benchmarking` against a 128 kB guideline. All 96 recomputed sync comparisons against
+the direct path matched the official role summaries within rounding precision.

@@ -107,3 +107,21 @@ macos,large64,1,1-before-4-before,FAIL,"Async p99/throughput/delivery guardrail 
 macos,large64,1,2-after-3-after,FAIL,Sync p95/p99/throughput guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 1. | Async paced workload guardrail failed at concurrency 1.,
 macos,large64,2,1-before-4-before,FAIL,Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16. | Async burst workload guardrail failed at concurrency 64.,
 macos,large64,2,2-after-3-after,FAIL,Sync p95/p99/throughput guardrail failed for 2097152 bytes at concurrency 1. | Async p99/throughput/delivery guardrail failed for 2097152 bytes at concurrency 16.,
+macos,dry64,1,a1-b2,PASS,,PASS
+macos,dry64,1,a1-b3,PASS,,PASS
+macos,dry64,1,a4-b2,PASS,,PASS
+macos,dry64,1,a4-b3,PASS,,PASS
+macos,dry64,1,1-before-4-before,PASS,,
+macos,dry64,1,2-after-3-after,FAIL,Async burst workload guardrail failed at concurrency 64.,
+macos,long32,1,a1-b2,PASS,,PASS
+macos,long32,1,a1-b3,PASS,,PASS
+macos,long32,1,a4-b2,PASS,,PASS
+macos,long32,1,a4-b3,PASS,,PASS
+macos,long32,1,1-before-4-before,FAIL,Async burst workload guardrail failed at concurrency 64.,
+macos,long32,1,2-after-3-after,PASS,,
+macos,journal64,1,a1-b2,PASS,,PASS
+macos,journal64,1,a1-b3,PASS,,PASS
+macos,journal64,1,a4-b2,PASS,,PASS
+macos,journal64,1,a4-b3,PASS,,PASS
+macos,journal64,1,1-before-4-before,FAIL,Async burst workload guardrail failed at concurrency 64.,
+macos,journal64,1,2-after-3-after,FAIL,Async burst workload guardrail failed at concurrency 64.,

@@ -6,13 +6,46 @@ import tempfile
 import unittest
 
 from deliveries import reconcile, stream_tail
+from gateway import summarize, utc_ticks
 from matrix import config
 from rates import schedule
 from resident import mappings
+from summary import paired
 from traffic import classify
 
 
 class PlatformTests(unittest.TestCase):
+    def test_gateway_percentiles_require_coverage_and_sum_per_request(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            (root / "workload").mkdir()
+            (root / "probes").mkdir()
+            start = "2026-12-30T00:00:00+00:00"
+            ev = dict(StartedAtUtc=start, FinishedAtUtc="2026-12-30T00:00:01+00:00")
+            run = dict(Mode="sync", Concurrency=1, Repetition=1, Completed=2, Failed=0, Resources={"Evidence": ev})
+            (root / "workload/results.json").write_text(json.dumps({"LatencyRuns": [run]}))
+            log = root / "probes/gateway-42.csv"
+            t = utc_ticks(start) + 10
+            log.write_text(f"{t},1,204,10,40,90\n{t+1000},1,204,90,40,10\n")
+            out = next(summarize(root))
+            self.assertEqual(out["outside_p99_us"], 10)
+            self.assertEqual(out["total_p99_us"], 14)
+            log.write_text(f"{t},1,204,10,40,90\n{t+1000},1,")
+            partial = next(summarize(root))
+            self.assertEqual(partial["coverage"], "incomplete")
+            self.assertNotIn("outside_p99_us", partial)
+            log.write_text(f"{t},2,204,10,40,90\n")
+            with self.assertRaises(ValueError):
+                next(summarize(root))
+
+    def test_direct_and_sync_are_paired_within_role(self):
+        base = dict(platform="macos", campaign="case", block="1", role="1-before", wal_KiB="16", size="4096",
+                    c="16", rep="1", http_P50_ms="1", http_P95_ms="2")
+        rows = [dict(base, shape="direct", http_s="100", http_P99_ms="9"),
+                dict(base, shape="sync", http_s="80", http_P99_ms="8")]
+        self.assertEqual(next(paired(rows))["added_http_P99_ms"], -1)
+        self.assertEqual(next(paired(rows))["rate_ratio"], .8)
+
     def test_sse_tail_excludes_chat(self):
         samples = [dict(Route="tour/events", FirstByte=t) for t in (10, 20)]
         samples.append(dict(Route="chat/completions", FirstByte=700))
