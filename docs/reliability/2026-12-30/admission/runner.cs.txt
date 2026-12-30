@@ -1,0 +1,125 @@
+    private sealed class StreamingBody(byte[] bytes) : ByteArrayContent(bytes)
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    private static async Task<int> IntakeAsync(RunnerOptions options, HttpClient client, string plan)
+    {
+        int stage = 0;
+        foreach (var spec in plan.Split(','))
+        {
+            var fields = spec.Split('/');
+            int size = int.Parse(fields[0], CultureInfo.InvariantCulture);
+            int hz = int.Parse(fields[1], CultureInfo.InvariantCulture);
+            int duration = int.Parse(fields[2], CultureInfo.InvariantCulture);
+            int workers = int.Parse(fields[3], CultureInfo.InvariantCulture);
+            int total = checked(hz * duration);
+            bool direct = fields.Contains("direct");
+            bool mixed = fields.Contains("mixed");
+            bool split = fields.Contains("split");
+            bool varied = fields.Contains("varied");
+            bool verify = !fields.Contains("plain");
+            bool chunked = fields.Contains("stream");
+            bool pause = fields.Contains("pause");
+            string run = Guid.NewGuid().ToString("N");
+            var buffers = new Dictionary<(int, int), (byte[] Body, string Digest)>();
+            var random = new Random(398);
+            foreach (int length in mixed ? new[] {4096, 2097152} : new[] {size})
+            {
+                for (int i = 0; i < (varied ? 32 : 1); i++)
+                {
+                    byte[] data = CreatePayload(length);
+                    if (varied) random.NextBytes(data);
+                    buffers.Add((length, i), (data, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data))));
+                }
+            }
+
+            var samples = new string[total];
+            string prefix = Path.Combine(options.OutputDirectory,
+                string.Create(CultureInfo.InvariantCulture, $"load-{++stage:D2}"));
+            int next = -1;
+            long epoch = DateTime.UtcNow.Ticks;
+            long origin = Stopwatch.GetTimestamp();
+            Console.WriteLine(FormattableString.Invariant($"Intake,{stage},{spec},{run},{epoch}"));
+            var senders = Enumerable.Range(0, workers).Select(async _ =>
+            {
+                await Task.Yield();
+                while (true)
+                {
+                    int i = Interlocked.Increment(ref next);
+                    if (i >= total) break;
+                    int length = mixed ? i % 20 == 0 ? 2097152 : 4096 : size;
+                    var payload = buffers[(length, varied ? i % 32 : 0)];
+                    int gateway = i % options.NodeUrls.Count;
+                    bool healthy = split && i % 10 == 0;
+                    var function = healthy ? "benchmark-healthy" : options.Function;
+                    var uri = direct ? new Uri(options.DirectUrl, "echo")
+                        : new Uri(options.NodeUrls[gateway], $"async-function/{function}/echo");
+                    using var request = new HttpRequestMessage(HttpMethod.Post, uri);
+                    request.Content = chunked ? new StreamingBody(payload.Body) : new ByteArrayContent(payload.Body);
+                    request.Content.Headers.ContentType = new("application/octet-stream");
+                    request.Headers.Add("X-Intake-Run", run);
+                    request.Headers.Add("X-Intake-Id", i.ToString(CultureInfo.InvariantCulture));
+                    request.Headers.Add("X-Intake-Epoch", epoch.ToString(CultureInfo.InvariantCulture));
+                    request.Headers.Add("X-Intake-Hold", pause && !healthy ? "1" : "0");
+                    request.Headers.Add("X-Intake-Verify", verify ? "1" : "0");
+                    long due = origin + (long)i * Stopwatch.Frequency / hz;
+                    double delay = (due - Stopwatch.GetTimestamp()) * 1000d / Stopwatch.Frequency;
+                    if (delay > 0) await Task.Delay((int)Math.Ceiling(delay));
+                    long actual = Stopwatch.GetTimestamp();
+                    long issued = DateTime.UtcNow.Ticks;
+                    int status = 0;
+                    string element = "", error = "", retry = "";
+                    long received;
+                    try
+                    {
+                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                        received = DateTime.UtcNow.Ticks;
+                        status = (int)response.StatusCode;
+                        if (response.Headers.TryGetValues("SlimFaas-Element-Id", out var ids))
+                            element = ids.Single();
+                        retry = response.Headers.RetryAfter?.Delta?.TotalSeconds.ToString(CultureInfo.InvariantCulture) ?? "";
+                        await response.Content.CopyToAsync(Stream.Null, timeout.Token);
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException)
+                    {
+                        received = DateTime.UtcNow.Ticks;
+                        error = ex.GetType().Name;
+                    }
+                    long planned = epoch + (long)i * TimeSpan.TicksPerSecond / hz;
+                    long lag = Stopwatch.GetElapsedTime(due, actual).Ticks;
+                    samples[i] = FormattableString.Invariant(
+                        $"{i},{function},{gateway},{planned},{issued},{received},{lag},{status},{element},{retry},{length},{payload.Digest},{error}");
+                }
+            }).ToArray();
+            await Task.WhenAll(senders);
+            long last = DateTime.UtcNow.Ticks;
+            await File.WriteAllLinesAsync(prefix + ".sent", samples);
+            long drained = 0;
+            try
+            {
+                if (!direct)
+                {
+                    await WaitForQueueToDrainAsync(client, options.NodeUrls, options.Function, options.AsyncDrainTimeout);
+                    if (split)
+                        await WaitForQueueToDrainAsync(client, options.NodeUrls, "benchmark-healthy", options.AsyncDrainTimeout);
+                }
+                drained = DateTime.UtcNow.Ticks;
+            }
+            finally
+            {
+                string receipts = await client.GetStringAsync(new Uri(options.DirectUrl, $"benchmark/intake/{run}"));
+                if (split)
+                    receipts += "\n" + await client.GetStringAsync(
+                        new Uri($"http://127.0.0.1:31081/benchmark/intake/{run}"));
+                await File.WriteAllTextAsync(prefix + ".seen", receipts);
+                Console.WriteLine(FormattableString.Invariant($"Finish,{stage},{last},{drained},{DateTime.UtcNow.Ticks}"));
+            }
+        }
+        return 0;
+    }
