@@ -45,6 +45,7 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
     public const string UsePersistentConfigurationStorage = "SlimData:UsePersistentConfigurationStorage";
     public const string SnapshotIntervalEntries = "SlimData:SnapshotIntervalEntries";
     public const string SnapshotIntervalBytes = "SlimData:SnapshotIntervalBytes";
+    public const string IncrementalSnapshots = "SlimData:IncrementalSnapshots";
     public const int DefaultSnapshotIntervalEntries = 500;
     public const long DefaultSnapshotIntervalBytes = 32L * 1024L * 1024L;
     private const string SkippedIncompatibleCommandMessage =
@@ -113,6 +114,7 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
             configuration.GetValue(SnapshotIntervalBytes, DefaultSnapshotIntervalBytes),
             logger)
     {
+        _incrementalSnapshots = configuration.GetValue(IncrementalSnapshots, false);
     }
 
     private SlimPersistentState(
@@ -468,10 +470,10 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
             result.SetError(KeyValueCommandStatus.NotCommitted, SkippedIncompatibleCommandMessage);
     }
 
-    private async ValueTask PersistAsync(IAsyncBinaryWriter writer, CancellationToken token)
+    private async ValueTask PersistAsync(IAsyncBinaryWriter writer, SlimDataStateSnapshot snapshot,
+        QueueSnapshotBlocks? blocks, CancellationToken token)
     {
         var startedAt = Stopwatch.GetTimestamp();
-        var snapshot = _state.Capture();
         Volatile.Write(ref _isSnapshotting, 1);
         // PayloadBytes walks the entire state: evaluate it only once, and run the
         // logging probes (GC.GetTotalMemory included) only when the Information
@@ -488,11 +490,12 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
 
         try
         {
-            await SlimDataSnapshotSerializer.WriteAsync(writer, snapshot, token).ConfigureAwait(false);
+            await SlimDataSnapshotSerializer.WriteAsync(writer, snapshot, token, blocks).ConfigureAwait(false);
             Volatile.Write(ref _lastSnapshotSizeBytes, payloadBytes);
         }
         finally
         {
+            Interlocked.Add(ref _serializeTime, Stopwatch.GetElapsedTime(startedAt).Ticks);
             var elapsed = (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
             Volatile.Write(ref _lastSnapshotDurationMilliseconds, elapsed);
             Volatile.Write(ref _isSnapshotting, 0);
@@ -508,8 +511,10 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
 
     private async ValueTask RestoreAsync(FileInfo snapshotFile, CancellationToken token)
     {
+        long start = Stopwatch.GetTimestamp();
         SlimDataStateSnapshot snapshot = await ReadSnapshotAsync(snapshotFile, token).ConfigureAwait(false);
         PublishRestoredSnapshot(snapshot, snapshotFile.Length);
+        Interlocked.Add(ref _restoreTime, Stopwatch.GetElapsedTime(start).Ticks);
     }
 
     private void PublishRestoredSnapshot(SlimDataStateSnapshot snapshot, long fileBytes)

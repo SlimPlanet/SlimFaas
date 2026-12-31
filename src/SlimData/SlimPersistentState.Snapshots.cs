@@ -3,12 +3,14 @@
 // Copyright (c) .NET Foundation and Contributors. See ThirdPartyNotices/DotNext.txt.
 
 using System.Buffers;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using DotNext.IO;
 using DotNext.Net.Cluster.Consensus.Raft;
 using DotNext.Net.Cluster.Consensus.Raft.StateMachine;
 using SlimData.Commands;
+using SlimData.ClusterFiles;
 
 namespace SlimData;
 
@@ -23,6 +25,15 @@ public sealed partial class SlimPersistentState
     private long _snapshotAppliedIndex;
     private volatile StateSnapshot? _committedSnapshot;
     private volatile Task<SnapshotPersistence>? _snapshottingProcess;
+    private readonly bool _incrementalSnapshots;
+    private long _captureTime, _serializeTime, _flushTime, _publishTime, _restoreTime, _waitTime;
+    private long _publishedBytes, _reusedBytes, _publishedCount;
+
+    internal (long Capture, long Serialize, long Flush, long Publish, long Restore, long Wait,
+        long Bytes, long Reused, long Count) SnapshotTotals =>
+        (Volatile.Read(ref _captureTime), Volatile.Read(ref _serializeTime), Volatile.Read(ref _flushTime),
+         Volatile.Read(ref _publishTime), Volatile.Read(ref _restoreTime), Volatile.Read(ref _waitTime),
+         Volatile.Read(ref _publishedBytes), Volatile.Read(ref _reusedBytes), Volatile.Read(ref _publishedCount));
 
     private IEnumerable<StateSnapshot> EnumerateSnapshots()
         => _snapshotDirectory.EnumerateFiles("*-*", SearchOption.TopDirectoryOnly)
@@ -79,15 +90,28 @@ public sealed partial class SlimPersistentState
 
     private async ValueTask<long> ApplyAndSnapshotAsync(LogEntry entry, CancellationToken token)
     {
-        await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
+        if (!_incrementalSnapshots || _snapshottingProcess is { IsCompleted: true })
+            await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
         if (await ApplyAsync(entry, token).ConfigureAwait(false))
         {
-            // Snapshotting owns its lifetime once the log entry has been applied.
+            // Bound retained state to one writer and the live immutable root.
+            // Publication alone advances ISnapshotManager.Snapshot. Apply progress
+            // can run ahead, but cannot move the durable WAL truncation point.
+            await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
+            long start = Stopwatch.GetTimestamp();
+            SlimDataStateSnapshot frozen = _state.Capture();
+            long index = entry.Index;
+            long term = entry.Term;
+            Interlocked.Add(ref _captureTime, Stopwatch.GetElapsedTime(start).Ticks);
             Task<SnapshotPersistence> task = Task.Run(
-                () => CreateSnapshotAsync(entry.Index, entry.Term, _snapshotLifetimeToken), CancellationToken.None);
-            if (_snapshottingProcess is not null ||
-                Interlocked.CompareExchange(ref _snapshottingProcess, task, null) is not null)
-                await task.ConfigureAwait(false);
+                () => CreateSnapshotAsync(index, term, frozen, _snapshotLifetimeToken), CancellationToken.None);
+            if (Interlocked.CompareExchange(ref _snapshottingProcess, task, null) is not null)
+            {
+                SnapshotPersistence abandoned = await task.ConfigureAwait(false);
+                abandoned.Dispose();
+                abandoned.Rollback();
+                throw new ObjectDisposedException(nameof(SlimPersistentState));
+            }
         }
         return _snapshotAppliedIndex = entry.Index;
     }
@@ -96,14 +120,21 @@ public sealed partial class SlimPersistentState
     {
         if (_snapshottingProcess is not { } task)
             return;
+        long wait = Stopwatch.GetTimestamp();
         SnapshotPersistence writer = await task.ConfigureAwait(false);
+        Interlocked.Add(ref _waitTime, Stopwatch.GetElapsedTime(wait).Ticks);
         writer.Dispose();
         if (!ReferenceEquals(Interlocked.CompareExchange(ref _snapshottingProcess, null, task), task))
             return;
         if (commit)
         {
+            long publish = Stopwatch.GetTimestamp();
             writer.Commit();
             _committedSnapshot = new StateSnapshot(writer.Destination);
+            Interlocked.Add(ref _publishTime, Stopwatch.GetElapsedTime(publish).Ticks);
+            Interlocked.Add(ref _publishedBytes, writer.Destination.Length);
+            Interlocked.Add(ref _reusedBytes, writer.ReusedBytes);
+            Interlocked.Increment(ref _publishedCount);
         }
         else
         {
@@ -111,13 +142,17 @@ public sealed partial class SlimPersistentState
         }
     }
 
-    private async Task<SnapshotPersistence> CreateSnapshotAsync(long index, long term, CancellationToken token)
+    private async Task<SnapshotPersistence> CreateSnapshotAsync(long index, long term,
+        SlimDataStateSnapshot frozen, CancellationToken token)
     {
-        SnapshotPersistence writer = new(SnapshotFile(index, term), 0L);
+        SnapshotPersistence writer = new(SnapshotFile(index, term), 0L, _incrementalSnapshots,
+            _incrementalSnapshots ? _committedSnapshot?.File.FullName : null);
         try
         {
-            await PersistAsync(writer.Writer, token).ConfigureAwait(false);
+            await PersistAsync(writer.Writer, frozen, writer.Blocks, token).ConfigureAwait(false);
+            long flush = Stopwatch.GetTimestamp();
             await writer.FlushAsync(token).ConfigureAwait(false);
+            Interlocked.Add(ref _flushTime, Stopwatch.GetElapsedTime(flush).Ticks);
             return writer;
         }
         catch
@@ -201,33 +236,58 @@ public sealed partial class SlimPersistentState
         internal IAsyncBinaryWriter Writer { get; }
         internal long Length => _stream.Position;
 
-        internal SnapshotPersistence(FileInfo destination, long preallocationSize)
+        internal QueueSnapshotBlocks? Blocks { get; }
+        internal long ReusedBytes => Blocks?.ReusedBytes ?? 0;
+        internal SnapshotPersistence(FileInfo destination, long preallocationSize, bool incremental = false,
+            string? source = null)
         {
             Destination = destination;
             // No '-' in temporary names: startup enumerates only index-term.
             _temporaryPath = Path.Combine(destination.DirectoryName!, Guid.NewGuid().ToString("N") + ".tmp");
+            bool cloned = QueueSnapshotBlocks.CloneMac(source, _temporaryPath);
             _stream = new FileStream(_temporaryPath, new FileStreamOptions
             {
-                Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
+                Mode = cloned ? FileMode.Open : FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
                 BufferSize = SnapshotTransferBufferSize,
                 Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
                 PreallocationSize = preallocationSize
             });
-            Writer = IAsyncBinaryWriter.Create(_stream, new byte[SnapshotTransferBufferSize]);
+            try
+            {
+                if (incremental)
+                {
+                    cloned |= QueueSnapshotBlocks.CloneLinux(source, _stream);
+                    Blocks = new QueueSnapshotBlocks(cloned ? _stream : null);
+                }
+                Writer = IAsyncBinaryWriter.Create(_stream, new byte[SnapshotTransferBufferSize]);
+            }
+            catch
+            {
+                Dispose();
+                Rollback();
+                throw;
+            }
         }
 
         internal async Task FlushAsync(CancellationToken token)
         {
+            if (Blocks is not null) _stream.SetLength(_stream.Position);
             await _stream.FlushAsync(token).ConfigureAwait(false);
             _stream.Flush(flushToDisk: true);
         }
         internal void Commit()
         {
             File.Move(_temporaryPath, Destination.FullName, overwrite: true);
+            if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+                new FileDurability(true).FlushDirectory(Destination.DirectoryName!);
             Destination.Refresh();
         }
         internal void Rollback() => File.Delete(_temporaryPath);
-        public void Dispose() => _stream.Dispose();
+        public void Dispose()
+        {
+            Blocks?.Dispose();
+            _stream.Dispose();
+        }
     }
 
     private sealed class StateSnapshot : ISnapshot

@@ -4,11 +4,51 @@ using DotNext.Net.Cluster.Consensus.Raft.StateMachine;
 using DotNext.Net.Cluster.Consensus.Raft.Commands;
 using SlimData.Commands;
 using System.Text;
+using Microsoft.Extensions.Configuration;
 
 namespace SlimData.Tests;
 
 public sealed class SnapshotPublicationTests
 {
+    [Fact]
+    public async Task Overlapped_snapshot_is_frozen_at_its_own_index_and_replay_applies_the_next_value()
+    {
+        string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [SlimPersistentState.LogLocation] = root,
+            [SlimPersistentState.IncrementalSnapshots] = "true",
+            [SlimPersistentState.SnapshotIntervalEntries] = "2"
+        }).Build();
+        try
+        {
+            var options = new WriteAheadLog.Options { Location = Path.Combine(root, "wal") };
+            await using (SlimPersistentState state = new(config))
+            {
+                await state.RestoreAsync();
+                await using WriteAheadLog wal = new(options, state);
+                await wal.InitializeAsync();
+                await SetAsync(wal, "body", new byte[131072]);
+                await SetAsync(wal, "value", [2]);
+                await SetAsync(wal, "value", [3]);
+                await SetAsync(wal, "value", [4]);
+                ISnapshot snapshot = ((ISnapshotManager)state).Snapshot!;
+                Assert.Equal(2, snapshot.Index);
+                Assert.Equal(1, snapshot.Term);
+                Assert.Equal(1, state.SnapshotTotals.Count);
+            }
+            await using SlimPersistentState restored = new(root);
+            await restored.RestoreAsync();
+            Assert.Equal(2, restored.SlimDataState.KeyValues["value"].Span[0]);
+            await using WriteAheadLog replay = new(options, restored);
+            await replay.InitializeAsync();
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await replay.WaitForApplyAsync(4, deadline.Token);
+            Assert.Equal(4, restored.SlimDataState.KeyValues["value"].Span[0]);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public async Task Startup_retains_a_truncated_newer_snapshot_and_restores_the_previous_complete_one()
     {

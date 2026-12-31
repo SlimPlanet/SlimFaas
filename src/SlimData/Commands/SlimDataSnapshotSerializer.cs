@@ -31,7 +31,8 @@ internal static class SlimDataSnapshotSerializer
     internal static async ValueTask WriteAsync<TWriter>(
         TWriter writer,
         SlimDataStateSnapshot snapshot,
-        CancellationToken token)
+        CancellationToken token,
+        QueueSnapshotBlocks? blocks = null)
         where TWriter : notnull, IAsyncBinaryWriter
     {
         var encoding = new EncodingContext(Encoding.UTF8, false);
@@ -52,6 +53,12 @@ internal static class SlimDataSnapshotSerializer
 
             foreach (var item in queue.Items)
             {
+                if (blocks is not null)
+                {
+                    if (blocks.TryAppend(item)) continue;
+                    await blocks.FlushAsync(writer, token).ConfigureAwait(false);
+                    if (blocks.TryAppend(item)) continue;
+                }
                 await writer.WriteAsync(item.Value, LengthFormat.Compressed, token).ConfigureAwait(false);
                 await writer.EncodeAsync(item.Id.AsMemory(), encoding, LengthFormat.LittleEndian, token).ConfigureAwait(false);
                 await writer.WriteBigEndianAsync(item.InsertTimeStamp, token).ConfigureAwait(false);
@@ -76,6 +83,8 @@ internal static class SlimDataSnapshotSerializer
                 foreach (var statusCode in item.HttpStatusRetries)
                     await writer.WriteLittleEndianAsync(statusCode, token).ConfigureAwait(false);
             }
+            if (blocks is not null)
+                await blocks.FlushAsync(writer, token).ConfigureAwait(false);
         }
 
         await writer.WriteLittleEndianAsync(snapshot.Hashsets.Count, token).ConfigureAwait(false);
@@ -95,6 +104,7 @@ internal static class SlimDataSnapshotSerializer
         await writer.WriteLittleEndianAsync(TrailerMagic, token).ConfigureAwait(false);
         await writer.WriteLittleEndianAsync(TrailerVersion, token).ConfigureAwait(false);
         await writer.WriteLittleEndianAsync(tryCount, token).ConfigureAwait(false);
+        if (tryCount == 0) return;
         foreach (var queue in snapshot.Indexes.Values)
         foreach (var item in queue.Items)
         foreach (var retry in item.RetryQueueElements)

@@ -225,6 +225,26 @@ for the committed function outcome. Message and replica identities stay out of
 metric labels. Inspect [retained deliveries](streams.md#observe-without-consuming)
 for the current durable state.
 
+## SlimData local snapshots
+
+The diagnostics worker samples process totals at five-second intervals.
+Use deltas within one process lifetime. `slimdata_snapshot_capture_seconds_total`
+measures immutable root capture. `slimdata_snapshot_serialize_seconds_total`
+includes encoding and buffered writes. `slimdata_snapshot_flush_seconds_total`
+covers final truncation, flushing and synchronization.
+`slimdata_snapshot_publish_seconds_total` includes the rename and directory
+sync. `slimdata_snapshot_wait_seconds_total` measures waiting for the writer
+on the apply path and can overlap serialization and flush.
+`slimdata_snapshot_restore_seconds_total` measures local snapshot decoding
+and installation at startup, excluding WAL replay.
+
+`slimdata_snapshot_published_total` counts local publications,
+`slimdata_snapshot_published_bytes_total` sums their logical sizes and
+`slimdata_snapshot_reused_bytes_total` counts byte-identical ranges skipped
+on private clones. Measure physical writes separately at the OS level.
+`slimdata_process_allocated_bytes_total` estimates cumulative managed allocation.
+`slimdata_state_queue_head_age_seconds` is the maximum age among FIFO heads.
+
 ## SlimData Raft progress
 
 Raft transition messages use the structured fields `LastLogIndex`,

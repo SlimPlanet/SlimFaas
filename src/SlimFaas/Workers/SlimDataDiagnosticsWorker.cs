@@ -109,6 +109,8 @@ public sealed class SlimDataDiagnosticsWorker(
             "SlimData process private memory in bytes");
         gauges.SetGaugeValue("slimdata_process_managed_heap_bytes", GC.GetTotalMemory(forceFullCollection: false),
             "SlimData managed heap in bytes");
+        gauges.SetGaugeValue("slimdata_process_allocated_bytes_total", GC.GetTotalAllocatedBytes(),
+            "Approximate cumulative managed allocations in this process");
         double cpuSeconds = process.TotalProcessorTime.TotalSeconds;
 
         var state = persistentState.GetStateMetrics();
@@ -120,6 +122,15 @@ public sealed class SlimDataDiagnosticsWorker(
             "Number of hashset items in SlimData");
         gauges.SetGaugeValue("slimdata_state_queue_items", state.QueueItems,
             "Number of queue items in SlimData");
+        long ageNow = DateTime.UtcNow.Ticks;
+        long oldest = ageNow;
+        foreach (var queue in persistentState.CaptureSnapshot().Indexes.Values)
+        {
+            if (queue.Items.FirstOrDefault() is { InsertTimeStamp: > 0 } head)
+                oldest = Math.Min(oldest, head.InsertTimeStamp);
+        }
+        gauges.SetGaugeValue("slimdata_state_queue_head_age_seconds", (ageNow - oldest) / (double)TimeSpan.TicksPerSecond,
+            "Age of the oldest FIFO head in this replica");
 
         gauges.SetGaugeValue("slimdata_snapshot_in_progress", persistentState.IsSnapshotting ? 1 : 0,
             "Whether a SlimData snapshot is being persisted");
@@ -129,6 +140,24 @@ public sealed class SlimDataDiagnosticsWorker(
             "Size in bytes of the latest SlimData snapshot or its payload");
         gauges.SetGaugeValue("slimdata_snapshot_last_duration_milliseconds", persistentState.LastSnapshotDurationMilliseconds,
             "Duration of the latest SlimData snapshot operation");
+        var totals = persistentState.SnapshotTotals;
+        gauges.SetGaugeValue("slimdata_snapshot_capture_seconds_total", totals.Capture / (double)TimeSpan.TicksPerSecond,
+            "Time spent capturing immutable state for local snapshots");
+        gauges.SetGaugeValue("slimdata_snapshot_serialize_seconds_total", totals.Serialize / (double)TimeSpan.TicksPerSecond,
+            "Time spent encoding local snapshots including buffered writes");
+        gauges.SetGaugeValue("slimdata_snapshot_flush_seconds_total", totals.Flush / (double)TimeSpan.TicksPerSecond,
+            "Time spent truncating and flushing local snapshots to disk");
+        gauges.SetGaugeValue("slimdata_snapshot_publish_seconds_total", totals.Publish / (double)TimeSpan.TicksPerSecond,
+            "Time spent renaming and publishing local snapshots");
+        gauges.SetGaugeValue("slimdata_snapshot_wait_seconds_total", totals.Wait / (double)TimeSpan.TicksPerSecond,
+            "Time spent waiting for the previous snapshot writer");
+        gauges.SetGaugeValue("slimdata_snapshot_restore_seconds_total", totals.Restore / (double)TimeSpan.TicksPerSecond,
+            "Time spent decoding and installing local startup snapshots");
+        gauges.SetGaugeValue("slimdata_snapshot_published_bytes_total", totals.Bytes,
+            "Cumulative logical size of published local snapshots");
+        gauges.SetGaugeValue("slimdata_snapshot_reused_bytes_total", totals.Reused,
+            "Bytes matched and skipped on private copy-on-write snapshots");
+        gauges.SetGaugeValue("slimdata_snapshot_published_total", totals.Count, "Published local snapshot count");
         gauges.SetGaugeValue("slimdata_wal_bytes_since_snapshot", persistentState.WalBytesSinceSnapshot,
             "Bytes of applied SlimData WAL entries accumulated since the latest snapshot request or restore");
 

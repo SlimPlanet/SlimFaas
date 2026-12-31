@@ -730,6 +730,29 @@ the retained WAL and snapshots.
 
 The current byte window and the cause of the latest snapshot request are exposed as `slimdata_wal_bytes_since_snapshot` and `slimdata_snapshot_last_trigger{cause="bytes|entries|incompatible"}`.
 
+### Optional incremental snapshot writes
+
+`SlimData__IncrementalSnapshots=true` enables an experimental writer.
+The default is false. Both modes use the same triggers and the same
+standalone file format. At a trigger, Apply captures the immutable state
+root with its Raft index and term. In experimental mode the next commands
+can apply while that root is serialized. A second trigger waits for the
+previous writer. One old root can retain removed messages until completion.
+Allow space for the WAL and concurrent snapshot generations.
+
+The writer batches untouched queue entries in 64 KiB buffers. Where the
+filesystem supports it, it clones the last published file into a private
+temporary file using macOS `clonefile` or Linux x64/arm64 `FICLONE`. It
+skips writing a block only after comparing its bytes at the exact output
+offset. A shorter snapshot truncates the previous tail. Without cloning it
+writes the complete file. Removing the FIFO head or resizing earlier data
+can shift every offset and eliminate reuse. This still walks the queue.
+
+The temporary file is flushed to disk before atomic rename. On Linux and
+macOS the containing directory is synchronized before exposing the new
+snapshot to Raft. A receiver can install a single complete snapshot without
+the writer's preceding files. Turning the option off requires no conversion.
+
 ### Snapshot layout and reserved pod IPs
 
 When the dispatch worker dequeues an asynchronous request, it reserves a pod IP for it within the per-pod concurrency limit (`NumberParallelRequestPerPod`) and SlimData stores that IP on the queue try. On every dispatch cycle the worker reads the running tries and their reserved IPs from the queue state and keeps those pod slots occupied before reserving pods for the next messages.
