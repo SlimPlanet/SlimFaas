@@ -105,7 +105,7 @@ public class SlimQueuesWorker(
     {
         long observedSignalVersion = _initialSignalVersion;
         await slimDataStatus.WaitForReadyAsync().ConfigureAwait(false);
-        if (runtimeOptions?.Value.Orchestrator == "Process" &&
+        if (runtimeOptions?.Value.Orchestrator is "Process" or "Local" &&
             workersOptions.Value.LocalQueueStartFile is { Length: > 0 } release)
         {
             while (!File.Exists(release))

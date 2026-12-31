@@ -96,6 +96,8 @@ def storage(root):
     result = []
     for i in range(3):
         data = root / "state/data" / f"slimfaas-{i}"
+        if (root / "nodes-0").exists():
+            data = data.parent / f"volume-{i}" / data.name
         if not data.is_dir():
             raise ValueError(f"Missing node {i}")
         total = allocated = files = snapshots = 0
@@ -116,8 +118,9 @@ def storage(root):
 
 def campaign(args, output, ports, chaos, command, load, env, count, timeout):
     size = args.payload_bytes
-    estimate = budget(count, size, args.mixed)
-    files = 3 * count if size > 1048576 else 3 * (count // 20 if args.mixed else 0)
+    adaptive = bool(args.adaptive_high_bytes and size >= 65536)
+    estimate = budget(count, size, args.mixed, adaptive)
+    files = 3 * count if adaptive or size > 1048576 else 3 * (count // 20 if args.mixed else 0)
     guard = subprocess.Popen([sys.executable, "-B", str(GUARD), str(output), str(os.getpid()), str(estimate),
                               str(files), str(int(time.time()) + 3 * timeout + 180)], start_new_session=True)
     try:
@@ -132,6 +135,12 @@ def campaign(args, output, ports, chaos, command, load, env, count, timeout):
         if args.wal_chunk_bytes:
             runpy.run_path(str(Path(__file__).with_name("run-platform-workload.py")))["prepare_fresh_wal"](
                 output / "state", args.wal_chunk_bytes)
+            if args.durable_files or args.adaptive_high_bytes:
+                for i in range(3):
+                    source = output / "state/data" / f"slimfaas-{i}"
+                    volume = source.parent / f"volume-{i}"
+                    volume.mkdir()
+                    source.rename(volume / source.name)
         with tempfile.TemporaryDirectory(dir=output) as temp:
             db = sqlite3.connect(Path(temp) / "index")
             try:
@@ -190,7 +199,8 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
 
         for generation in range(2):
             start = time.monotonic()
-            cluster = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+            cmd = command + [str(generation)] if args.durable_files or args.adaptive_high_bytes else command
+            cluster = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
             try:
                 def ready():
                     if cluster.poll() is not None or guard.poll() is not None:

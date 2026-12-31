@@ -115,18 +115,23 @@ public static class AsyncFunctionEndpoints
         if (function.Namespace == "websocket-virtual") functionName = function.Deployment;
 
         var settings = options.Value;
+        var adaptive = settings.AdaptiveOffload.Enabled
+            ? context.RequestServices.GetRequiredService<AdaptiveOffloadPolicy>() : null;
+        long threshold = adaptive?.Threshold(functionName, settings.AsyncBodyOffloadThresholdBytes)
+            ?? settings.AsyncBodyOffloadThresholdBytes;
+        bool lowered = threshold < settings.AsyncBodyOffloadThresholdBytes;
         long? length = FunctionEndpointsHelpers.HasAsyncBody(context.Request.Method) ? context.Request.ContentLength : 0;
         if (settings.AsyncAdmission.Enabled &&
             length > context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize)
             return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
         using var lease = settings.AsyncAdmission.Enabled
             ? context.RequestServices.GetRequiredService<AsyncAdmissionGate>().Begin(functionName,
-                length <= settings.AsyncBodyOffloadThresholdBytes ? length.GetValueOrDefault() : 0)
+                length <= threshold ? length.GetValueOrDefault() : 0)
             : null;
 
         if (settings.AsyncAdmission.FilesEnabled && lease is not null)
         {
-            if (length > settings.AsyncBodyOffloadThresholdBytes)
+            if (length > threshold)
                 lease.ReserveFile(length.Value);
             context.Items[AsyncAdmissionGate.ContextKey] = lease;
         }
@@ -151,7 +156,7 @@ public static class AsyncFunctionEndpoints
             context.Request,
             functionName,
             functionPath,
-            bodyOffloadThresholdBytes: options.Value.AsyncBodyOffloadThresholdBytes,
+            bodyOffloadThresholdBytes: threshold,
             queueElementId: queueElementId,
             fileSync: fileSync,
             db: db,
@@ -175,6 +180,7 @@ public static class AsyncFunctionEndpoints
             {
                 if (admission.FileId != customRequest.OffloadedFileId)
                     throw new SlimDataUnavailableException("The prepared file does not match the queued request.");
+                if (lowered) adaptive!.RequireQuorum(admission.Copies.Length);
                 await context.RequestServices.GetRequiredService<IFileAdmissionService>().CommitQueueAsync(
                     admission, functionName, queueElementId, bin,
                     new RetryInformation(defaultAsync.TimeoutRetries, defaultAsync.HttpTimeout, defaultAsync.HttpStatusRetries),
@@ -183,7 +189,7 @@ public static class AsyncFunctionEndpoints
             }
             else
             {
-                if (customRequest.OffloadedFileId is not null && fileOptions.Value.RequiredDurableCopies > 0)
+                if (customRequest.OffloadedFileId is not null && (lowered || fileOptions.Value.RequiredDurableCopies > 0))
                     throw new SlimDataUnavailableException("Durable file admission was not prepared.");
                 id = await slimFaasQueue.EnqueueAsync(
                 functionName,

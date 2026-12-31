@@ -89,6 +89,38 @@ Monitor `slimfaas_async_admission_refused_total{reason}`, `paused{budget}`,
 Excess is the largest observed since process start in messages or bytes.
 Age −1 indicates an unavailable view. Labels omit function and request IDs.
 
+## Adaptive body offload
+
+The default high watermark is zero. To try the policy on a stable three-node
+cluster, first provision independent durable Files storage on each node.
+Enable the following settings consistently across gateways.
+
+```bash
+export SlimData__Files__RequiredDurableCopies=2
+export SlimData__Files__DurableWrites=true
+export SlimFaas__AdaptiveOffload__HighBytes=67108864
+export SlimFaas__AdaptiveOffload__LowBytes=33554432
+export SlimFaas__AdaptiveOffload__MinimumBodyBytes=65536
+```
+
+Each public async submission samples its function's local applied queue
+value bytes. At or above the high watermark, new bodies at least
+`MinimumBodyBytes` use Files. At or below the low watermark the gateway
+resumes the normal body threshold. Between them it retains the last
+decision. A restart resets the decision. Already queued bodies, retries,
+callbacks and dead letters retain their original representation. Sampling
+can lag other gateways. Keep the admission budgets above the switch point
+with room for in-flight submissions, file metadata and disk headroom.
+
+The minimum is 64 KiB, capped by the normal body threshold. Small requests
+stay inline. The queue measurement excludes object overhead, Files data and
+other state. Use the existing Files budget for disk pressure. Two distinct
+durable proofs and Raft publication of the reference are required before
+HTTP 202. Outside a three-member configuration the gateway keeps the
+normal threshold. A change detected while preparing an adaptive offload
+fails the submission. Do not enable this experiment during membership
+changes. The durable Files settings also affect normal uploads.
+
 ## Architecture and lifecycle
 
 ```mermaid

@@ -19,6 +19,12 @@ public static class OptionsExtensions
                 "SlimFaas:AsyncBodyOffloadThresholdBytes must fit the bounded request-body probe.")
             .Validate(options => options.AsyncAdmission.Valid,
                 "SlimFaas:AsyncAdmission budgets must be nonnegative and ResumePercent must be between 1 and 99.")
+            .Validate(options => options.AdaptiveOffload.Valid(options.AsyncBodyOffloadThresholdBytes),
+                "AdaptiveOffload requires 0 <= LowBytes < HighBytes and a minimum body size from 64 KiB to the normal threshold.")
+            .Validate<Microsoft.Extensions.Options.IOptions<SlimData.Options.ClusterFileOptions>>(
+                (options, files) => !options.AdaptiveOffload.Enabled ||
+                    files.Value is { RequiredDurableCopies: 2, DurableWrites: true },
+                "AdaptiveOffload requires durable Files writes and two confirmed copies.")
             .Validate(ValidateStatusStreamOptions,
                 "SlimFaas:StatusStream values are invalid.")
             .Validate(ValidateMetricsScrapingOptions,

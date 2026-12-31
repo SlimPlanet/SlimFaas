@@ -80,7 +80,7 @@ while True:
         with (output / "guard.jsonl").open("x") as stream:
             while os.getppid() == parent and not (output / "guard.done").exists():
                 paths = [output, output / "state", output / "receipts", Path.cwd(),
-                         *(output / "state/data").glob("slimfaas-*")]
+                         *(output / "state/data").glob("slimfaas-*"), *(output / "state/data").glob("volume-*")]
                 volumes = {str(p): volume(p) for p in paths if p.exists()}
                 record = {"time": time.time(), "volumes": volumes, "memory": {"local": memory()}}
                 if remote:

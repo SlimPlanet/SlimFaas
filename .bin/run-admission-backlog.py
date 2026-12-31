@@ -33,6 +33,9 @@ def main():
     parser.add_argument("--payload-bytes", type=int, default=128)
     parser.add_argument("--mixed", action="store_true", help="95%% 4 KiB and 5%% 2 MiB")
     parser.add_argument("--wal-chunk-bytes", type=int, choices=[65536])
+    parser.add_argument("--adaptive-high-bytes", type=int, default=0,
+                        help="Use two durable copies and resume inline below half this queue budget")
+    parser.add_argument("--durable-files", action="store_true", help="Two durable copies without changing the threshold")
     args = parser.parse_args()
 
     # Match the HTTP feature driver's limits before creating files or starting processes.
@@ -56,7 +59,9 @@ def main():
         if args.payload_bytes not in (128, 4096, 65536, 1048576, 2097152) or (
                 messages * (108749 if args.mixed else args.payload_bytes) > 4096000000):
             parser.error("Unsupported depth payload or total body budget exceeded")
-    elif args.payload_bytes != 128 or args.mixed or args.wal_chunk_bytes:
+        if not 0 <= args.adaptive_high_bytes < 2**63:
+            parser.error("Invalid adaptive watermark")
+    elif args.payload_bytes != 128 or args.mixed or args.wal_chunk_bytes or args.adaptive_high_bytes or args.durable_files:
         parser.error("Depth options require --depth")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -100,6 +105,11 @@ def main():
         env["Workers__LocalQueueStartFile"] = str(output / "release")
         env["SlimData__SnapshotIntervalEntries"] = "500"
         env["SlimData__SnapshotIntervalBytes"] = "33554432"
+        if args.durable_files or args.adaptive_high_bytes:
+            env.update(SlimData__Files__RequiredDurableCopies="2", SlimData__Files__DurableWrites="true")
+        if args.adaptive_high_bytes:
+            env.update(SlimFaas__AdaptiveOffload__HighBytes=str(args.adaptive_high_bytes),
+                       SlimFaas__AdaptiveOffload__LowBytes=str(args.adaptive_high_bytes // 2))
     else:
         # Legacy short drain probe only. Its WAL delta requires a single snapshot window.
         env["SlimData__SnapshotIntervalEntries"] = "1000000"
@@ -107,6 +117,9 @@ def main():
     if args.offload:
         env["SlimFaas__AsyncBodyOffloadThresholdBytes"] = "1024"
     command = (["dotnet"] if runtime.suffix == ".dll" else []) + [str(runtime), "local", "up", "-f", str(manifest)]
+    if args.durable_files or args.adaptive_high_bytes:
+        command = [sys.executable, "-B", str(ROOT / ".bin/queue_depth_nodes.py"),
+                   str(output), str(runtime), str(concurrency)]
     load = ["dotnet", str(driver), "features", "--scenario", "http-async", "--functions", "chaos",
             "--node-urls", ",".join(f"http://127.0.0.1:{port}" for port in PORTS), "--output", str(output),
             "--receipts", str(receipts), "--concurrency", str(concurrency), "--messages", str(messages),

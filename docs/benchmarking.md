@@ -157,6 +157,14 @@ inodes and stops the controller on a breach. For container runs monitor
 the host backing device separately. Time to drain includes the wait for
 refreshed zero counters and file cleanup. Receipt verification follows it.
 
+Use `--durable-files` for a two-copy control, then
+`--adaptive-high-bytes 2097152` for the same setup with a 2 MiB high
+watermark and a 1 MiB low watermark. Both run the Local Raft fixture
+with a separate storage root per member, its default retry configuration
+and one HTTP target. The regular Local supervisor has a single declared
+storage identity and cannot prove a second durable copy. Three directories
+on one SSD exercise the protocol without providing independent disks.
+
 ## Three-node HTTP queue drain
 
 Publish the runtime and build the Release benchmarks driver. Use a fresh
