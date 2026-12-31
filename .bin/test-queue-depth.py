@@ -12,6 +12,14 @@ GUARD = runpy.run_path(str(Path(__file__).with_name("queue_depth_guard.py")))
 
 
 class DepthTests(unittest.TestCase):
+    def test_io_counters_follow_current_runtime_and_skip_mac_wrapper(self):
+        lines = ["[node/slimfaas-0] started pid=11", "[node/slimfaas-1] started pid=12",
+                 "[node/slimfaas-0] started pid=31", "[function/x/0] started pid=32"]
+        read = PROFILE["node_pids"]
+        self.assertEqual({0: 31, 1: 12}, read(lines, "linux"))
+        self.assertEqual({}, read(lines, "darwin"))
+        self.assertEqual({0: 33}, read(lines + ["[node/slimfaas-0] runtime pid=33"], "darwin"))
+
     def test_all_replicas_must_be_full_without_reservations(self):
         node = PROFILE["read_metrics"](b'slimdata_state_queue_items 1000000\n'
             b'slimfaas_function_queue_ready_items{function="chaos"} 1000000\n'

@@ -92,6 +92,16 @@ def io_bytes(pid):
     return None
 
 
+def node_pids(records, platform):
+    pids = {}
+    for line in records:
+        match = re.match(r"\[node/slimfaas-(\d+)\] (runtime|started) pid=(\d+)", line)
+        if match and (match[2] == "runtime" or platform == "linux"):
+            # macOS launches a wrapper. Linux starts the runtime directly.
+            pids[int(match[1])] = int(match[3])
+    return pids
+
+
 def storage(root):
     result = []
     for i in range(3):
@@ -208,12 +218,8 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                     return all(request(port, "/ready", timeout=2)[0] == 200 for port in ports)
                 chaos["wait_until"]("three nodes", ready, timeout)
                 result["restart_s" if generation else "start_s"] = time.monotonic() - start
-                pids = {}
                 with (output / "cluster.log").open(errors="replace") as records:
-                    for line in records:
-                        match = re.match(r"\[node/slimfaas-(\d+)\] runtime pid=(\d+)", line)
-                        if match:
-                            pids[int(match[1])] = int(match[2])
+                    pids = node_pids(records, sys.platform)
                 for port in ports:
                     if request(port, "/function/chaos/health", timeout=35)[0] != 200:
                         raise RuntimeError("Worker is not ready")
