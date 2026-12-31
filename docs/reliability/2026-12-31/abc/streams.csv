@@ -1,0 +1,10 @@
+run,function,published,completed,ok,deferred,retryable,held_indexes,before_lag,restored_lag,final_lag,callback,late,retained,expired
+mixed-A,depth-ack,4,4,4,0,0,33001/33001/33001,0,0,0,,,3,1
+mixed-A,depth-callback,4,4,3,1,0,33001/33001/33001,1,1,0,204,204,3,1
+mixed-A,depth-retry,4,5,4,0,1,33001/33001/33001,1,1,0,,,3,1
+mixed-B,depth-ack,4,4,4,0,0,33001/33001/33001,0,0,0,,,3,1
+mixed-B,depth-callback,4,4,3,1,0,33001/33001/33001,1,1,0,204,204,3,1
+mixed-B,depth-retry,4,5,4,0,1,33001/33001/33001,1,1,0,,,3,1
+mixed-C,depth-ack,4,4,4,0,0,33501/33501/33501,0,0,0,,,3,1
+mixed-C,depth-callback,4,4,3,1,0,33501/33501/33501,1,1,0,204,204,3,1
+mixed-C,depth-retry,4,5,4,0,1,33501/33501/33501,1,1,0,,,3,1

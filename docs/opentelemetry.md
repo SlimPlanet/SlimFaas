@@ -227,6 +227,21 @@ for the current durable state.
 
 ## SlimData local snapshots
 
+Use `slimdata_process_id` and process start time to delimit a node lifetime.
+The `slimdata_snapshot_mode` gauge is 0 for standard full snapshots, 1 for
+the Local benchmark with overlapping full writes and 2 for incremental writes.
+`slimdata_snapshot_overlap_entries_total` counts Raft entries that finish
+applying while an earlier local writer task is still outstanding.
+`slimdata_snapshot_waits_total` counts joins that observed an incomplete task.
+
+`slimdata_snapshot_block_writers_total` counts local writers using the queue
+block encoder. Compare `slimdata_snapshot_clone_attempts_total` with
+`slimdata_snapshot_clones_total` for fallback. The first snapshot on fresh
+storage has no source. Unsupported platforms can have block writers without
+clone attempts. `slimdata_snapshot_compared_bytes_total` counts the lengths
+of complete blocks submitted for equality checks. It can be nonzero even
+when no bytes are reused.
+
 The diagnostics worker samples process totals at five-second intervals.
 Use deltas within one process lifetime. `slimdata_snapshot_capture_seconds_total`
 measures immutable root capture. `slimdata_snapshot_serialize_seconds_total`

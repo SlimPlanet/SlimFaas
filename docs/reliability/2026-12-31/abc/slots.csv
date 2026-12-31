@@ -1,0 +1,13 @@
+run,phase,ports,busy,blocks
+mixed-A,idle,6101/6102/6103,0.0,0.0
+mixed-A,fill,6101/6102/6103,0.0,0.0
+mixed-A,full,6101/6102/6103,0.0,0.0
+mixed-A,drain,6101/6102/6103,0.0,0.0
+mixed-B,idle,6101/6102/6103,0.0,0.0
+mixed-B,fill,6101/6102/6103,0.0,0.0
+mixed-B,full,6101/6102/6103,0.0,0.0
+mixed-B,drain,6101/6102/6103,0.0,0.0
+mixed-C,idle,6101/6102/6103,0.0,0.0
+mixed-C,fill,6101/6102/6103,0.0,0.0
+mixed-C,full,6101/6102/6103,0.0,0.0
+mixed-C,drain,6101/6102/6103,0.0,0.0

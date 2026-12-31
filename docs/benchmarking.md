@@ -128,7 +128,10 @@ scenario below to evaluate coordination.
 
 ## Simultaneous queue depth
 
-The [31 December qualification](reliability/2026-12-31/queue-depth.md)
+The [three-mode qualification](reliability/2026-12-31/snapshot-modes.md)
+records the standard, overlapping full and incremental million-message
+runs, including shared-cluster Streams and HTTP probes.
+The earlier [31 December qualification](reliability/2026-12-31/queue-depth.md)
 records simultaneous depth, full-cluster restart and receipt verification.
 See the [replay commands](reliability/2026-12-31/depth/REPLAY.md) for
 WAL, pressure, snapshots, disk faults and paired historical controls.
