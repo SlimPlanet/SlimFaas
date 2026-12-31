@@ -103,9 +103,11 @@ def node_pids(records, platform):
 
 
 def verify_node(node, mode, pid):
-    if node.get("slimdata_process_id") != pid or node.get("slimdata_snapshot_mode") != "ABC".index(mode):
+    if node.get("slimdata_process_id") != pid or node.get("slimdata_snapshot_mode") != "ABCD".index(mode):
         raise ValueError(f"Unexpected runtime or snapshot mode for pid {pid}, expected {mode}")
-    counters = ["clone_attempts", "clones", "block_writers", "compared_bytes", "reused_bytes"]
+    counters = ["clone_attempts", "clones", "compared_bytes", "reused_bytes"]
+    if mode in ("A", "B"):
+        counters.extend(["block_writers", "written_blocks"])
     if mode == "A":
         counters.append("overlap_entries")
     if mode != "C" and any(node.get(f"slimdata_snapshot_{key}_total") != 0 for key in counters):
@@ -329,6 +331,9 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                         raise
                 if traffic:
                     traffic.close()
+    if (args.snapshot_mode == "D" and args.payload_bytes == 128 and count >= 10000 and
+            any(not node.get("slimdata_snapshot_written_blocks_total") for node in result["drained"]["nodes"])):
+        raise ValueError("D needs positive block writes on every member during drain")
     result.update(reconcile(db, receipts))
     result["Integrity"] = result["received"] == count and not any(
         result[k] for k in ("invalid", "missing", "duplicate"))

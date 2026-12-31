@@ -210,6 +210,9 @@ public sealed class SlimDataSnapshotSerializerTests
         using var blocks = new QueueSnapshotBlocks(null);
         await SlimDataSnapshotSerializer.WriteAsync(IAsyncBinaryWriter.Create(stream, new byte[256]),
             snapshot, CancellationToken.None, blocks);
+        Assert.True(blocks.WrittenBlocks > 0);
+        Assert.Equal(0, blocks.ComparedBytes);
+        Assert.Equal(0, blocks.ReusedBytes);
         Assert.Equal(expected, stream.ToArray());
     }
 

@@ -25,13 +25,15 @@ public sealed partial class SlimPersistentState
     private long _snapshotAppliedIndex;
     private volatile StateSnapshot? _committedSnapshot;
     private volatile Task<SnapshotPersistence>? _snapshottingProcess;
-    private readonly bool _incrementalSnapshots;
-    private readonly bool _overlapSnapshots;
+    private enum SnapshotMode { Standard, OverlappingFull, Incremental, SequentialBlocks }
+    private readonly SnapshotMode _snapshotMode;
+    private long _blocksWritten;
+    internal long BlocksWritten => Volatile.Read(ref _blocksWritten);
     private long _overlappedEntries, _writerWaits, _cloneAttempts, _clones, _comparedBytes, _blockWriters;
     internal Func<bool, CancellationToken, Task>? BeforeSnapshotFlush { get; init; }
 
     internal (int Mode, long Overlap, long Waits, long Attempts, long Clones, long Compared, long Blocks) SnapshotPath =>
-        (_incrementalSnapshots ? 2 : _overlapSnapshots ? 1 : 0, Volatile.Read(ref _overlappedEntries),
+        ((int)_snapshotMode, Volatile.Read(ref _overlappedEntries),
          Volatile.Read(ref _writerWaits), Volatile.Read(ref _cloneAttempts), Volatile.Read(ref _clones),
          Volatile.Read(ref _comparedBytes), Volatile.Read(ref _blockWriters));
     private long _captureTime, _serializeTime, _flushTime, _publishTime, _restoreTime, _waitTime;
@@ -98,7 +100,7 @@ public sealed partial class SlimPersistentState
 
     private async ValueTask<long> ApplyAndSnapshotAsync(LogEntry entry, CancellationToken token)
     {
-        if (!_overlapSnapshots || _snapshottingProcess is { IsCompleted: true })
+        if (_snapshotMode == SnapshotMode.Standard || _snapshottingProcess is { IsCompleted: true })
             await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
         bool capture = await ApplyAsync(entry, token).ConfigureAwait(false);
         if (_snapshottingProcess is { IsCompleted: false })
@@ -147,6 +149,7 @@ public sealed partial class SlimPersistentState
             Interlocked.Add(ref _publishTime, Stopwatch.GetElapsedTime(publish).Ticks);
             Interlocked.Add(ref _publishedBytes, writer.Destination.Length);
             Interlocked.Add(ref _reusedBytes, writer.ReusedBytes);
+            Interlocked.Add(ref _blocksWritten, writer.Blocks?.WrittenBlocks ?? 0);
             Interlocked.Increment(ref _publishedCount);
         }
         else
@@ -158,8 +161,9 @@ public sealed partial class SlimPersistentState
     private async Task<SnapshotPersistence> CreateSnapshotAsync(long index, long term,
         SlimDataStateSnapshot frozen, CancellationToken token)
     {
-        string? source = _incrementalSnapshots ? _committedSnapshot?.File.FullName : null;
-        SnapshotPersistence writer = new(SnapshotFile(index, term), 0L, incremental: _incrementalSnapshots, source: source);
+        bool blocksEnabled = _snapshotMode is SnapshotMode.Incremental or SnapshotMode.SequentialBlocks;
+        string? source = _snapshotMode == SnapshotMode.Incremental ? _committedSnapshot?.File.FullName : null;
+        SnapshotPersistence writer = new(SnapshotFile(index, term), 0L, incremental: blocksEnabled, source: source);
         try
         {
             if (writer.CloneAttempted) Interlocked.Increment(ref _cloneAttempts);

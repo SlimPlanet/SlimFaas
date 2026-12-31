@@ -30,6 +30,7 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
     internal static bool SupportsClone => OperatingSystem.IsMacOS() ||
         (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64);
 
+    internal long WrittenBlocks { get; private set; }
     internal long ComparedBytes { get; private set; }
     internal long ReusedBytes { get; private set; }
 
@@ -75,6 +76,7 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
         else
         {
             await writer.WriteAsync(_buffer.AsMemory(0, length), null, token).ConfigureAwait(false);
+            WrittenBlocks++;
         }
         _block.Position = 0;
     }

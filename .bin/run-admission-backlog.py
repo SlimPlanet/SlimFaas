@@ -34,7 +34,7 @@ def main():
     parser.add_argument("--mixed", action="store_true", help="95%% 4 KiB and 5%% 2 MiB")
     parser.add_argument("--wal-chunk-bytes", type=int, choices=[65536])
     snapshots = parser.add_mutually_exclusive_group()
-    snapshots.add_argument("--snapshot-mode", choices=["A", "B", "C"], help="Full, overlapped full, incremental")
+    snapshots.add_argument("--snapshot-mode", choices=list("ABCD"), help="Full, overlapped full, incremental, sequential blocks")
     snapshots.add_argument("--incremental", action="store_true", help="Enable overlapped, copy-on-write snapshots")
     parser.add_argument("--chunked", action="store_true", help="Send depth bodies without Content-Length")
     parser.add_argument("--durable-files", action="store_true", help="Two durable copies without changing the threshold")
@@ -130,6 +130,7 @@ def main():
         env["SlimData__SnapshotIntervalBytes"] = "33554432"
         args.snapshot_mode = args.snapshot_mode or ("C" if args.incremental else "A")
         env["SlimData__IncrementalSnapshots"] = str(args.snapshot_mode == "C").lower()
+        env["SLIMFAAS_BENCHMARK_SNAPSHOT"] = args.snapshot_mode
         env["SLIMFAAS_BENCHMARK_FULL_OVERLAP"] = "1" if args.snapshot_mode == "B" else "0"
         if args.durable_files:
             env.update(SlimData__Files__RequiredDurableCopies="2", SlimData__Files__DurableWrites="true")

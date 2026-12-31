@@ -114,11 +114,12 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
             configuration.GetValue(SnapshotIntervalBytes, DefaultSnapshotIntervalBytes),
             logger)
     {
-        _incrementalSnapshots = configuration.GetValue(IncrementalSnapshots, false);
-        // Only the Local benchmark needs overlap without the incremental encoder.
-        _overlapSnapshots = _incrementalSnapshots ||
-            (configuration["SlimFaas:Orchestrator"] is "Process" or "Local" &&
-             configuration["SLIMFAAS_BENCHMARK_FULL_OVERLAP"] == "1");
+        bool local = configuration["SlimFaas:Orchestrator"] is "Process" or "Local";
+        _snapshotMode = configuration.GetValue(IncrementalSnapshots, false) ? SnapshotMode.Incremental
+            : !local ? SnapshotMode.Standard
+            : configuration["SLIMFAAS_BENCHMARK_SNAPSHOT"] == "D" ? SnapshotMode.SequentialBlocks
+            : configuration["SLIMFAAS_BENCHMARK_FULL_OVERLAP"] == "1" ? SnapshotMode.OverlappingFull
+            : SnapshotMode.Standard;
     }
 
     private SlimPersistentState(

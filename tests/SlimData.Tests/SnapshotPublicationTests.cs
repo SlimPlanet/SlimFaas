@@ -17,6 +17,7 @@ public sealed class SnapshotPublicationTests
             [SlimPersistentState.IncrementalSnapshots] = (mode == 2).ToString(),
             [SlimPersistentState.SnapshotIntervalEntries] = "2",
             ["SlimFaas:Orchestrator"] = "Process",
+            ["SLIMFAAS_BENCHMARK_SNAPSHOT"] = ((char)('A' + mode)).ToString(),
             ["SLIMFAAS_BENCHMARK_FULL_OVERLAP"] = mode == 1 ? "1" : "0"
         }).Build();
 
@@ -27,6 +28,12 @@ public sealed class SnapshotPublicationTests
     [InlineData(1, 2)]
     [InlineData(2, 0)]
     [InlineData(2, 1)]
+    [InlineData(0, 3)]
+    [InlineData(1, 3)]
+    [InlineData(2, 3)]
+    [InlineData(3, 0)]
+    [InlineData(3, 1)]
+    [InlineData(3, 2)]
     public async Task Only_overlapping_modes_apply_during_flush_and_all_modes_replay_the_same_WAL(int mode, int reader)
     {
         string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
@@ -56,7 +63,7 @@ public sealed class SnapshotPublicationTests
                 Task? fourth = null;
                 try
                 {
-                    Assert.Equal(mode == 2, await entered.Task.WaitAsync(deadline.Token));
+                    Assert.Equal(mode is 2 or 3, await entered.Task.WaitAsync(deadline.Token));
                     Assert.Equal(mode, state.SnapshotPath.Mode);
                     if (mode != 0)
                     {
@@ -81,7 +88,7 @@ public sealed class SnapshotPublicationTests
                 Assert.Equal(1, snapshot.Term);
                 Assert.Equal(1, state.SnapshotTotals.Count);
                 Assert.True(state.SnapshotTotals.Flush > 0);
-                if (mode != 2)
+                if (mode < 2)
                 {
                     Assert.Equal(0, state.SnapshotPath.Blocks);
                     Assert.Equal(0, state.SnapshotPath.Attempts);
@@ -103,6 +110,7 @@ public sealed class SnapshotPublicationTests
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
+    [InlineData(3)]
     public async Task Interrupted_local_writer_leaves_only_replayable_WAL(int mode)
     {
         string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());

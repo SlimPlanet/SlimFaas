@@ -35,8 +35,14 @@ class DepthTests(unittest.TestCase):
         verify = PROFILE["verify_node"]
         node = {"slimdata_snapshot_mode": 1, "slimdata_process_id": 42}
         node.update({f"slimdata_snapshot_{name}_total": 0 for name in
-                     ("clone_attempts", "clones", "block_writers", "compared_bytes", "reused_bytes")})
+                     ("clone_attempts", "clones", "block_writers", "written_blocks", "compared_bytes", "reused_bytes")})
         verify(node, "B", 42)
+        sequential = node | {"slimdata_snapshot_mode": 3, "slimdata_snapshot_block_writers_total": 1,
+                             "slimdata_snapshot_written_blocks_total": 13}
+        verify(sequential, "D", 42)
+        for key in ("clone_attempts", "clones", "compared_bytes", "reused_bytes"):
+            with self.assertRaises(ValueError):
+                verify(sequential | {f"slimdata_snapshot_{key}_total": 1}, "D", 42)
         for key in node:
             with self.assertRaises(ValueError):
                 verify(node | {key: 99}, "B", 42)
