@@ -1,0 +1,253 @@
+"""Orchestrate the depth profile of run-admission-backlog.py. Never resume a partial run."""
+import csv
+import ctypes
+import json
+import os
+import re
+from pathlib import Path
+import runpy
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+GUARD = Path(__file__).with_name("queue_depth_guard.py")
+budget = runpy.run_path(str(GUARD))["budget"]
+
+
+def accepted(db, path, count, size, mixed):
+    db.execute("PRAGMA cache_size=-8192")
+    db.execute("PRAGMA temp_store=FILE")
+    db.execute("CREATE TABLE expected(id INTEGER PRIMARY KEY, element TEXT UNIQUE, bytes INTEGER, "
+               "digest TEXT, ticks INTEGER, seen INTEGER DEFAULT 0)")
+    with path.open() as stream:
+        for index, gateway, status, element, length, digest, ticks in csv.reader(stream):
+            key = int(index)
+            expected = 2097152 if mixed and key % 20 == 19 else size
+            if (not 0 <= key < count or int(gateway) != key % 3 or status != "202" or
+                    int(length) != expected or str(uuid.UUID(element)) != element or
+                    len(bytes.fromhex(digest)) != 32 or int(ticks) <= 0):
+                raise ValueError(f"Bad acceptance for request {index}")
+            db.execute("INSERT INTO expected VALUES (?,?,?,?,?,0)", (key, element, expected, digest, int(ticks)))
+    if db.execute("SELECT COUNT(*) FROM expected").fetchone()[0] != count:
+        raise ValueError("Incomplete acceptance journal")
+    db.commit()
+
+
+def reconcile(db, directory):
+    totals = dict(received=0, duplicate=0, invalid=0)
+    for journal in directory.glob("receipts-*.jsonl"):
+        with journal.open() as stream:
+            for line in stream:
+                item = json.loads(line)
+                row = db.execute("SELECT element, bytes, digest, seen FROM expected WHERE id=?", (item["id"],)).fetchone()
+                if (not row or item["function"] != "chaos" or item["status"] != 200 or
+                        row[:3] != (item["element_id"], item["bytes"], item["sha256"])):
+                    totals["invalid"] += 1
+                elif row[3]:
+                    totals["duplicate"] += 1
+                else:
+                    db.execute("UPDATE expected SET seen=1 WHERE id=?", (item["id"],))
+                    totals["received"] += 1
+    totals["missing"] = db.execute("SELECT COUNT(*) FROM expected WHERE seen=0").fetchone()[0]
+    return totals
+
+
+def read_metrics(raw):
+    values = {}
+    for line in raw.decode().splitlines():
+        if line.startswith("#") or not line:
+            continue
+        key, _, value = line.partition(" ")
+        if key.endswith('{function="chaos"}'):
+            key = key.split("{")[0]
+        if "{" not in key and key.startswith(("slimdata_state_", "slimdata_snapshot_", "slimdata_process_",
+                "slimdata_wal_", "slimfaas_function_queue_", "process_", "dotnet_totalmemory",
+                "dotnet_gc_allocated", "slimdata_raft_applied", "slimdata_raft_has_leader")):
+            values[key] = float(value)
+    return values
+
+
+def at_depth(nodes, expected):
+    return len(nodes) == 3 and all(
+        n.get("slimdata_state_queue_items") == n.get("slimfaas_function_queue_ready_items") == expected and
+        n.get("slimfaas_function_queue_in_flight_items") == n.get("slimfaas_function_queue_retry_pending_items") == 0
+        for n in nodes)
+
+
+def io_bytes(pid):
+    """Kernel accounting for the process. This excludes writes by other processes."""
+    if sys.platform == "darwin":
+        # Darwin rusage_info_v2 ends with two 64-bit counters after UUID and 16 fields.
+        info = (ctypes.c_uint64 * 20)()
+        if ctypes.CDLL(None).proc_pid_rusage(pid, 2, ctypes.byref(info)) == 0:
+            return info[19]
+    elif sys.platform == "linux":
+        path = Path("/proc") / str(pid) / "io"
+        data = dict(line.split(": ") for line in path.read_text().splitlines())
+        return int(data["write_bytes"])
+    return None
+
+
+def storage(root):
+    result = []
+    for i in range(3):
+        data = root / "state/data" / f"slimfaas-{i}"
+        if not data.is_dir():
+            raise ValueError(f"Missing node {i}")
+        total = allocated = files = snapshots = 0
+        for path in data.rglob("*"):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            total += info.st_size
+            allocated += info.st_blocks * 512
+            if path.parent.name == "files" and path.suffix == ".bin":
+                files += 1
+            if path.name.replace("-", "").isdigit() and "-" in path.name:
+                snapshots += info.st_size
+        result.append(dict(bytes=total, allocated=allocated, files=files, snapshots=snapshots))
+    return result
+
+
+def campaign(args, output, ports, chaos, command, load, env, count, timeout):
+    size = args.payload_bytes
+    estimate = budget(count, size, args.mixed)
+    files = 3 * count if size > 1048576 else 3 * (count // 20 if args.mixed else 0)
+    guard = subprocess.Popen([sys.executable, "-B", str(GUARD), str(output), str(os.getpid()), str(estimate),
+                              str(files), str(int(time.time()) + 3 * timeout + 180)], start_new_session=True)
+    try:
+        for _ in range(150):
+            if guard.poll() is not None:
+                raise RuntimeError("Preflight failed, see INCOMPLETE")
+            if (output / "guard.ready").exists():
+                break
+            time.sleep(.1)
+        else:
+            raise TimeoutError("Guard startup timed out")
+        if args.wal_chunk_bytes:
+            runpy.run_path(str(Path(__file__).with_name("run-platform-workload.py")))["prepare_fresh_wal"](
+                output / "state", args.wal_chunk_bytes)
+        with tempfile.TemporaryDirectory(dir=output) as temp:
+            db = sqlite3.connect(Path(temp) / "index")
+            try:
+                result = run(args, output, ports, chaos, command, load, env, count, timeout, guard, db)
+            finally:
+                db.close()
+        if guard.poll() is not None:
+            raise RuntimeError("Guard exited early")
+    finally:
+        (output / "guard.done").touch()
+        guard.wait(timeout=12)
+    if guard.returncode or (output / "INCOMPLETE").exists():
+        raise RuntimeError("Resource guard interrupted campaign")
+    (output / "feature-results.json").write_text(json.dumps(result, indent=2))
+    return result["Integrity"]
+
+
+def run(args, output, ports, chaos, command, load, env, count, timeout, guard, db):
+    request = chaos["request"]
+    receipts = output / "receipts"
+    result = {"messages": count, "size": args.payload_bytes, "mixed": args.mixed, "Integrity": False}
+    deadline = time.time() + 3 * timeout + 180
+    with (output / "samples.jsonl").open("x") as samples, (output / "cluster.log").open("x") as log:
+        def monitor(phase):
+            if guard.poll() is not None or cluster.poll() is not None or time.time() > deadline:
+                raise RuntimeError("Cluster or resource guard lost")
+            nodes = []
+            for i, port in enumerate(ports):
+                status, _, raw = request(port, "/metrics", timeout=5)
+                if status != 200:
+                    raise RuntimeError("Missing node metrics")
+                node = read_metrics(raw)
+                if i in pids:
+                    node["pid"] = pids[i]
+                    node["kernel_write_bytes"] = io_bytes(pids[i])
+                nodes.append(node)
+            record = dict(time=time.time(), phase=phase, pid=os.getpid(), deadline=deadline, nodes=nodes)
+            print(json.dumps(record), file=samples, flush=True)
+            (output / "heartbeat.json").write_text(json.dumps(record))
+            return nodes
+
+        def barrier(phase, expected):
+            until = time.monotonic() + timeout
+            while time.monotonic() < until:
+                nodes = monitor(phase)
+                if at_depth(nodes, expected):
+                    disk = storage(output)
+                    if expected and any(receipts.glob("receipts-*.jsonl")):
+                        raise ValueError("Early delivery")
+                    if expected or not any(d["files"] for d in disk):
+                        result[phase] = dict(nodes=nodes, disk=disk, time=time.time())
+                        (output / (phase + ".json")).write_text(json.dumps(result[phase]))
+                        return
+                time.sleep(.75)
+            raise TimeoutError(phase)
+
+        for generation in range(2):
+            start = time.monotonic()
+            cluster = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+            try:
+                def ready():
+                    if cluster.poll() is not None or guard.poll() is not None:
+                        raise RuntimeError("Startup failed")
+                    return all(request(port, "/ready", timeout=2)[0] == 200 for port in ports)
+                chaos["wait_until"]("three nodes", ready, timeout)
+                result["restart_s" if generation else "start_s"] = time.monotonic() - start
+                pids = {}
+                with (output / "cluster.log").open(errors="replace") as records:
+                    for line in records:
+                        match = re.match(r"\[node/slimfaas-(\d+)\] runtime pid=(\d+)", line)
+                        if match:
+                            pids[int(match[1])] = int(match[2])
+                for port in ports:
+                    if request(port, "/function/chaos/health", timeout=35)[0] != 200:
+                        raise RuntimeError("Worker is not ready")
+                if not generation:
+                    barrier("empty", 0)
+                    client = subprocess.Popen(load)
+                    try:
+                        end = time.monotonic() + timeout
+                        while client.poll() is None:
+                            monitor("fill")
+                            if time.monotonic() > end:
+                                raise TimeoutError("fill")
+                            time.sleep(.75)
+                    finally:
+                        if client.poll() is None:
+                            client.terminate()
+                            try:
+                                client.wait(timeout=8)
+                            except subprocess.TimeoutExpired:
+                                client.kill()
+                                client.wait()
+                    if client.returncode:
+                        raise RuntimeError("Fill failed, retain journal")
+                    result["fill_s"] = float((output / "fill-seconds").read_text())
+                    accepted(db, output / "accepted.csv", count, args.payload_bytes, args.mixed)
+                    barrier("full", count)
+                else:
+                    barrier("restored", count)
+                    start = time.monotonic()
+                    (output / "release").touch(exist_ok=False)
+                    barrier("drained", 0)
+                    result["drain_s"] = time.monotonic() - start
+            finally:
+                if cluster.poll() is None:
+                    cluster.send_signal(signal.SIGINT)
+                    try:
+                        cluster.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(cluster.pid, signal.SIGTERM)
+                        cluster.wait(timeout=10)
+                        raise
+    result.update(reconcile(db, receipts))
+    result["Integrity"] = result["received"] == count and not any(
+        result[k] for k in ("invalid", "missing", "duplicate"))
+    result["http_ms"] = [db.execute("SELECT ticks FROM expected ORDER BY ticks LIMIT 1 OFFSET ?",
+                        ((count * p - 1) // 100,)).fetchone()[0] / 10000 for p in (50, 95, 99)]
+    return result

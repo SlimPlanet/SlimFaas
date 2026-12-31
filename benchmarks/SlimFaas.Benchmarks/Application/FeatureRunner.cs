@@ -19,6 +19,8 @@ internal static class FeatureRunner
     internal static async Task<int> RunAsync(CommandArguments arguments)
     {
         string scenario = arguments.Get("scenario", "streams");
+        if (scenario == "queue-depth")
+            return await QueueDepthRunner.FillAsync(arguments);
         if (scenario is not ("streams" or "jobs" or "ws-sync" or "ws-async" or "http-async" or "ws-events"))
             throw new ArgumentException("--scenario must be streams, jobs, ws-sync, ws-async, http-async or ws-events.");
         IReadOnlyList<Uri> nodes = arguments.GetUriList("node-urls", "http://127.0.0.1:31021");

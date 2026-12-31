@@ -109,6 +109,14 @@ def handler(journal, repair):
             attempt = int(self.headers.get("SlimFaas-Try-Number", "0"))
             request_id = self.headers.get("X-Chaos-Id", "")
             expected = self.headers.get("X-Chaos-Sha256", digest)
+            if os.environ.get("CHAOS_DEPTH") == "1":
+                # The worker is gated before reservation. Never hold a request here.
+                status = 200 if digest == self.headers.get("X-Chaos-Sha256") else 422
+                journal.append({"id": request_id, "bytes": size, "sha256": digest,
+                                "element_id": self.headers.get("SlimFaas-Element-Id", ""),
+                                "attempt": attempt, "status": status})
+                self.respond(status, {})
+                return
             receipt = {"id": request_id, "bytes": size, "sha256": digest,
                        "expected_sha256": expected, "attempt": attempt,
                        "last_try": self.headers.get("Slimfaas-Last-Try", ""),

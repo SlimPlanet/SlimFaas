@@ -107,6 +107,7 @@ internal static class BenchmarkCli
                     [--warmup-messages 0] [--distribution balanced|skewed] [--direct-url <worker-url>]
                     [--repetition 1] [--build <commit>] [--mode Default|Local|Strict] [--receipts <directory>]
           features --scenario streams|jobs|ws-sync|ws-async|http-async|ws-events --receipts <directory>
+          features --scenario queue-depth --messages <3..1000000> --node-urls <three gateways> --output <directory>
                    [--node-urls <urls>] [--functions <names>] [--messages 200]
                    [--payload-bytes 4096] [--concurrency 1] [--output artifacts/features]
           sdk-target --url <ws-url> --function <name> --receipts <directory>

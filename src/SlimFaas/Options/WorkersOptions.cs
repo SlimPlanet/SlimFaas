@@ -12,6 +12,9 @@ public class WorkersOptions
     /// </summary>
     public int QueuesDelayMilliseconds { get; set; } = 10;
 
+    /// <summary>Local process mode only. Wait for this file before reserving any HTTP queue work.</summary>
+    public string? LocalQueueStartFile { get; set; }
+
     /// <summary>
     /// Delay in milliseconds for the jobs worker
     /// </summary>

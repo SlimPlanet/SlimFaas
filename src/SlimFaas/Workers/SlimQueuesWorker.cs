@@ -67,7 +67,8 @@ public class SlimQueuesWorker(
     NetworkActivityTracker activityTracker,
     SlimDataQueueSignal? queueSignal = null,
     SlimFaas.DeadLetters.DeadLetterService? deadLetters = null,
-    HttpAdmission? admission = null)
+    HttpAdmission? admission = null,
+    IOptions<SlimFaasOptions>? runtimeOptions = null)
     : BackgroundService
 {
     public const string SlimfaasElementId = "SlimFaas-Element-Id";
@@ -104,6 +105,12 @@ public class SlimQueuesWorker(
     {
         long observedSignalVersion = _initialSignalVersion;
         await slimDataStatus.WaitForReadyAsync().ConfigureAwait(false);
+        if (runtimeOptions?.Value.Orchestrator == "Process" &&
+            workersOptions.Value.LocalQueueStartFile is { Length: > 0 } release)
+        {
+            while (!File.Exists(release))
+                await Task.Delay(100, stoppingToken).ConfigureAwait(false);
+        }
         var processingRequests = new Dictionary<string, Dictionary<string, TrackedHttpRequest>>(StringComparer.Ordinal);
         var awaiting202Requests = new Dictionary<string, List<Awaiting202Request>>(StringComparer.Ordinal);
         var progressByFunction = new Dictionary<string, DispatchProgress>(StringComparer.Ordinal);

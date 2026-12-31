@@ -126,6 +126,37 @@ Cycle latency includes pop and settlement. Neither simulated batches nor
 single-replica latency measure Raft network traffic. Use the three-node
 scenario below to evaluate coordination.
 
+## Simultaneous queue depth
+
+Build the Release driver and publish the Local runtime from the same checkout.
+Use a fresh directory per run. On a Mac with a running Podman machine, include
+the VM in the watchdog as follows.
+
+```bash
+QUEUE_WATCH_VM=1 python3 -B .bin/run-admission-backlog.py --depth \
+  --runtime artifacts/native/SlimFaas --messages 10000 --payload-bytes 128 \
+  --concurrency 32 --timeout 7200 --output artifacts/depth/first
+```
+
+In Local process mode, `Workers__LocalQueueStartFile` gates the HTTP queue
+worker before its first reservation. The controller creates that file only
+after a full restart and a second check of ready, in-flight, retry and total
+counts on all three nodes. It keeps the 500-entry and 32 MiB production
+snapshot triggers. The driver requires HTTP 202 from three gateways and a
+unique element ID per request. A disk-backed SQLite index joins the sender
+journal to independent fsynced receipts by request ID, element ID, length
+and SHA-256. Inspect `status.json`, the four boundary files, `samples.jsonl`,
+`guard.jsonl` and `feature-results.json`. A partial run stays failed.
+
+Use 3 to 1,000,000 messages with 128, 4096, 65536, 1048576 or 2097152 bytes.
+For a 95/5 mix add `--mixed --payload-bytes 4096` and use multiples of 20.
+The total payload cap is 4,096,000,000 bytes. Add `--wal-chunk-bytes 65536`
+only on fresh storage. The separate guard budgets three replicas, snapshots,
+files, WAL and journals above 80 GB available, monitors memory, swap and
+inodes and stops the controller on a breach. For container runs monitor
+the host backing device separately. Time to drain includes the wait for
+refreshed zero counters and file cleanup. Receipt verification follows it.
+
 ## Three-node HTTP queue drain
 
 Publish the runtime and build the Release benchmarks driver. Use a fresh

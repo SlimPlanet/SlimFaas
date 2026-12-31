@@ -29,6 +29,10 @@ def main():
     parser.add_argument("--messages", default="1000")
     parser.add_argument("--concurrency", default="32")
     parser.add_argument("--timeout", default="300")
+    parser.add_argument("--depth", action="store_true", help="Suspend Local reservations, fill and restart before drain")
+    parser.add_argument("--payload-bytes", type=int, default=128)
+    parser.add_argument("--mixed", action="store_true", help="95%% 4 KiB and 5%% 2 MiB")
+    parser.add_argument("--wal-chunk-bytes", type=int, choices=[65536])
     args = parser.parse_args()
 
     # Match the HTTP feature driver's limits before creating files or starting processes.
@@ -41,9 +45,19 @@ def main():
             parser.error(f"{name} must be between 1 and {maximum}")
         return number
 
-    messages = bounded("--messages", args.messages, 50000)
-    concurrency = bounded("--concurrency", args.concurrency, 1024)
+    messages = bounded("--messages", args.messages, 1000000 if args.depth else 50000)
+    concurrency = bounded("--concurrency", args.concurrency, 128 if args.depth else 1024)
     timeout = bounded("--timeout", args.timeout, 7200)
+    if args.depth:
+        if messages < 3 or args.offload or args.deferred or args.dlq:
+            parser.error("--depth requires at least three requests and ordinary async completion")
+        if args.mixed and (args.payload_bytes != 4096 or messages % 20):
+            parser.error("--mixed requires --payload-bytes 4096 and complete groups of 20")
+        if args.payload_bytes not in (128, 4096, 65536, 1048576, 2097152) or (
+                messages * (108749 if args.mixed else args.payload_bytes) > 4096000000):
+            parser.error("Unsupported depth payload or total body budget exceeded")
+    elif args.payload_bytes != 128 or args.mixed or args.wal_chunk_bytes:
+        parser.error("Depth options require --depth")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     def record_status(passed):
@@ -68,6 +82,8 @@ def main():
     if args.mode != "Default":
         annotations["SlimFaas/Admission"] = json.dumps({"Sync": {"Mode": args.mode}})
     environment = {"CHAOS_FUNCTION": "chaos", "CHAOS_RELEASE_FILE": str(output / "release")}
+    if args.depth:
+        environment = {"CHAOS_FUNCTION": "chaos", "CHAOS_DEPTH": "1"}
     if args.deferred:
         environment["CHAOS_CALLBACK_URL"] = "http://127.0.0.1:30120/async-function-callback/chaos"
     manifest.write_text(CHAOS["manifest_yaml"]({
@@ -80,9 +96,14 @@ def main():
                                 "workingDirectory": str(ROOT), "environment": environment, "annotations": annotations}}
     }))
     env = os.environ.copy()
-    # Avoid resetting the bytes-since-snapshot gauge between drain boundaries.
-    env["SlimData__SnapshotIntervalEntries"] = "1000000"
-    env["SlimData__SnapshotIntervalBytes"] = "1073741824"
+    if args.depth:
+        env["Workers__LocalQueueStartFile"] = str(output / "release")
+        env["SlimData__SnapshotIntervalEntries"] = "500"
+        env["SlimData__SnapshotIntervalBytes"] = "33554432"
+    else:
+        # Legacy short drain probe only. Its WAL delta requires a single snapshot window.
+        env["SlimData__SnapshotIntervalEntries"] = "1000000"
+        env["SlimData__SnapshotIntervalBytes"] = "1073741824"
     if args.offload:
         env["SlimFaas__AsyncBodyOffloadThresholdBytes"] = "1024"
     command = (["dotnet"] if runtime.suffix == ".dll" else []) + [str(runtime), "local", "up", "-f", str(manifest)]
@@ -90,6 +111,10 @@ def main():
             "--node-urls", ",".join(f"http://127.0.0.1:{port}" for port in PORTS), "--output", str(output),
             "--receipts", str(receipts), "--concurrency", str(concurrency), "--messages", str(messages),
             "--payload-bytes", "2048" if args.offload else "128", "--drain-timeout", str(timeout)]
+    if args.depth:
+        load[load.index("http-async")] = "queue-depth"
+        load[load.index("--payload-bytes") + 1] = str(args.payload_bytes)
+        load.extend(["--mixed", str(int(args.mixed))])
     deadline = time.time() + timeout + 360
     def check(phase):
         (output / "heartbeat.json").write_text(json.dumps({"pid": os.getpid(), "phase": phase, "deadline": deadline}))
@@ -97,6 +122,11 @@ def main():
             raise RuntimeError("Campaign disk or time boundary reached")
     (output / "inputs.json").write_text(json.dumps({"args": sys.argv, "command": command, "load": load,
         "hashes": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (runtime, driver, fixture, manifest)}}))
+    if args.depth:
+        profile = runpy.run_path(str(ROOT / ".bin/queue_depth.py"))
+        passed = profile["campaign"](args, output, PORTS, CHAOS, command, load, env, messages, timeout)
+        record_status(passed)
+        return int(not passed)
     check("startup")
     with (output / "cluster.log").open("w") as log:
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
