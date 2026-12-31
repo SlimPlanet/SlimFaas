@@ -325,6 +325,78 @@ public sealed class FeatureEvidenceTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    [Theory]
+    [InlineData(0, true, "OBSERVED")]
+    [InlineData(1, true, "FAIL")]
+    [InlineData(0, false, "INCONCLUSIVE")]
+    public async Task Depth_report_separates_process_generations_and_checks_the_restore_barrier(
+        int inFlight, bool samples, string expected)
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            static object Boundary(int time, int generation, int count, int reserved = 0) => new
+            {
+                time,
+                nodes = Enumerable.Range(1, 3).Select(i => new
+                {
+                    pid = generation + i, slimdata_process_id = generation + i, slimdata_snapshot_mode = 1,
+                    process_cpu_seconds_total = time, process_working_set_bytes = 1048576,
+                    slimdata_state_queue_items = count, slimfaas_function_queue_ready_items = count,
+                    slimfaas_function_queue_in_flight_items = reserved, slimfaas_function_queue_retry_pending_items = 0
+                })
+            };
+            var empty = Boundary(1, 0, 0);
+            var full = Boundary(3, 0, 100);
+            var restored = Boundary(10, 10, 100, inFlight);
+            var drained = Boundary(14, 10, 0);
+            await File.WriteAllTextAsync(Path.Combine(directory, "feature-results.json"), JsonSerializer.Serialize(new
+            {
+                mode = "B", messages = 100, received = 100, size = 128, Integrity = true,
+                missing = 0, duplicate = 0, invalid = 0, http_ms = new[] { 1, 2, 3 }, fill_s = 2, drain_s = 4,
+                empty, full, restored, drained
+            }));
+            if (samples)
+                await File.WriteAllLinesAsync(Path.Combine(directory, "samples.jsonl"),
+                    new[] { empty, full, restored, drained }.Select(item => JsonSerializer.Serialize(item)));
+            string output = Path.Combine(directory, "export.md");
+            await CampaignReport.WriteAsync(directory, output);
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            var rows = report.RootElement.GetProperty("Rows");
+            Assert.Equal(2, rows.GetArrayLength());
+            Assert.Equal(expected, report.RootElement.GetProperty("Verdict").GetString());
+            Assert.Equal(50, rows[0].GetProperty("Rate").GetDouble());
+            Assert.Equal(25, rows[1].GetProperty("DeliveredPerSecond").GetDouble());
+            Assert.Equal(JsonValueKind.Null, rows[1].GetProperty("P99Milliseconds").ValueKind);
+            if (samples)
+            {
+                Assert.Equal(120, rows[1].GetProperty("CpuMillisecondsPerOperation").GetDouble());
+                Assert.Equal(3, rows[1].GetProperty("PeakWorkingSetMiB").GetDouble());
+            }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Streaming_control_uses_http_evidence_and_skips_the_parent_marker()
+    {
+        string directory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string control = Directory.CreateDirectory(Path.Combine(directory, "control")).FullName;
+            await File.WriteAllTextAsync(Path.Combine(directory, "feature-results.json"),
+                """{"mode":"A","messages":1000,"Integrity":true}""");
+            await File.WriteAllTextAsync(Path.Combine(control, "admission.json"),
+                """{"Scenario":"streaming","Failures":0,"Resources":{"CpuSeconds":1,"PeakWorkingSetBytes":1024}}""");
+            string output = Path.Combine(directory, "export.md");
+            await CampaignReport.WriteAsync(directory, output);
+            using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));
+            Assert.Equal("OBSERVED", report.RootElement.GetProperty("Verdict").GetString());
+            Assert.Equal(1, report.RootElement.GetProperty("Rows").GetArrayLength());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     [Fact]
     public async Task Interrupted_backlog_run_remains_visible_beside_complete_results()
     {
