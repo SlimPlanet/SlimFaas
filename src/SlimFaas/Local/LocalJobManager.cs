@@ -5,6 +5,7 @@ namespace SlimFaas.Local;
 
 public sealed class LocalJobManager : IAsyncDisposable
 {
+    private static readonly TimeSpan MonitorInterval = TimeSpan.FromMilliseconds(250);
     private static readonly CreateJobResources CompatibilityResources = new(
         new Dictionary<string, string> { ["cpu"] = "100m", ["memory"] = "100Mi" },
         new Dictionary<string, string> { ["cpu"] = "100m", ["memory"] = "100Mi" });
@@ -216,7 +217,7 @@ public sealed class LocalJobManager : IAsyncDisposable
 
     private async Task MonitorLoopAsync(CancellationToken cancellationToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
+        using var timer = new PeriodicTimer(MonitorInterval);
         try
         {
             do
@@ -413,6 +414,34 @@ public sealed class LocalJobManager : IAsyncDisposable
         return result;
     }
 
+    private async Task ShutdownRuntimeAsync(JobRuntime runtime)
+    {
+        try
+        {
+            // The monitor has stopped. Give running children one final poll interval
+            // to exit naturally. Never count a forced shutdown as a failed attempt.
+            bool running;
+            lock (runtime.Gate)
+                running = !runtime.Deleted && runtime.Process is { HasExited: false };
+            if (running)
+                await Task.Delay(MonitorInterval, CancellationToken.None);
+
+            lock (runtime.Gate)
+            {
+                if (runtime.Deleted)
+                    return;
+                if (runtime.Process is { HasExited: true } exited)
+                    CompleteAttempt(runtime, exited.ExitCode ?? -1);
+                if (runtime.NeedsPersistence)
+                    Persist(runtime);
+            }
+        }
+        finally
+        {
+            await StopRuntimeAsync(runtime, CancellationToken.None);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         await _stopping.CancelAsync();
@@ -425,7 +454,7 @@ public sealed class LocalJobManager : IAsyncDisposable
         {
             try
             {
-                await Task.WhenAll(_jobs.Values.Select(runtime => StopRuntimeAsync(runtime, CancellationToken.None)));
+                await Task.WhenAll(_jobs.Values.Select(ShutdownRuntimeAsync));
             }
             finally
             {

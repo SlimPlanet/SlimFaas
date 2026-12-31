@@ -433,6 +433,10 @@ unfinished jobs resume with their original run name and arguments. An interrupte
 attempt can execute again: job side effects must tolerate at-least-once delivery.
 Completed, failed and explicitly deleted runs remain recorded until their configured
 TTL expires. Process exit failures retain the configured finite backoff policy.
+On orderly shutdown the supervisor gives active jobs one final monitor interval
+(250 ms in parallel) to exit. It saves observed outcomes and pending journal
+transitions before releasing the processes. A forced stop leaves a running
+plan eligible for recovery. A failed final journal write surfaces at shutdown.
 
 Keep the state directory and the manifest configuration for unfinished jobs. An
 unreadable job record or missing configuration for an unfinished run stops startup

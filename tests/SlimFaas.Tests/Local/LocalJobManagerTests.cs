@@ -70,6 +70,25 @@ public sealed class LocalJobManagerTests
             (after.Name, after.Status, after.ElementId, after.StartTimestamp));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownBeforeNextPoll_PersistsNaturalExitWithoutReplayingJob(bool fail)
+    {
+        await using var fixture = new JobFixture(backoffLimit: 0, fail: fail, startManager: false);
+        await fixture.Manager.CreateAsync(fixture.Command("last-poll"), CancellationToken.None);
+        await fixture.Manager.StartAsync(CancellationToken.None);
+        Job started = Assert.Single(fixture.Manager.Snapshot());
+        Assert.Equal(JobStatus.Running, started.Status);
+
+        await fixture.RestartAsync();
+
+        Job restored = Assert.Single(fixture.Manager.Snapshot());
+        Assert.Equal(fail ? JobStatus.Failed : JobStatus.Succeeded, restored.Status);
+        Assert.Equal(started.StartTimestamp, restored.StartTimestamp);
+        Assert.Equal(1, Assert.Single(new LocalJobStore(fixture.StateDirectory).ReadAll()).Attempts);
+    }
+
     [Fact]
     public async Task DeletedPendingPlan_DoesNotRunAfterSupervisorRestart()
     {
