@@ -18,6 +18,11 @@ internal sealed partial class AsyncAdmissionGate(
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Pending> _queues = new(StringComparer.Ordinal);
     private long? _observed;
+    private volatile bool _started;
+
+    // Avoid a successful first readiness probe before the monitor has ever seen Raft catch up.
+    // Once started, pressure and stale storage cannot take callbacks or other endpoints out of service.
+    internal bool Started => _started;
     private static readonly Counter Refused = Metrics.CreateCounter("slimfaas_async_admission_refused_total",
         "Public submissions refused before publication.", new CounterConfiguration { LabelNames = ["reason"] });
     private static readonly Counter Resumed = Metrics.CreateCounter("slimfaas_async_admission_resumed_total",
@@ -43,8 +48,11 @@ internal sealed partial class AsyncAdmissionGate(
         lock (_gate)
         {
             if (!ready) _observed = null;
-            else if (caughtUp) _observed = clock.GetTimestamp();
-            Age.WithLabels("raft").Set(AgeSeconds(_observed));
+            else if (caughtUp)
+            {
+                _observed = clock.GetTimestamp();
+                _started = true;
+            }
             foreach (var (function, pending) in _queues)
             {
                 if (ready) Refresh(function, pending);
@@ -55,9 +63,19 @@ internal sealed partial class AsyncAdmissionGate(
 
     private double AgeSeconds(long? stamp) => stamp.HasValue ? clock.GetElapsedTime(stamp.Value).TotalSeconds : -1;
 
+    internal void PublishAge()
+    {
+        lock (_gate)
+        {
+            Age.WithLabels("raft").Set(AgeSeconds(_observed));
+            if (Options.FilesEnabled) Age.WithLabels("storage").Set(AgeSeconds(_sample));
+        }
+    }
+
     private void RequireFresh(long? stamp, string view)
     {
         if (AgeSeconds(stamp) is >= 0 and <= 5) return;
+        Age.WithLabels(view).Set(AgeSeconds(stamp));
         Refused.WithLabels(view).Inc();
         throw new SlimDataUnavailableException("The async admission view is unavailable.");
     }

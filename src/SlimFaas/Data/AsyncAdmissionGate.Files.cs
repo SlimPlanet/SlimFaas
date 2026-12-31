@@ -63,7 +63,6 @@ internal sealed partial class AsyncAdmissionGate
             _changedDuringScan = null;
             _sample = clock.GetTimestamp();
             _free = free.Value;
-            Age.WithLabels("storage").Set(0);
             FileBytes.WithLabels("retained").Set(_retainedBytes);
             FileBytes.WithLabels("reserved").Set(_reservedBytes);
             FileBytes.WithLabels("available").Set(_free);

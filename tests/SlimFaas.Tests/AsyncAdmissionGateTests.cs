@@ -115,6 +115,8 @@ public sealed class AsyncAdmissionGateTests
     {
         var clock = new Clock();
         var gate = new AsyncAdmissionGate(new() { MaxQueueMessages = 1 }, _ => (0, 0), clock);
+        gate.Observe(true, false);
+        Assert.False(gate.Started);
         Assert.Throws<SlimDataUnavailableException>(() => gate.Begin("a", 0));
         gate.Observe(true, true);
         using (gate.Begin("a", 0)) { }
@@ -124,6 +126,7 @@ public sealed class AsyncAdmissionGateTests
         gate.Observe(true, true);
         using (gate.Begin("a", 0)) { }
         gate.Observe(false, false);
+        Assert.True(gate.Started);
         Assert.Throws<SlimDataUnavailableException>(() => gate.Begin("a", 0));
     }
 
