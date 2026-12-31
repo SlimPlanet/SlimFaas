@@ -2,6 +2,13 @@ namespace SlimData;
 
 internal static partial class SlimPersistentStateSnapshotsLog
 {
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "SnapshotPathV1 {EpochMs} {Pid} {Index} {Term} {Requested} {Actual} {Choice} {Outcome} {Attempted} {Cloned} {Compared} {Reused} {ComparedBlocks} {ReusedBlocks} {WrittenBlocks}")]
+    internal static partial void LogBenchmarkPublication(this ILogger logger, long epochMs, int pid,
+        long index, long term, int requested, int actual, SnapshotReusePolicy.Choice choice,
+        SnapshotReusePolicy.Outcome outcome, bool attempted, bool cloned, long compared, long reused,
+        long comparedBlocks, long reusedBlocks, long writtenBlocks);
+
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Retained truncated SlimData snapshot {SnapshotFile} at index {Index}; trying an older complete snapshot.")]
     internal static partial void LogTruncatedSnapshotRetained(

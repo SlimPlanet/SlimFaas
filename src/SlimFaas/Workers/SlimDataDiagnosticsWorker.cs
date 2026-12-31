@@ -142,7 +142,7 @@ public sealed class SlimDataDiagnosticsWorker(
             "Duration of the latest SlimData snapshot operation");
         var path = persistentState.SnapshotPath;
         gauges.SetGaugeValue("slimdata_process_id", process.Id, "Current SlimData process ID");
-        gauges.SetGaugeValue("slimdata_snapshot_mode", path.Mode, "0 full, 1 overlapping full, 2 incremental, 3 sequential blocks");
+        gauges.SetGaugeValue("slimdata_snapshot_mode", path.Mode, "0 full, 1 overlapping full, 2 incremental, 3 sequential blocks, 4 adaptive Local benchmark");
         gauges.SetGaugeValue("slimdata_snapshot_written_blocks_total", persistentState.BlocksWritten,
             "Queue blocks written in published snapshots, excluding skipped ranges");
         gauges.SetGaugeValue("slimdata_snapshot_overlap_entries_total", path.Overlap, "Raft entries applied while a writer was active");

@@ -34,6 +34,14 @@ public sealed class SnapshotPublicationTests
     [InlineData(3, 0)]
     [InlineData(3, 1)]
     [InlineData(3, 2)]
+    [InlineData(0, 4)]
+    [InlineData(1, 4)]
+    [InlineData(2, 4)]
+    [InlineData(3, 4)]
+    [InlineData(4, 0)]
+    [InlineData(4, 1)]
+    [InlineData(4, 2)]
+    [InlineData(4, 3)]
     public async Task Only_overlapping_modes_apply_during_flush_and_all_modes_replay_the_same_WAL(int mode, int reader)
     {
         string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
@@ -111,6 +119,7 @@ public sealed class SnapshotPublicationTests
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(3)]
+    [InlineData(4)]
     public async Task Interrupted_local_writer_leaves_only_replayable_WAL(int mode)
     {
         string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
@@ -226,20 +235,27 @@ public sealed class SnapshotPublicationTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    [Fact]
-    public async Task Snapshot_transfer_keeps_the_exact_persisted_bytes_across_buffer_boundaries()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public async Task Snapshot_transfer_keeps_the_exact_persisted_bytes_across_buffer_boundaries(int mode)
     {
         string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
         Directory.CreateDirectory(root);
         try
         {
-            await using SlimPersistentState state = new(root, snapshotIntervalEntries: 1);
+            await using SlimPersistentState state = new(Mode(root, mode));
             await state.RestoreAsync();
             await using WriteAheadLog wal = new(new WriteAheadLog.Options { Location = Path.Combine(root, "wal") }, state);
             await wal.InitializeAsync();
             byte[] body = Enumerable.Range(0, 131079).Select(static value => (byte)value).ToArray();
             await SetAsync(wal, "body", body);
-            await SetAsync(wal, "flush-previous-snapshot", [1]);
+            await SetAsync(wal, "boundary", [1]);
+            await SetAsync(wal, "live", [2]);
+            await SetAsync(wal, "live", [3]);
             ISnapshot snapshot = ((ISnapshotManager)state).Snapshot!;
             Assert.NotNull(snapshot);
             byte[] expected = await File.ReadAllBytesAsync(Path.Combine(root, "db", $"{snapshot.Index}-{snapshot.Term}"));
@@ -247,6 +263,108 @@ public sealed class SnapshotPublicationTests
             await snapshot.WriteToAsync(IAsyncBinaryWriter.Create(copy, new byte[4096]), CancellationToken.None);
             Assert.True(expected.Length > 131072);
             Assert.Equal(expected, copy.ToArray());
+            string replica = Path.Combine(root, "peer");
+            await using SlimPersistentState peer = new(Mode(replica, (mode + 1) % 5));
+            await peer.RestoreAsync();
+            await using WriteAheadLog receiver = new(new WriteAheadLog.Options { Location = Path.Combine(replica, "wal") }, peer);
+            await receiver.InitializeAsync();
+            await receiver.AppendAsync(new SnapshotBytes(copy.ToArray(), copy.Length), snapshot.Index, CancellationToken.None);
+            ISnapshot installed = ((ISnapshotManager)peer).Snapshot!;
+            Assert.Equal(snapshot.Index, installed.Index);
+            Assert.Equal(snapshot.Term, installed.Term);
+            Assert.Equal(body, peer.SlimDataState.KeyValues["body"].ToArray());
+            Assert.False(peer.SlimDataState.KeyValues.ContainsKey("live"));
+            Assert.Equal(expected, await File.ReadAllBytesAsync(Path.Combine(replica, "db", "2-1")));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public async Task Concurrent_queue_turnover_and_refill_publish_standard_bytes_on_the_real_WAL(int mode)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        string[] names = ["left", "right"];
+        var writers = new System.Collections.Concurrent.ConcurrentQueue<bool>();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            await using SlimPersistentState state = new(Mode(root, mode))
+            {
+                BeforeSnapshotFlush = (blocks, _) =>
+                {
+                    writers.Enqueue(blocks);
+                    return Task.CompletedTask;
+                }
+            };
+            await state.RestoreAsync();
+            await using WriteAheadLog wal = new(new WriteAheadLog.Options { Location = Path.Combine(root, "wal") }, state);
+            await wal.InitializeAsync();
+            int first = 0, next = 0;
+            byte[] expected = [];
+            for (int step = 1; step <= 37; step++)
+            {
+                bool push = step <= 8 || step > 14;
+                bool pop = step is >= 9 and <= 14 or > 18;
+                var producer = new LogEntry<ListLeftPushBatchCommand>
+                {
+                    Term = 1,
+                    Command = new ListLeftPushBatchCommand
+                    {
+                        Items = names.SelectMany(name => Enumerable.Range(next, push ? 8 : 0).Select(i =>
+                            new ListLeftPushBatchCommand.BatchItem
+                            {
+                                Key = name, Identifier = $"{name}-{i:D5}", Value = new byte[4096],
+                                NowTicks = 100, RetryTimeout = 60, Retries = [], HttpStatusCodesWorthRetrying = []
+                            })).ToList()
+                    }
+                };
+                var consumer = new LogEntry<ListCallbackBatchCommand>
+                {
+                    Term = 1,
+                    Command = new ListCallbackBatchCommand
+                    {
+                        Items = names.Select(name => new ListCallbackBatchCommand.BatchItem
+                        {
+                            Key = name, NowTicks = 101,
+                            CallbackElements = Enumerable.Range(first, pop ? 8 : 0)
+                                .Select(i => new CallbackElement($"{name}-{i:D5}", SlimDataInterpreter.DeleteFromQueueCode)).ToList()
+                        }).ToList()
+                    }
+                };
+                // Race the two appenders. Every pair ends at a snapshot boundary.
+                long[] indexes = await Task.WhenAll(
+                    wal.AppendAsync(producer, deadline.Token).AsTask(),
+                    wal.AppendAsync(consumer, deadline.Token).AsTask());
+                await wal.CommitAsync(indexes.Max(), deadline.Token);
+                await wal.WaitForApplyAsync(indexes.Max(), deadline.Token);
+                if (push) next += 8;
+                if (pop) first += 8;
+                if (step > 1)
+                {
+                    ISnapshot committed = ((ISnapshotManager)state).Snapshot!;
+                    Assert.Equal(2L * (step - 1), committed.Index);
+                    Assert.Equal(1, committed.Term);
+                    Assert.Equal(expected, await File.ReadAllBytesAsync(Path.Combine(root, "db", $"{committed.Index}-1"), deadline.Token));
+                }
+                var frozen = state.SlimDataState.Capture();
+                Assert.All(names, name => Assert.Equal(next - first, frozen.Indexes[name].Count));
+                if (step > 18) Assert.Equal(48, next - first);
+                using MemoryStream standard = new();
+                await SlimDataSnapshotSerializer.WriteAsync(IAsyncBinaryWriter.Create(standard, new byte[65536]),
+                    frozen, deadline.Token);
+                expected = standard.ToArray();
+            }
+            Assert.Equal(36, state.SnapshotTotals.Count);
+            bool[] paths = writers.Take(36).ToArray();
+            Assert.Equal(36, paths.Length);
+            if (mode == 4 && state.SnapshotPath.Clones > 0 && state.SnapshotPath.Clones == state.SnapshotPath.Attempts)
+                Assert.Equal(Enumerable.Range(1, 36).Select(i => i is >= 2 and <= 10 or >= 18 and <= 20 or 28 or 36), paths);
+            if (mode < 4) Assert.All(paths, blocks => Assert.Equal(mode is 2 or 3, blocks));
         }
         finally { Directory.Delete(root, recursive: true); }
     }

@@ -30,6 +30,8 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
     internal static bool SupportsClone => OperatingSystem.IsMacOS() ||
         (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64);
 
+    internal long ComparedBlocks { get; private set; }
+    internal long ReusedBlocks { get; private set; }
     internal long WrittenBlocks { get; private set; }
     internal long ComparedBytes { get; private set; }
     internal long ReusedBytes { get; private set; }
@@ -71,6 +73,7 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
             MatchesPrevious(length))
         {
             _clone.Position += length;
+            ReusedBlocks++;
             ReusedBytes += length;
         }
         else
@@ -83,6 +86,7 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
 
     private bool MatchesPrevious(int length)
     {
+        ComparedBlocks++;
         ComparedBytes += length;
         return _buffer.AsSpan(0, length).SequenceEqual(_previous.AsSpan(0, length));
     }

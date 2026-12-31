@@ -115,11 +115,15 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
             logger)
     {
         bool local = configuration["SlimFaas:Orchestrator"] is "Process" or "Local";
+        string? benchmark = local ? configuration["SLIMFAAS_BENCHMARK_SNAPSHOT"] : null;
+        _traceSnapshotPath = benchmark is "A" or "B" or "C" or "D" or "E";
         _snapshotMode = configuration.GetValue(IncrementalSnapshots, false) ? SnapshotMode.Incremental
             : !local ? SnapshotMode.Standard
-            : configuration["SLIMFAAS_BENCHMARK_SNAPSHOT"] == "D" ? SnapshotMode.SequentialBlocks
+            : benchmark == "E" ? SnapshotMode.Adaptive
+            : benchmark == "D" ? SnapshotMode.SequentialBlocks
             : configuration["SLIMFAAS_BENCHMARK_FULL_OVERLAP"] == "1" ? SnapshotMode.OverlappingFull
             : SnapshotMode.Standard;
+        if (_snapshotMode == SnapshotMode.Adaptive) _reusePolicy = new();
     }
 
     private SlimPersistentState(
