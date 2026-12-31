@@ -128,6 +128,12 @@ scenario below to evaluate coordination.
 
 ## Simultaneous queue depth
 
+The [31 December qualification](reliability/2026-12-31/queue-depth.md)
+records simultaneous depth, full-cluster restart and receipt verification.
+See the [replay commands](reliability/2026-12-31/depth/REPLAY.md) for
+WAL, pressure, snapshots, disk faults and paired historical controls.
+Use `--driver` with either a managed DLL or a self-contained executable.
+
 Build the Release driver and publish the Local runtime from the same checkout.
 Use a fresh directory per run. On a Mac with a running Podman machine, include
 the VM in the watchdog as follows.
