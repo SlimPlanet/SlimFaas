@@ -1,0 +1,9 @@
+run,passed,all_accepted,all_unknown,async_202,async_unknown,unknown_completed,matched,missing,redelivered,mismatch,absence-follower-1s_s,absence-leader-1s_s,absence-quorum-1s_s,absence-follower-5s_s,absence-leader-5s_s,absence-quorum-5s_s,network-partition-1s_s,network-partition-5s_s
+r16,True,157,14,24,5,0,24,0,0,0,0.337158,1.502859,0.882462,0.408525,2.14018,4.938668,,
+r64,True,151,14,22,5,0,22,0,0,0,0.44296,1.297459,5.295659,0.90135,1.886697,3.523222,,
+net4b,True,30,3,7,0,0,7,0,0,0,,,,,,,2.92655,1.876426
+net64,True,30,3,7,0,0,7,0,0,0,,,,,,,3.979541,4.104173
+final16,True,159,10,24,1,0,24,0,0,0,0.227057,1.299242,4.529672,0.941471,1.69368,4.948548,,
+final64,True,164,16,26,4,0,26,0,0,0,0.237921,1.285814,0.966209,1.171734,1.266877,4.347246,,
+fixedr16,True,159,15,25,4,0,25,0,0,0,0.323819,1.347921,1.057417,0.401048,1.347863,3.409245,,
+fixedr64,True,143,13,24,2,0,24,0,0,0,1.363489,1.344593,0.950419,0.207967,1.339812,4.372765,,

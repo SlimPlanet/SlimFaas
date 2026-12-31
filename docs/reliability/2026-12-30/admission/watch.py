@@ -49,6 +49,8 @@ for p in Path('/proc').glob('[0-9]*/cmdline'):
         cmd=p.read_bytes().split(b'\0')
         if any(s.endswith((b'/SlimFaas.Benchmarks', b'SlimFaas.Benchmarks.dll')) for s in cmd[:2]) and b'run' in cmd:
             os.kill(int(p.parent.name),15)
+        elif any(s.endswith((b'/recover.py', b'/copies.py')) for s in cmd[:3]):
+            os.kill(int(p.parent.name),2)
     except ProcessLookupError: pass
 """
 
@@ -116,6 +118,8 @@ def sample(pid):
             role = next((r for r in ("run", "target", "admission", "features") if r in args), "driver")
         elif args[0].endswith("/SlimFaas"):
             role = "supervisor" if "local" in args else "node"
+        elif any(arg.endswith(("/recover.py", "/copies.py")) for arg in args[:4]):
+            role = "chaos"
         elif "run-platform-workload.py" in cmd:
             role = "launcher"
         else:
@@ -197,6 +201,12 @@ def watch(root, command, seconds=1200, reserve=4, platform="macos", name="", con
                             print("Remote interruption failed", type(exc).__name__, flush=True)
                 if reason:
                     for pid, (role, *_) in ids.items():
+                        if role == "chaos" and not (root / "interrupted").exists():
+                            (root / "interrupted").touch()
+                            try:
+                                os.kill(pid, signal.SIGINT)
+                            except ProcessLookupError:
+                                pass
                         if role in ("run", "admission", "features") or (now - stop_time >= 20 and role == "supervisor"):
                             try:
                                 os.kill(pid, signal.SIGTERM)
