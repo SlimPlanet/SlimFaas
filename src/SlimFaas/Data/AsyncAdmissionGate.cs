@@ -100,9 +100,8 @@ internal sealed partial class AsyncAdmissionGate(
         ObserveExcess("queue_bytes", current.Bytes, options.MaxQueueBytes);
         long count = (long)current.Count + pending.Count;
         long bytes = current.Bytes > long.MaxValue - pending.Bytes ? long.MaxValue : current.Bytes + pending.Bytes;
-        if (pending.PausedBy is not null &&
-            (options.MaxQueueMessages == 0 || count <= Low(options.MaxQueueMessages)) &&
-            (options.MaxQueueBytes == 0 || bytes <= Low(options.MaxQueueBytes)))
+        if ((pending.PausedBy == "messages" && count <= Low(options.MaxQueueMessages)) ||
+            (pending.PausedBy == "queue_bytes" && bytes <= Low(options.MaxQueueBytes)))
         {
             Paused.WithLabels("queue").Dec();
             Resumed.WithLabels("queue").Inc();

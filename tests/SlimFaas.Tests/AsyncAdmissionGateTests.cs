@@ -51,6 +51,37 @@ public sealed class AsyncAdmissionGateTests
     }
 
     [Fact]
+    public void FilePressureRecoversEvenWhenDiskIsBetweenItsWatermarks()
+    {
+        var gate = new AsyncAdmissionGate(new() { MinFreeDiskBytes = 100, MaxFileBytes = 8 },
+            _ => (0, 0), TimeProvider.System);
+        gate.Observe(true, true);
+        gate.StorageSample(120);
+        using var first = gate.Begin("a", 0);
+        string id = first.ReserveFile(8);
+        gate.BodyChanged(id, 8);
+        using var second = gate.Begin("a", 0);
+        Assert.Throws<AsyncAdmissionRejectedException>(() => second.ReserveFile(1));
+        gate.BodyChanged(id, null);
+        gate.StorageSample(120);
+        second.ReserveFile(8);
+        Assert.Equal((0L, 8L), gate.FileUsage);
+    }
+
+    [Fact]
+    public void DrainingMessagesCanResumeWithoutASeparateBytePressureEpisode()
+    {
+        int count = 4;
+        var gate = new AsyncAdmissionGate(new() { MaxQueueMessages = 4, MaxQueueBytes = 100 },
+            _ => (count, 80), TimeProvider.System);
+        gate.Observe(true, true);
+        Assert.Throws<AsyncAdmissionRejectedException>(() => gate.Begin("a", 1));
+        count = 2;
+        using var resumed = gate.Begin("a", 20);
+        Assert.Throws<AsyncAdmissionRejectedException>(() => gate.Begin("a", 1));
+    }
+
+    [Fact]
     public void InventoryNeverResurrectsAConcurrentDelete()
     {
         var gate = new AsyncAdmissionGate(new() { MaxFileBytes = 16 }, _ => (0, 0), TimeProvider.System);

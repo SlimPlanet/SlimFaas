@@ -76,8 +76,12 @@ internal sealed partial class AsyncAdmissionGate
         if (_pausedBy is null) return;
         long minimum = Options.MinFreeDiskBytes;
         long available = _free - _reservedBytes;
-        if ((Options.MaxFileBytes == 0 || _retainedBytes <= Low(Options.MaxFileBytes) - _reservedBytes) &&
-            (minimum == 0 || (available >= minimum && available - minimum >= minimum - Low(minimum))))
+        // A budget that never tripped must not prevent recovery. The next reservation
+        // still checks both high watermarks before allowing any write.
+        bool recovered = _pausedBy == "file_bytes"
+            ? _retainedBytes <= Low(Options.MaxFileBytes) - _reservedBytes
+            : available >= minimum && available - minimum >= minimum - Low(minimum);
+        if (recovered)
         {
             _pausedBy = null;
             Paused.WithLabels("files").Set(0);
