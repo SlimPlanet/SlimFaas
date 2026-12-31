@@ -4,6 +4,10 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+The [async admission and Files study](reliability/2026-12-30/lts-admission.md)
+measures queue growth during a consumer pause, verifies varied bodies by ID
+and digest, and reports separate WAL controls, endurance and recovery results.
+
 The [28–29 December LTS qualification](reliability/2026-12-28/lts-final.md)
 records the worker fairness fix, SlimData allocation measurements, 30 memory
 cycles and recovery with the production ARM64 image. The candidate passed

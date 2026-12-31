@@ -24,6 +24,71 @@ Gateways validate the original pop transaction for internal acknowledgements in 
 
 The dispatch deadline starts at dequeue. File recovery and cleartext HTTP protocol discovery share that deadline. If it expires before the application request starts, SlimFaas returns the unsent attempt by its original proof. An expired or replaced attempt cannot overwrite an intervening DLQ decision. If SlimData rejects a strict preparation failure before publication, the gateway retries that settlement with capped backoff and returns the unsent siblings without consuming their attempts.
 
+## Optional admission budgets
+
+By default all four budgets are zero (disabled). Set the same values on every
+gateway. These example limits illustrate the [three-gateway experiment](reliability/2026-12-30/lts-admission.md).
+Size them for your workload before enabling them.
+
+```bash
+export SlimFaas__AsyncAdmission__MaxQueueMessages=160
+export SlimFaas__AsyncAdmission__MaxQueueBytes=786432
+export SlimFaas__AsyncAdmission__MaxFileBytes=33554432
+export SlimFaas__AsyncAdmission__MinFreeDiskBytes=21474836480
+export SlimFaas__AsyncAdmission__ResumePercent=75
+```
+
+* **Per function**, each gateway checks the local applied queue count and
+  serialized value bytes, including unresolved deliveries, plus its own
+  pending submissions. Inline reservations are adjusted to serialized size
+  before enqueue. An offloaded value enters the byte count on application.
+  The body behind its reference consumes a separate budget.
+* **Per instance**, Files tracks current internal bodies on disk, including
+  replicated bodies and internal backing files for public uploads, plus
+  reservations for new async writes. A local write replaces its reservation.
+  Historical versions, filesystem overhead and temporary copies can take
+  additional space. The free-space check uses the Files filesystem.
+  Files pressure alone leaves inline submissions available.
+* A body larger than `SlimFaas__AsyncBodyOffloadThresholdBytes` (default
+  1048576) uses Files. Known sizes reserve before writing. Without a length,
+  the gateway probes up to the threshold plus one byte, then reserves at
+  least that amount and normally `SlimData__Files__UnknownLengthReservationBytes`
+  (default 256 MiB). Actual bytes can exceed this estimate. A 32 MiB budget
+  rejects such unknown-length offloads even when empty.
+* `ResumePercent` accepts 1–99 and defaults to 75. A pause clears when the
+  triggering usage drops to its low watermark (120 messages or 24 MiB
+  in this example). After a **free-space** pause the 20 GiB floor needs
+  5 GiB of extra free space to reopen. Each new attempt checks all applicable
+  limits again. A burst on another gateway can overshoot these local checks.
+
+Start with measured completion rate times tolerated backlog age, then allow
+for in-flight work and the largest serialized item. Budget total disk across
+functions and replicas, including WAL, overlapping snapshots, retries, repair,
+other writers and writes during replication lag. Keep additional headroom as
+gateway count increases. Monitor peak excess and drain time before raising a limit.
+
+Access checks run first. A known oversized HTTP request gets **413**.
+A budget refusal before publication returns **429** with `Retry-After: 1`.
+Back off with jitter. Only **202** with `SlimFaas-Element-Id` proves durable
+acceptance. **503** indicates unavailability. If a response is lost or a
+commit could have started, reconcile the operation before retrying. Use
+an application idempotency key. A retry can create another queue element.
+
+With any budget enabled, initial readiness waits for a ready Raft sample
+that has applied the sampled commit. Background checks run every 250 ms.
+Loss of readiness or over five seconds without catching up makes the required
+view unavailable. Disk inventory is built once in the background and updated
+on changes. A missing or stale storage sample blocks only new offloads that
+need the Files check. Unavailable checks return **503**. These checks cover
+new public async submissions. Existing deliveries, callbacks, DLQ replay,
+public file transfers, repair and Raft replication continue independently.
+
+Monitor `slimfaas_async_admission_refused_total{reason}`, `paused{budget}`,
+`resumed_total{budget}`, `peak_excess{budget}`, `file_bytes{state}` and
+`view_age_seconds{view}`, all with the `slimfaas_async_admission_` prefix.
+Excess is the largest observed since process start in messages or bytes.
+Age −1 indicates an unavailable view. Labels omit function and request IDs.
+
 ## Architecture and lifecycle
 
 ```mermaid
