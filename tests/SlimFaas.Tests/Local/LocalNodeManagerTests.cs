@@ -8,6 +8,27 @@ namespace SlimFaas.Tests.Local;
 public sealed class LocalNodeManagerTests
 {
     [Fact]
+    public void FullWalVolume_DefersRestartUntilSpaceReturnsWithoutModifyingState()
+    {
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("slimfaas-reopen-");
+        try
+        {
+            string wal = directory.FullName;
+            string marker = Path.Combine(wal, "slimdata-chunk-size");
+            File.WriteAllText(marker, "65536");
+            Assert.False(LocalNodeManager.CanReopenWal(wal, path => path == wal ? 0 : 1));
+            Assert.True(LocalNodeManager.CanReopenWal(wal, _ => 1));
+            Assert.True(LocalNodeManager.CanReopenWal(wal, _ => throw new IOException("Unknown mount")));
+            Assert.True(LocalNodeManager.CanReopenWal(Path.Combine(wal, "missing"), _ => 0));
+            Assert.Equal("65536", File.ReadAllText(marker));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void NodeCommand_LeavesOtherPlatformsUnchanged()
     {
         string[] command = ["/runtime/SlimFaas", "argument with spaces", "$(touch forbidden)"];

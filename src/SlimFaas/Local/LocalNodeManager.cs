@@ -112,13 +112,46 @@ public sealed class LocalNodeManager : IAsyncDisposable
                         await exitedProcess.DisposeAsync();
 #pragma warning restore CA1508
                     if (restart)
-                        StartNode(node);
+                        RestartNode(node);
                     await ProbeAsync(node, cancellationToken);
                 }
             } while (await timer.WaitForNextTickAsync(cancellationToken));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+        }
+    }
+
+    private void RestartNode(NodeRuntime node)
+    {
+        // A mapped WAL can terminate its writer when the backing volume fills.
+        // Wait for space before reopening it. Leave live and quorum-lost nodes alone.
+        string wal = Path.Combine(_state.DataDirectory, $"slimfaas-{node.Index}", "wal");
+        if (CanReopenWal(wal, static path => new DriveInfo(path).AvailableFreeSpace))
+        {
+            StartNode(node);
+            return;
+        }
+
+        lock (_nodes)
+        {
+            node.FailureReason = "StorageFull";
+            node.FailureMessage = "Waiting for free space on the WAL volume before restarting.";
+        }
+    }
+
+    internal static bool CanReopenWal(string directory, Func<string, long> freeBytes)
+    {
+        if (!Directory.Exists(directory))
+            return true;
+        try
+        {
+            return freeBytes(directory) > 0;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // Some mounts cannot report free space. Retain the normal retry policy.
+            return true;
         }
     }
 

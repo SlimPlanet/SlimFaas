@@ -647,8 +647,10 @@ snapshot or artifact storage.
 When DotNext reports a terminal WAL state (for example, a snapshot write failed
 while the disk was full), the runtime logs a critical error and lets the host
 stop. The local supervisor then restarts the node with the retained WAL,
-snapshots and files. Its existing restart backoff applies while storage remains
-unavailable. The diagnostics worker keeps reporting ordinary transient failures;
+snapshots and files. After an exit, the supervisor defers restart while the
+existing WAL volume reports zero available bytes. It checks again on each
+monitor cycle after backoff. A volume that cannot report free space retains
+the normal retry policy. The diagnostics worker keeps reporting ordinary transient failures;
 loss of quorum alone does not trigger this restart. Persistent corruption still
 requires investigation and is never repaired by deleting storage automatically.
 
