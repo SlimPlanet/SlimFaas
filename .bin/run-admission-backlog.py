@@ -123,7 +123,8 @@ def main():
     if args.durable_files or args.adaptive_high_bytes:
         command = [sys.executable, "-B", str(ROOT / ".bin/queue_depth_nodes.py"),
                    str(output), str(runtime), str(concurrency)]
-    load = ["dotnet", str(driver), "features", "--scenario", "http-async", "--functions", "chaos",
+    load = (["dotnet"] if driver.suffix == ".dll" else []) + [
+            str(driver), "features", "--scenario", "http-async", "--functions", "chaos",
             "--node-urls", ",".join(f"http://127.0.0.1:{port}" for port in PORTS), "--output", str(output),
             "--receipts", str(receipts), "--concurrency", str(concurrency), "--messages", str(messages),
             "--payload-bytes", "2048" if args.offload else "128", "--drain-timeout", str(timeout)]

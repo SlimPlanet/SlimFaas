@@ -290,9 +290,13 @@ class Campaign:
                 probe.settimeout(.2)
                 if probe.connect_ex(("127.0.0.1", port)) == 0:
                     raise RuntimeError(f"Port {port} already has a listener; stop the verified previous campaign before resuming its volumes")
-        env = os.environ | {"SlimData__SnapshotIntervalEntries": "50",
-                            "SlimData__SnapshotIntervalBytes": "8388608",
-                            "OpenTelemetry__Enable": "false"}
+        env = os.environ | {"OpenTelemetry__Enable": "false"}
+        if self.options.production_snapshots:
+            for key in list(env):
+                if key.lower() in ("slimdata__snapshotintervalentries", "slimdata__snapshotintervalbytes"):
+                    del env[key]
+        else:
+            env.update({"SlimData__SnapshotIntervalEntries": "50", "SlimData__SnapshotIntervalBytes": "8388608"})
         if "startup-jobs" in self.options.scenarios.split(","):
             env["Workers__JobsConfigurationDelayMilliseconds"] = "300000"
         if self.options.delivery_diagnostics:
@@ -1778,6 +1782,8 @@ def parse_arguments(argv=None):
     parser.add_argument("--state-directory", type=Path, help="Separate persistent storage, required for isolated disk-full tests")
     parser.add_argument("--resume", action="store_true", help="Resume a retained run after rechecking its confirmed ledger; keep the original port base")
     parser.add_argument("--port-base", type=int, default=35120)
+    parser.add_argument("--production-snapshots", action="store_true",
+                        help="Use the runtime's default snapshot intervals for fault qualification")
     parser.add_argument("--node-log-level", choices=["Warning", "Information", "Debug"], default="Warning")
     parser.add_argument("--delivery-diagnostics", action="store_true", help="Debug delivery results without enabling verbose Raft/HTTP logs")
     parser.add_argument("--payload-sizes", type=lambda value: [int(x) for x in value.split(",")], default=SIZES)

@@ -480,6 +480,23 @@ class CampaignSafetyTests(unittest.TestCase):
                 self.campaign(output)
             self.assertEqual(b"retain", marker.read_bytes())
 
+    def test_production_snapshots_drop_inherited_intervals_without_changing_fault_defaults(self):
+        for production in (False, True):
+            with self.subTest(production=production), tempfile.TemporaryDirectory() as output:
+                campaign = self.campaign(output)
+                self.assertFalse(campaign.options.production_snapshots)
+                campaign.options.production_snapshots = production
+                with patch.object(HARNESS.socket, "socket") as probe, patch.object(campaign, "ready"), \
+                        patch.object(HARNESS.subprocess, "Popen") as start, \
+                        patch.dict(HARNESS.os.environ, {"SlimData__SnapshotIntervalEntries": "999",
+                                                       "SlimData__SnapshotIntervalBytes": "999"}):
+                    probe.return_value.__enter__.return_value.connect_ex.return_value = 1
+                    campaign.start()
+                    campaign.log.close()
+                    env = start.call_args.kwargs["env"]
+                    self.assertEqual(None if production else "50", env.get("SlimData__SnapshotIntervalEntries"))
+                    self.assertEqual(None if production else "8388608", env.get("SlimData__SnapshotIntervalBytes"))
+
     def test_occupied_port_prevents_starting_a_second_cluster_on_retained_volumes(self):
         with tempfile.TemporaryDirectory() as output:
             campaign = self.campaign(output)
