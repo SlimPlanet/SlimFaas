@@ -140,6 +140,15 @@ public sealed class SlimDataDiagnosticsWorker(
             "Size in bytes of the latest SlimData snapshot or its payload");
         gauges.SetGaugeValue("slimdata_snapshot_last_duration_milliseconds", persistentState.LastSnapshotDurationMilliseconds,
             "Duration of the latest SlimData snapshot operation");
+        var path = persistentState.SnapshotPath;
+        gauges.SetGaugeValue("slimdata_process_id", process.Id, "Current SlimData process ID");
+        gauges.SetGaugeValue("slimdata_snapshot_mode", path.Mode, "0 full, 1 overlapping full, 2 incremental");
+        gauges.SetGaugeValue("slimdata_snapshot_overlap_entries_total", path.Overlap, "Raft entries applied while a writer was active");
+        gauges.SetGaugeValue("slimdata_snapshot_waits_total", path.Waits, "Joins with an incomplete snapshot writer");
+        gauges.SetGaugeValue("slimdata_snapshot_block_writers_total", path.Blocks, "Local snapshots using queue blocks");
+        gauges.SetGaugeValue("slimdata_snapshot_clone_attempts_total", path.Attempts, "Local snapshot clone attempts");
+        gauges.SetGaugeValue("slimdata_snapshot_clones_total", path.Clones, "Successful local snapshot clones");
+        gauges.SetGaugeValue("slimdata_snapshot_compared_bytes_total", path.Compared, "Queue block bytes submitted to equality comparison");
         var totals = persistentState.SnapshotTotals;
         gauges.SetGaugeValue("slimdata_snapshot_capture_seconds_total", totals.Capture / (double)TimeSpan.TicksPerSecond,
             "Time spent capturing immutable state for local snapshots");

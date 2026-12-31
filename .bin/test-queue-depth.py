@@ -31,6 +31,18 @@ class DepthTests(unittest.TestCase):
         for key in node:
             self.assertFalse(check([node, node, node | {key: 1}], 1000000))
 
+    def test_snapshot_path_requires_pid_mode_and_absence_of_clone_attempts(self):
+        verify = PROFILE["verify_node"]
+        node = {"slimdata_snapshot_mode": 1, "slimdata_process_id": 42}
+        node.update({f"slimdata_snapshot_{name}_total": 0 for name in
+                     ("clone_attempts", "clones", "block_writers", "compared_bytes", "reused_bytes")})
+        verify(node, "B", 42)
+        for key in node:
+            with self.assertRaises(ValueError):
+                verify(node | {key: 99}, "B", 42)
+        with self.assertRaises(ValueError):
+            verify(node, "A", 42)
+
     def test_disk_backed_join(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)

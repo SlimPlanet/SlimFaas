@@ -102,6 +102,16 @@ def node_pids(records, platform):
     return pids
 
 
+def verify_node(node, mode, pid):
+    if node.get("slimdata_process_id") != pid or node.get("slimdata_snapshot_mode") != "ABC".index(mode):
+        raise ValueError(f"Unexpected runtime or snapshot mode for pid {pid}, expected {mode}")
+    counters = ["clone_attempts", "clones", "block_writers", "compared_bytes", "reused_bytes"]
+    if mode == "A":
+        counters.append("overlap_entries")
+    if mode != "C" and any(node.get(f"slimdata_snapshot_{key}_total") != 0 for key in counters):
+        raise ValueError(f"Unexpected snapshot path for {mode}")
+
+
 def storage(root):
     result = []
     for i in range(3):
@@ -122,7 +132,9 @@ def storage(root):
                 files += 1
             if path.name.replace("-", "").isdigit() and "-" in path.name:
                 snapshots += info.st_size
-        result.append(dict(bytes=total, allocated=allocated, files=files, snapshots=snapshots))
+        marker = data / "wal/slimdata-chunk-size"
+        chunk = int(marker.read_text()) if marker.exists() else os.sysconf("SC_PAGE_SIZE")
+        result.append(dict(bytes=total, allocated=allocated, files=files, snapshots=snapshots, chunk=chunk))
     return result
 
 
@@ -170,7 +182,7 @@ def campaign(args, output, ports, chaos, command, load, env, count, timeout):
 def run(args, output, ports, chaos, command, load, env, count, timeout, guard, db):
     request = chaos["request"]
     receipts = output / "receipts"
-    result = {"messages": count, "size": args.payload_bytes, "mixed": args.mixed, "Integrity": False}
+    result = {"mode": args.snapshot_mode, "messages": count, "size": args.payload_bytes, "mixed": args.mixed, "Integrity": False}
     deadline = time.time() + 3 * timeout + 180
     with (output / "samples.jsonl").open("x") as samples, (output / "cluster.log").open("x") as log:
         def monitor(phase):
@@ -183,7 +195,10 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                     raise RuntimeError("Missing node metrics")
                 node = read_metrics(raw)
                 if i in pids:
+                    if "slimdata_snapshot_mode" in node:
+                        verify_node(node, args.snapshot_mode, pids[i])
                     node["pid"] = pids[i]
+                    node["gateway"] = port
                     node["kernel_write_bytes"] = io_bytes(pids[i])
                 nodes.append(node)
             record = dict(time=time.time(), phase=phase, pid=os.getpid(), deadline=deadline, nodes=nodes)
@@ -195,8 +210,12 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
             until = time.monotonic() + timeout
             while time.monotonic() < until:
                 nodes = monitor(phase)
-                if at_depth(nodes, expected):
+                if at_depth(nodes, expected) and all("slimdata_snapshot_mode" in n for n in nodes):
+                    for i, node in enumerate(nodes):
+                        verify_node(node, args.snapshot_mode, pids[i])
                     disk = storage(output)
+                    if any(d["chunk"] != (args.wal_chunk_bytes or os.sysconf("SC_PAGE_SIZE")) for d in disk):
+                        raise ValueError("Unexpected WAL geometry")
                     if expected and any(receipts.glob("receipts-*.jsonl")):
                         raise ValueError("Early delivery")
                     if expected:
@@ -224,6 +243,8 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                 result["restart_s" if generation else "start_s"] = time.monotonic() - start
                 with (output / "cluster.log").open(errors="replace") as records:
                     pids = node_pids(records, sys.platform)
+                if len(set(pids.values())) != 3:
+                    raise RuntimeError("Missing or repeated node PID")
                 for port in ports:
                     if request(port, "/function/chaos/health", timeout=35)[0] != 200:
                         raise RuntimeError("Worker is not ready")

@@ -33,7 +33,9 @@ def main():
     parser.add_argument("--payload-bytes", type=int, default=128)
     parser.add_argument("--mixed", action="store_true", help="95%% 4 KiB and 5%% 2 MiB")
     parser.add_argument("--wal-chunk-bytes", type=int, choices=[65536])
-    parser.add_argument("--incremental", action="store_true", help="Enable overlapped, copy-on-write snapshots")
+    snapshots = parser.add_mutually_exclusive_group()
+    snapshots.add_argument("--snapshot-mode", choices=["A", "B", "C"], help="Full, overlapped full, incremental")
+    snapshots.add_argument("--incremental", action="store_true", help="Enable overlapped, copy-on-write snapshots")
     parser.add_argument("--chunked", action="store_true", help="Send depth bodies without Content-Length")
     parser.add_argument("--durable-files", action="store_true", help="Two durable copies without changing the threshold")
     args = parser.parse_args()
@@ -60,7 +62,7 @@ def main():
                 messages * (108749 if args.mixed else args.payload_bytes) > 4096000000):
             parser.error("Unsupported depth payload or total body budget exceeded")
     elif (args.payload_bytes != 128 or args.mixed or args.wal_chunk_bytes or args.chunked or
-          args.durable_files or args.incremental):
+          args.durable_files or args.incremental or args.snapshot_mode):
         parser.error("Depth options require --depth")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -104,7 +106,9 @@ def main():
         env["Workers__LocalQueueStartFile"] = str(output / "release")
         env["SlimData__SnapshotIntervalEntries"] = "500"
         env["SlimData__SnapshotIntervalBytes"] = "33554432"
-        env["SlimData__IncrementalSnapshots"] = str(args.incremental).lower()
+        args.snapshot_mode = args.snapshot_mode or ("C" if args.incremental else "A")
+        env["SlimData__IncrementalSnapshots"] = str(args.snapshot_mode == "C").lower()
+        env["SLIMFAAS_BENCHMARK_FULL_OVERLAP"] = "1" if args.snapshot_mode == "B" else "0"
         if args.durable_files:
             env.update(SlimData__Files__RequiredDurableCopies="2", SlimData__Files__DurableWrites="true")
     else:

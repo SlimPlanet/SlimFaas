@@ -158,8 +158,11 @@ Use 3 to 1,000,000 messages with 128, 4096, 65536, 1048576, 1048577 or 2097152 b
 Use `--chunked` to omit Content-Length. Exactly 1 MiB stays inline by default.
 For a 95/5 mix add `--mixed --payload-bytes 4096` and use multiples of 20.
 The total payload cap is 4,096,000,000 bytes. Add `--wal-chunk-bytes 65536`
-only on fresh storage. Use `--incremental` for the experimental snapshot
-writer. The separate guard budgets three replicas, snapshots,
+only on fresh storage. Use `--snapshot-mode A` for standard full snapshots
+(the default), `B` to overlap the full writer with Raft apply in this Local
+benchmark, or `C` for the incremental writer (alias `--incremental`).
+The controller verifies gateway process IDs and effective modes, and checks
+that A and B have no block writers, comparisons or clone attempts. The separate guard budgets three replicas, snapshots,
 files, WAL and journals above 80 GB available, monitors memory, swap and
 inodes and stops the controller on a breach. For container runs monitor
 the host backing device separately. Time to drain includes the wait for

@@ -10,6 +10,135 @@ namespace SlimData.Tests;
 
 public sealed class SnapshotPublicationTests
 {
+    private static IConfiguration Mode(string root, int mode) =>
+        new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [SlimPersistentState.LogLocation] = root,
+            [SlimPersistentState.IncrementalSnapshots] = (mode == 2).ToString(),
+            [SlimPersistentState.SnapshotIntervalEntries] = "2",
+            ["SlimFaas:Orchestrator"] = "Process",
+            ["SLIMFAAS_BENCHMARK_FULL_OVERLAP"] = mode == 1 ? "1" : "0"
+        }).Build();
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(0, 2)]
+    [InlineData(1, 0)]
+    [InlineData(1, 2)]
+    [InlineData(2, 0)]
+    [InlineData(2, 1)]
+    public async Task Only_overlapping_modes_apply_during_flush_and_all_modes_replay_the_same_WAL(int mode, int reader)
+    {
+        string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        var options = new WriteAheadLog.Options { Location = Path.Combine(root, "wal") };
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int started = 0;
+        try
+        {
+            await using (SlimPersistentState state = new(Mode(root, mode))
+            {
+                BeforeSnapshotFlush = (blocks, token) =>
+                {
+                    Interlocked.Increment(ref started);
+                    entered.TrySetResult(blocks);
+                    return resume.Task.WaitAsync(token);
+                }
+            })
+            {
+                await state.RestoreAsync();
+                await using WriteAheadLog wal = new(options, state);
+                await wal.InitializeAsync();
+                await SetAsync(wal, "body", new byte[131072]);
+                await SetAsync(wal, "value", [2]);
+                Task third = SetAsync(wal, "value", [3]);
+                Task? fourth = null;
+                try
+                {
+                    Assert.Equal(mode == 2, await entered.Task.WaitAsync(deadline.Token));
+                    Assert.Equal(mode, state.SnapshotPath.Mode);
+                    if (mode != 0)
+                    {
+                        await third;
+                        Assert.Equal(1, state.SnapshotPath.Overlap);
+                        fourth = SetAsync(wal, "value", [4]);
+                    }
+                    // Observe the actual join, without inferring a block from elapsed time.
+                    while (state.SnapshotPath.Waits == 0) await Task.Delay(1, deadline.Token);
+                    Assert.False((fourth ?? third).IsCompleted);
+                    Assert.Equal(1, Volatile.Read(ref started));
+                    Assert.Null(((ISnapshotManager)state).Snapshot);
+                    Assert.False(File.Exists(Path.Combine(root, "db", "2-1")));
+                    Assert.Equal(0, state.SnapshotTotals.Flush);
+                    if (mode == 0) Assert.Equal(2, state.SlimDataState.KeyValues["value"].Span[0]);
+                }
+                finally { resume.TrySetResult(); }
+                await third;
+                await (fourth ?? SetAsync(wal, "value", [4]));
+                ISnapshot snapshot = ((ISnapshotManager)state).Snapshot!;
+                Assert.Equal(2, snapshot.Index);
+                Assert.Equal(1, snapshot.Term);
+                Assert.Equal(1, state.SnapshotTotals.Count);
+                Assert.True(state.SnapshotTotals.Flush > 0);
+                if (mode != 2)
+                {
+                    Assert.Equal(0, state.SnapshotPath.Blocks);
+                    Assert.Equal(0, state.SnapshotPath.Attempts);
+                    Assert.Equal(0, state.SnapshotPath.Compared);
+                }
+            }
+            await using SlimPersistentState restored = new(Mode(root, reader));
+            await restored.RestoreAsync();
+            Assert.Equal(2, restored.SlimDataState.KeyValues["value"].Span[0]);
+            await using WriteAheadLog replay = new(options, restored);
+            await replay.InitializeAsync();
+            await replay.WaitForApplyAsync(4, deadline.Token);
+            Assert.Equal(4, restored.SlimDataState.KeyValues["value"].Span[0]);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Interrupted_local_writer_leaves_only_replayable_WAL(int mode)
+    {
+        string root = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        var options = new WriteAheadLog.Options { Location = Path.Combine(root, "wal") };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await using (SlimPersistentState state = new(Mode(root, mode))
+            {
+                BeforeSnapshotFlush = (_, token) =>
+                {
+                    entered.TrySetResult();
+                    return Task.Delay(Timeout.Infinite, token);
+                }
+            })
+            {
+                await state.RestoreAsync();
+                await using WriteAheadLog wal = new(options, state);
+                await wal.InitializeAsync();
+                await SetAsync(wal, "value", [1]);
+                await SetAsync(wal, "value", [2]);
+                await entered.Task.WaitAsync(deadline.Token);
+                Assert.Null(((ISnapshotManager)state).Snapshot);
+            }
+            Assert.Empty(Directory.GetFiles(Path.Combine(root, "db")));
+            await using SlimPersistentState restored = new(root);
+            await restored.RestoreAsync();
+            await using WriteAheadLog replay = new(options, restored);
+            await replay.InitializeAsync();
+            await replay.WaitForApplyAsync(2, deadline.Token);
+            Assert.Equal(2, restored.SlimDataState.KeyValues["value"].Span[0]);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public async Task Overlapped_snapshot_is_frozen_at_its_own_index_and_replay_applies_the_next_value()
     {

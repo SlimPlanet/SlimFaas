@@ -27,6 +27,10 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
         }
     }
 
+    internal static bool SupportsClone => OperatingSystem.IsMacOS() ||
+        (OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64);
+
+    internal long ComparedBytes { get; private set; }
     internal long ReusedBytes { get; private set; }
 
     internal bool TryAppend(QueueElement item)
@@ -63,7 +67,7 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
         if (_clone is not null && length >= 4096 &&
             await RandomAccess.ReadAsync(_clone.SafeFileHandle, _previous.AsMemory(0, length), _clone.Position, token)
                 .ConfigureAwait(false) == length &&
-            _buffer.AsSpan(0, length).SequenceEqual(_previous.AsSpan(0, length)))
+            MatchesPrevious(length))
         {
             _clone.Position += length;
             ReusedBytes += length;
@@ -73,6 +77,12 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
             await writer.WriteAsync(_buffer.AsMemory(0, length), null, token).ConfigureAwait(false);
         }
         _block.Position = 0;
+    }
+
+    private bool MatchesPrevious(int length)
+    {
+        ComparedBytes += length;
+        return _buffer.AsSpan(0, length).SequenceEqual(_previous.AsSpan(0, length));
     }
 
     public void Dispose()
