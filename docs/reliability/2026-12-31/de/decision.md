@@ -27,3 +27,31 @@ After two significant results strictly below 10%, use B. Try C on every
 eighth eligible publication, returning to C only above 30%. This leaves
 seven sequential writes per unsuccessful probe and separates the switching
 thresholds. No phase or producer hints enter the writer.
+
+## Freeze after the E pilots, before the main campaign
+
+The candidate E binary (SHA-256
+`fb2f242b7e48685254802f0a4d5f6ac1e0a49b27b422eea70d5e4c323f0b708b`)
+delivered all 10k and 100k messages. Fill/restart/drain times in seconds were
+3.57/2.30/16.86 and 34.81/3.77/131.35. The smaller pilot produced only nine
+publications across all nodes. At 100k, 93 publications included three seeds
+and 15 successful clone writers in the first generation, reusing all
+290,957,436 bytes compared. After restart each member observed two low ratios
+and switched to B. The three members made 63 sequential choices and six
+periodic probes. All 362,100,117 compared drain bytes missed.
+
+Keep the proposed thresholds and probe interval. On a missing source or
+unsupported platform, write B. An attempted but failed clone also writes B.
+After successful publication it backs off filesystem attempts until the
+eighth eligible snapshot. A failed publication supplies no feedback.
+A result below the byte minimum cannot break or extend a low streak.
+A restart or incoming snapshot clears the history. No state is replicated.
+
+The two-queue test publishes a pair of commands per snapshot. Through
+36 publications without restart it adds eight batches, removes six, adds
+four and then races producers and removals at 48 items per queue. The two
+low drain samples give B after publication 10. Probe 18 restores C, turnover
+returns to B after 20, and probes 28 and 36 leave B selected. Each published
+body is checked against standard serialization. The serializer fixture
+supplies private copies on any filesystem. The WAL fixture uses real clones
+when available. These are deterministic path tests, not throughput estimates.

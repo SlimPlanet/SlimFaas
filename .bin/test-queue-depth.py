@@ -12,6 +12,19 @@ GUARD = runpy.run_path(str(Path(__file__).with_name("queue_depth_guard.py")))
 
 
 class DepthTests(unittest.TestCase):
+    def test_publications_match_process_generations_and_reject_missing_or_impossible_paths(self):
+        def node(pid):
+            return {"nodes": [{"pid": pid, "slimdata_snapshot_published_total": 1}]}
+        result = {"mode": "E", "full": node(12), "drained": node(15)}
+        first = "[node/slimfaas-0] SnapshotPathV1 150 12 10 2 4 1 NoSource Unchanged False False 0 0 0 0 0"
+        probe = "[node/slimfaas-0] SnapshotPathV1 200 15 20 3 4 2 FirstProbe FirstLow True True 80000 0 2 0 2"
+        read = PROFILE["publications"]
+        self.assertEqual(["B", "C"], [r["path"] for r in read([first, probe], result)])
+        for rows in ([first], [first, probe, probe], [first, probe.replace("80000 0", "80000 90000")],
+                     [first, probe.replace("4 2", "4 1")], [first.replace("slimfaas-0", "slimfaas-2"), probe]):
+            with self.assertRaises(ValueError):
+                list(read(rows, result))
+
     def test_io_counters_follow_current_runtime_and_skip_mac_wrapper(self):
         lines = ["[node/slimfaas-0] started pid=11", "[node/slimfaas-1] started pid=12",
                  "[node/slimfaas-0] started pid=31", "[function/x/0] started pid=32"]
@@ -40,6 +53,9 @@ class DepthTests(unittest.TestCase):
         sequential = node | {"slimdata_snapshot_mode": 3, "slimdata_snapshot_block_writers_total": 1,
                              "slimdata_snapshot_written_blocks_total": 13}
         verify(sequential, "D", 42)
+        verify(node | {"slimdata_snapshot_mode": 4, "slimdata_snapshot_clones_total": 1}, "E", 42)
+        with self.assertRaises(ValueError):
+            verify(sequential, "E", 42)
         for key in ("clone_attempts", "clones", "compared_bytes", "reused_bytes"):
             with self.assertRaises(ValueError):
                 verify(sequential | {f"slimdata_snapshot_{key}_total": 1}, "D", 42)

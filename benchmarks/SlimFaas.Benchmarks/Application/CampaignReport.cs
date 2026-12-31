@@ -78,7 +78,7 @@ internal static class CampaignReport
                         WaitP99UpperMilliseconds: Number(source, "WaitP99UpperMs")));
                 }
                 else if (Path.GetFileName(path) == "feature-results.json" && Text(source, "mode") is { } mode &&
-                         mode is "A" or "B" or "C" or "D" && source.TryGetProperty("messages", out _))
+                         mode is "A" or "B" or "C" or "D" or "E" && source.TryGetProperty("messages", out _))
                 {
                     CampaignRow[] depth = DepthRows(path, relative, source, mode).ToArray();
                     rows.AddRange(depth);

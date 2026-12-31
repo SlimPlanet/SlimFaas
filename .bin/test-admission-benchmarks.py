@@ -145,7 +145,7 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
         controller = runpy.run_path(str(Path(__file__).with_name("run-admission-backlog.py")))
         for options, mode in (([], "A"), (["--incremental"], "C"), (["--snapshot-mode", "A"], "A"),
                               (["--snapshot-mode", "B"], "B"), (["--snapshot-mode", "C"], "C"),
-                              (["--snapshot-mode", "D"], "D")):
+                              (["--snapshot-mode", "D"], "D"), (["--snapshot-mode", "E"], "E")):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
                 run = Mock(return_value=True)
                 with patch.object(sys, "argv", ["backlog", "--depth", "--runtime", __file__,

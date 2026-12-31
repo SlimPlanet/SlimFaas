@@ -326,21 +326,23 @@ public sealed class FeatureEvidenceTests
     }
 
     [Theory]
-    [InlineData(0, true, "OBSERVED")]
-    [InlineData(1, true, "FAIL")]
-    [InlineData(0, false, "INCONCLUSIVE")]
+    [InlineData(0, true, "OBSERVED", "B")]
+    [InlineData(0, true, "OBSERVED", "D")]
+    [InlineData(0, true, "OBSERVED", "E")]
+    [InlineData(1, true, "FAIL", "E")]
+    [InlineData(0, false, "INCONCLUSIVE", "D")]
     public async Task Depth_report_separates_process_generations_and_checks_the_restore_barrier(
-        int inFlight, bool samples, string expected)
+        int inFlight, bool samples, string expected, string mode)
     {
         string directory = Directory.CreateTempSubdirectory().FullName;
         try
         {
-            static object Boundary(int time, int generation, int count, int reserved = 0) => new
+            object Boundary(int time, int generation, int count, int reserved = 0) => new
             {
                 time,
                 nodes = Enumerable.Range(1, 3).Select(i => new
                 {
-                    pid = generation + i, slimdata_process_id = generation + i, slimdata_snapshot_mode = 1,
+                    pid = generation + i, slimdata_process_id = generation + i, slimdata_snapshot_mode = mode[0] - 'A',
                     process_cpu_seconds_total = time, process_working_set_bytes = 1048576,
                     slimdata_state_queue_items = count, slimfaas_function_queue_ready_items = count,
                     slimfaas_function_queue_in_flight_items = reserved, slimfaas_function_queue_retry_pending_items = 0
@@ -352,7 +354,7 @@ public sealed class FeatureEvidenceTests
             var drained = Boundary(14, 10, 0);
             await File.WriteAllTextAsync(Path.Combine(directory, "feature-results.json"), JsonSerializer.Serialize(new
             {
-                mode = "B", messages = 100, received = 100, size = 128, Integrity = true,
+                mode, messages = 100, received = 100, size = 128, Integrity = true,
                 missing = 0, duplicate = 0, invalid = 0, http_ms = new[] { 1, 2, 3 }, fill_s = 2, drain_s = 4,
                 empty, full, restored, drained
             }));

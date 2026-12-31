@@ -103,15 +103,52 @@ def node_pids(records, platform):
 
 
 def verify_node(node, mode, pid):
-    if node.get("slimdata_process_id") != pid or node.get("slimdata_snapshot_mode") != "ABCD".index(mode):
+    if node.get("slimdata_process_id") != pid or node.get("slimdata_snapshot_mode") != "ABCDE".index(mode):
         raise ValueError(f"Unexpected runtime or snapshot mode for pid {pid}, expected {mode}")
     counters = ["clone_attempts", "clones", "compared_bytes", "reused_bytes"]
     if mode in ("A", "B"):
         counters.extend(["block_writers", "written_blocks"])
     if mode == "A":
         counters.append("overlap_entries")
-    if mode != "C" and any(node.get(f"slimdata_snapshot_{key}_total") != 0 for key in counters):
+    if mode not in ("C", "E") and any(node.get(f"slimdata_snapshot_{key}_total") != 0 for key in counters):
         raise ValueError(f"Unexpected snapshot path for {mode}")
+
+
+def publications(records, result):
+    """Match published writers to runtime nodes, including the second generation."""
+    modes = "ABCDE"
+    allowed = {"A": "A", "B": "B", "C": "CD", "D": "D", "E": "BC"}
+    nodes = {int(node["pid"]): (i, phase, int(node["slimdata_snapshot_published_total"]))
+             for phase in ("checkpoint" if "checkpoint" in result else "full", "drained")
+             for i, node in enumerate(result[phase]["nodes"])}
+    seen = {pid: 0 for pid in nodes}
+    latest = {}
+    for line in records:
+        if "SnapshotPathV1 " not in line:
+            continue
+        prefix, fields = line.split("SnapshotPathV1 ", 1)
+        epoch, pid, index, term, requested, actual, choice, outcome, attempt, clone, *counts = fields.split()
+        pid, index = int(pid), int(index)
+        node, phase, _ = nodes[pid]
+        mode, path = modes[int(requested)], modes[int(actual)]
+        compared, reused, checks, matches, writes = map(int, counts)
+        if (not prefix.startswith(f"[node/slimfaas-{node}]") or mode != result["mode"]
+                or path not in allowed[mode] or index <= latest.get(pid, -1)
+                or attempt not in ("True", "False") or clone not in ("True", "False")
+                or (clone == "True") != (path == "C") or (path == "C" and attempt != "True")
+                or (mode in "ABD" and attempt != "False")
+                or (path != "C" and any((compared, reused, checks, matches)))
+                or (path in "AB" and writes) or not 0 <= reused <= compared or not 0 <= matches <= checks):
+            raise ValueError(f"Invalid snapshot trace for {pid} at {index}")
+        latest[pid] = index
+        seen[pid] += 1
+        yield dict(node=node, pid=pid, generation=phase, epoch_ms=int(epoch), index=index, term=int(term),
+                   mode=mode, path=path, choice=choice, outcome=outcome, attempted=int(attempt == "True"),
+                   cloned=int(clone == "True"), compared_B=compared, reused_B=reused,
+                   comparisons=checks, matches=matches, writes=writes)
+    # A sampled counter can lag behind the last local publication at shutdown.
+    if any(seen[pid] < boundary for pid, (_, _, boundary) in nodes.items()):
+        raise ValueError("Incomplete publication trace")
 
 
 def storage(root):
@@ -334,6 +371,9 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
     if (args.snapshot_mode == "D" and args.payload_bytes == 128 and count >= 10000 and
             any(not node.get("slimdata_snapshot_written_blocks_total") for node in result["drained"]["nodes"])):
         raise ValueError("D needs positive block writes on every member during drain")
+    if not args.durable_files and args.payload_bytes == 128 and count >= 10000:
+        with (output / "cluster.log").open(errors="replace") as records:
+            result["traced_publications"] = sum(1 for _ in publications(records, result))
     result.update(reconcile(db, receipts))
     result["Integrity"] = result["received"] == count and not any(
         result[k] for k in ("invalid", "missing", "duplicate"))

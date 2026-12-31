@@ -164,8 +164,13 @@ The total payload cap is 4,096,000,000 bytes. Add `--wal-chunk-bytes 65536`
 only on fresh storage. Use `--snapshot-mode A` for standard full snapshots
 (the default), `B` to overlap the full writer with Raft apply in this Local
 benchmark, or `C` for the incremental writer (alias `--incremental`).
-The controller verifies gateway process IDs and effective modes, and checks
-that A and B have no block writers, comparisons or clone attempts. The separate guard budgets three replicas, snapshots,
+`D` uses C's 64 KiB encoder without cloning or comparing. `E` selects B or C
+once per local snapshot using published reuse feedback. Both overlap apply.
+These experiments leave the queue format, Files threshold and WAL unchanged.
+The controller checks gateway PIDs and modes. For ordinary 128-byte depth runs
+from 10k it also reconciles the per-writer `SnapshotPathV1` log with each
+process generation. D requires positive writes and no clone or comparison.
+The separate guard budgets three replicas, snapshots,
 files, WAL and journals above 80 GB available, monitors memory, swap and
 inodes and stops the controller on a breach. For container runs monitor
 the host backing device separately. Time to drain includes the wait for

@@ -229,7 +229,12 @@ for the current durable state.
 
 Use `slimdata_process_id` and process start time to delimit a node lifetime.
 The `slimdata_snapshot_mode` gauge is 0 for standard full snapshots, 1 for
-the Local benchmark with overlapping full writes and 2 for incremental writes.
+overlapping full writes, 2 for incremental writes, 3 for sequential block
+writes and 4 for adaptive snapshots. Modes 1, 3 and 4 are Local benchmark
+experiments. The gauge describes the requested mode. In depth runs the
+`SnapshotPathV1` publication log identifies the actual writer and its counters.
+`slimdata_snapshot_written_blocks_total` counts newly written queue blocks
+in published local snapshots, excluding skipped ranges and unbatched entries.
 `slimdata_snapshot_overlap_entries_total` counts Raft entries that finish
 applying while an earlier local writer task is still outstanding.
 `slimdata_snapshot_waits_total` counts joins that observed an incomplete task.
