@@ -38,7 +38,16 @@ def main():
     snapshots.add_argument("--incremental", action="store_true", help="Enable overlapped, copy-on-write snapshots")
     parser.add_argument("--chunked", action="store_true", help="Send depth bodies without Content-Length")
     parser.add_argument("--durable-files", action="store_true", help="Two durable copies without changing the threshold")
+    parser.add_argument("--traffic-worker", type=Path, help="Fibonacci.dll for concurrent HTTP and durable Streams")
+    parser.add_argument("--metrics-control", action="store_true", help="Run the historical 12k mixed Metrics control alone")
+    parser.add_argument("--legacy-control", action="store_true", help="Standard pre-removal binary without mode diagnostics")
     args = parser.parse_args()
+    if args.traffic_worker and (not args.depth or args.durable_files):
+        parser.error("--traffic-worker requires the supervisor depth profile")
+    if args.metrics_control and not args.traffic_worker:
+        parser.error("--metrics-control requires --traffic-worker")
+    if args.legacy_control and (not args.metrics_control or args.snapshot_mode != "A"):
+        parser.error("--legacy-control requires --metrics-control --snapshot-mode A")
 
     # Match the HTTP feature driver's limits before creating files or starting processes.
     def bounded(name, value, maximum):
@@ -92,18 +101,31 @@ def main():
         environment = {"CHAOS_FUNCTION": "chaos", "CHAOS_DEPTH": "1"}
     if args.deferred:
         environment["CHAOS_CALLBACK_URL"] = "http://127.0.0.1:30120/async-function-callback/chaos"
+    functions = {"chaos": {"command": [sys.executable, str(fixture), "--journal-directory", str(receipts)],
+                           "workingDirectory": str(ROOT), "environment": environment, "annotations": annotations}}
+    if args.traffic_worker:
+        args.traffic_worker = args.traffic_worker.resolve(strict=True)
+        traffic = runpy.run_path(str(ROOT / ".bin/queue_depth_traffic.py"))
+        if args.metrics_control:
+            functions.clear()
+        functions.update(traffic["functions"](args.traffic_worker, fixture, output, args.metrics_control))
     manifest.write_text(CHAOS["manifest_yaml"]({
         "schemaVersion": 1, "name": "backlog",
         "cluster": {"nodes": 3, "entrypointPort": 30120, "nodeHttpPortBase": PORTS[0],
-                    "raftPortBase": 3362, "nodeLogLevel": "Error"},
+                    "raftPortBase": 3362, "nodeLogLevel": "Warning" if args.metrics_control else "Error",
+                    **({"nodeH2cPortBase": 30131} if args.traffic_worker else {})},
         "processPorts": {"from": 6100, "to": 6199},
         "state": {"mode": "persistent", "directory": str(output / "state")},
-        "functions": {"chaos": {"command": [sys.executable, str(fixture), "--journal-directory", str(receipts)],
-                                "workingDirectory": str(ROOT), "environment": environment, "annotations": annotations}}
+        "functions": functions
     }))
     env = os.environ.copy()
     if args.depth:
-        env["Workers__LocalQueueStartFile"] = str(output / "release")
+        env.pop("Workers__LocalQueueStartFile", None)
+        env.pop("SLIMFAAS_BENCHMARK_GATED_FUNCTION", None)
+        if not args.metrics_control:
+            env["Workers__LocalQueueStartFile"] = str(output / "release")
+            if args.traffic_worker:
+                env["SLIMFAAS_BENCHMARK_GATED_FUNCTION"] = "chaos"
         env["SlimData__SnapshotIntervalEntries"] = "500"
         env["SlimData__SnapshotIntervalBytes"] = "33554432"
         args.snapshot_mode = args.snapshot_mode or ("C" if args.incremental else "A")
@@ -135,8 +157,13 @@ def main():
         (output / "heartbeat.json").write_text(json.dumps({"pid": os.getpid(), "phase": phase, "deadline": deadline}))
         if shutil.disk_usage(output).free < 20 * 1024**3 or time.time() > deadline:
             raise RuntimeError("Campaign disk or time boundary reached")
+    files = [runtime, driver, fixture, manifest, Path(__file__)]
+    if args.depth:
+        files += sorted((ROOT / ".bin").glob("queue_depth*.py"))
+    if args.traffic_worker:
+        files.append(args.traffic_worker)
     (output / "inputs.json").write_text(json.dumps({"args": sys.argv, "command": command, "load": load,
-        "hashes": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in (runtime, driver, fixture, manifest)}}))
+        "hashes": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}}))
     if args.depth:
         profile = runpy.run_path(str(ROOT / ".bin/queue_depth.py"))
         passed = profile["campaign"](args, output, PORTS, CHAOS, command, load, env, messages, timeout)

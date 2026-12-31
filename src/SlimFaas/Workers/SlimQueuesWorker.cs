@@ -94,6 +94,8 @@ public class SlimQueuesWorker(
     private CancellationToken _shutdown;
     private Task _returning = Task.CompletedTask;
     private int _observing;
+    private string? _gatedFunction;
+    private string? _releasePath;
 
     internal sealed class DispatchProgress
     {
@@ -108,8 +110,16 @@ public class SlimQueuesWorker(
         if (runtimeOptions?.Value.Orchestrator is "Process" or "Local" &&
             workersOptions.Value.LocalQueueStartFile is { Length: > 0 } release)
         {
-            while (!File.Exists(release))
-                await Task.Delay(100, stoppingToken).ConfigureAwait(false);
+            if (Environment.GetEnvironmentVariable("SLIMFAAS_BENCHMARK_GATED_FUNCTION") is { Length: > 0 } gated)
+            {
+                _gatedFunction = gated;
+                _releasePath = release;
+            }
+            else
+            {
+                while (!File.Exists(release))
+                    await Task.Delay(100, stoppingToken).ConfigureAwait(false);
+            }
         }
         var processingRequests = new Dictionary<string, Dictionary<string, TrackedHttpRequest>>(StringComparer.Ordinal);
         var awaiting202Requests = new Dictionary<string, List<Awaiting202Request>>(StringComparer.Ordinal);
@@ -198,6 +208,11 @@ public class SlimQueuesWorker(
             foreach (DeploymentInformation function in deployments.Functions)
             {
                 string functionName = function.Deployment;
+                if (functionName == _gatedFunction)
+                {
+                    if (!File.Exists(_releasePath)) continue;
+                    _gatedFunction = null;
+                }
                 Dictionary<string, TrackedHttpRequest> active = GetOrAdd(processingRequests, functionName);
                 List<Awaiting202Request> awaiting202 = GetOrAdd(awaiting202Requests, functionName);
                 var progress = GetOrAdd(progressByFunction, functionName);

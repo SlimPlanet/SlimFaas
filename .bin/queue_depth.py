@@ -141,6 +141,8 @@ def storage(root):
 def campaign(args, output, ports, chaos, command, load, env, count, timeout):
     size = args.payload_bytes
     estimate = budget(count, size, args.mixed)
+    if args.traffic_worker:
+        estimate += 350_000_000
     files = 3 * count if size > 1048576 else 3 * (count // 20 if args.mixed else 0)
     guard = subprocess.Popen([sys.executable, "-B", str(GUARD), str(output), str(os.getpid()), str(estimate),
                               str(files), str(int(time.time()) + 3 * timeout + 180)], start_new_session=True)
@@ -181,6 +183,9 @@ def campaign(args, output, ports, chaos, command, load, env, count, timeout):
 
 def run(args, output, ports, chaos, command, load, env, count, timeout, guard, db):
     request = chaos["request"]
+    traffic = None
+    if args.traffic_worker:
+        traffic = runpy.run_path(str(GUARD.with_name("queue_depth_traffic.py")))["Traffic"](args, output, ports, chaos)
     receipts = output / "receipts"
     result = {"mode": args.snapshot_mode, "messages": count, "size": args.payload_bytes, "mixed": args.mixed, "Integrity": False}
     deadline = time.time() + 3 * timeout + 180
@@ -195,6 +200,8 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                     raise RuntimeError("Missing node metrics")
                 node = read_metrics(raw)
                 if i in pids:
+                    if args.legacy_control and "slimdata_snapshot_mode" in node:
+                        raise ValueError("Unexpected legacy binary")
                     if "slimdata_snapshot_mode" in node:
                         verify_node(node, args.snapshot_mode, pids[i])
                     node["pid"] = pids[i]
@@ -210,6 +217,8 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
             until = time.monotonic() + timeout
             while time.monotonic() < until:
                 nodes = monitor(phase)
+                if traffic and phase == "drained":
+                    traffic.progress()
                 if at_depth(nodes, expected) and all("slimdata_snapshot_mode" in n for n in nodes):
                     for i, node in enumerate(nodes):
                         verify_node(node, args.snapshot_mode, pids[i])
@@ -245,16 +254,35 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                     pids = node_pids(records, sys.platform)
                 if len(set(pids.values())) != 3:
                     raise RuntimeError("Missing or repeated node PID")
+                if traffic:
+                    traffic.ready()
+                    if args.metrics_control:
+                        if any(os.getpgid(pid) != cluster.pid for pid in pids.values()):
+                            raise ValueError("Unrelated metrics control PID")
+                        def valid_control():
+                            nodes = monitor("control")
+                            return all(n.get("slimdata_process_id") == n["pid"] or args.legacy_control for n in nodes)
+                        chaos["wait_until"]("control counters", valid_control, 30)
+                        traffic.load("control", 12000)
+                        if not valid_control():
+                            raise ValueError("Lost control PID")
+                        return result | {"Integrity": True}
                 for port in ports:
                     if request(port, "/function/chaos/health", timeout=35)[0] != 200:
                         raise RuntimeError("Worker is not ready")
                 if not generation:
+                    if traffic:
+                        traffic.phase("idle")
                     barrier("empty", 0)
                     client = subprocess.Popen(load)
+                    if traffic:
+                        traffic.begin("fill")
                     try:
                         end = time.monotonic() + timeout
                         while client.poll() is None:
                             monitor("fill")
+                            if traffic:
+                                traffic.progress()
                             if time.monotonic() > end:
                                 raise TimeoutError("fill")
                             time.sleep(.75)
@@ -266,17 +294,30 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                             except subprocess.TimeoutExpired:
                                 client.kill()
                                 client.wait()
+                    if traffic:
+                        traffic.finish()
                     if client.returncode:
                         raise RuntimeError("Fill failed, retain journal")
                     result["fill_s"] = float((output / "fill-seconds").read_text())
                     accepted(db, output / "accepted.csv", count, args.payload_bytes, args.mixed)
                     barrier("full", count)
+                    if traffic:
+                        traffic.snapshot()
+                        barrier("checkpoint", count)
+                        traffic.begin_restart()
                 else:
                     barrier("restored", count)
+                    if traffic:
+                        traffic.restore()
+                        barrier("release-ready", count)
+                        traffic.begin("drain")
                     start = time.monotonic()
                     (output / "release").touch(exist_ok=False)
                     barrier("drained", 0)
                     result["drain_s"] = time.monotonic() - start
+                    if traffic:
+                        traffic.finish()
+                        traffic.retention()
             finally:
                 if cluster.poll() is None:
                     cluster.send_signal(signal.SIGINT)
@@ -286,6 +327,8 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                         os.killpg(cluster.pid, signal.SIGTERM)
                         cluster.wait(timeout=10)
                         raise
+                if traffic:
+                    traffic.close()
     result.update(reconcile(db, receipts))
     result["Integrity"] = result["received"] == count and not any(
         result[k] for k in ("invalid", "missing", "duplicate"))

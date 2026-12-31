@@ -43,6 +43,18 @@ class DepthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(node, "A", 42)
 
+    def test_retry_order_survives_receiver_process_change(self):
+        traffic = runpy.run_path(str(Path(__file__).with_name("queue_depth_traffic.py")))["Traffic"]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            retry = path / "depth-retry"
+            retry.mkdir()
+            receipt = dict(id="full", event="completed")
+            (retry / "receipts-a.jsonl").write_text(json.dumps(receipt | dict(utc=2, status=200)))
+            (retry / "receipts-b.jsonl").write_text(json.dumps(receipt | dict(utc=1, status=500)))
+            peer = traffic(None, path, [], dict(request=None, wait_until=None))
+            self.assertEqual([500, 200], [r["status"] for r in peer.receipts("depth-retry", "full")])
+
     def test_disk_backed_join(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)

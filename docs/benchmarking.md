@@ -176,6 +176,16 @@ and one HTTP target. The regular Local supervisor has a single declared
 storage identity and cannot prove a second durable copy. Three directories
 on one SSD exercise the protocol without providing independent disks.
 
+For mixed depth, add `--traffic-worker /absolute/path/to/Fibonacci.dll`
+from a Release publish of `samples/Fibonacci`. The Local reservation gate
+applies only to the measured queue. A separate worker and three Stream
+subscribers use the same gateways. A 60-second retry and a callback must
+survive a published snapshot and full restart. Inspect `streams.jsonl`,
+`probes.jsonl`, `traffic.jsonl` and per-phase admission results.
+Add `--metrics-control` for the short, standalone Metrics workload instead.
+Use `--legacy-control --snapshot-mode A` only with the pre-removal binary
+from `d81cfedf`, which does not expose the new mode and PID gauges.
+
 ## Three-node HTTP queue drain
 
 Publish the runtime and build the Release benchmarks driver. Use a fresh

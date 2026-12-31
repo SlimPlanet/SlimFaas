@@ -28,6 +28,34 @@ public sealed class FeatureEvidenceTests
             AdmissionRunner.Routes("mixed", "worker", false, 5000));
     }
 
+    [Theory]
+    [InlineData("event: ready\ndata: hello\n\ndata: done\n\n", true)]
+    [InlineData("event: ready\ndata: hello\n\n", false)]
+    [InlineData("data: done\n\nevent: ready\ndata: hello\n\n", false)]
+    [InlineData("event: ready\ndata: hello\n\ndata: done\n\nextra", false)]
+    public async Task Depth_stream_checks_every_fragment(string text, bool valid)
+    {
+        using MemoryStream stream = new(System.Text.Encoding.UTF8.GetBytes(text));
+        byte[] buffer = new byte[3];
+        int read = await stream.ReadAsync(buffer);
+        var check = AdmissionRunner.CheckResponseAsync(stream, buffer, read, false, false,
+            System.Diagnostics.Stopwatch.GetTimestamp(), CancellationToken.None);
+        if (valid)
+        {
+            var result = await check;
+            Assert.NotNull(result.First);
+            Assert.NotNull(result.Gap);
+        }
+        else await Assert.ThrowsAsync<InvalidDataException>(() => check);
+    }
+
+    [Fact]
+    public void Depth_traffic_excludes_the_async_route()
+    {
+        Assert.Equal(AdmissionRunner.Routes("mixed", "worker", false)[..3],
+            AdmissionRunner.Routes("streaming", "worker", false));
+    }
+
     [Fact]
     public void Direct_requests_cannot_bypass_durable_delivery() =>
         Assert.Throws<ArgumentException>(() => AdmissionRunner.Routes("mixed", "worker", true));

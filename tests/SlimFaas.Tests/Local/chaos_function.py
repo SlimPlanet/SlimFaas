@@ -139,6 +139,12 @@ def handler(journal, repair):
             fail = query.get("fail", ["0"])[0]
             failed = (fail == "always" and not repair.exists()) or (fail.isdigit() and attempt < int(fail))
             status = 422 if digest != expected else 500 if failed else int(query.get("status", ["200"])[0])
+            if os.environ.get("CHAOS_STREAM_PROBE") == "1" and request_id == "full" and status == 200:
+                function = os.environ["CHAOS_FUNCTION"]
+                if function == "depth-callback":
+                    status = 202
+                elif function == "depth-retry" and attempt == 1:
+                    status = 500
             callback = os.environ.get("CHAOS_CALLBACK_URL")
             if callback and status == 200:
                 self.respond(202, receipt)
