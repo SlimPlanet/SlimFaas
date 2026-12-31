@@ -13,11 +13,11 @@ FLOOR = 80_000_000_000
 STOP = FLOOR + 550_000_000
 
 
-def budget(count, size, mixed, offload=False):
+def budget(count, size, mixed):
     """Three replicas, current and pending snapshots, retained generation, WAL and journals."""
     large = count // 20 if mixed else 0
     payload = (count - large) * size + large * 2097152
-    files = count if offload or size > 1048576 else large
+    files = count if size > 1048576 else large
     inline = payload - (large * 2097152 if mixed else payload if size > 1048576 else 0)
     # Include envelope, retries, Raft metadata and file proofs in the worst case.
     # This fixture has a fixed route, three gateways, one retry and no user headers

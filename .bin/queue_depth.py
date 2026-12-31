@@ -128,9 +128,8 @@ def storage(root):
 
 def campaign(args, output, ports, chaos, command, load, env, count, timeout):
     size = args.payload_bytes
-    adaptive = bool(args.adaptive_high_bytes and size >= 65536)
-    estimate = budget(count, size, args.mixed, adaptive)
-    files = 3 * count if adaptive or size > 1048576 else 3 * (count // 20 if args.mixed else 0)
+    estimate = budget(count, size, args.mixed)
+    files = 3 * count if size > 1048576 else 3 * (count // 20 if args.mixed else 0)
     guard = subprocess.Popen([sys.executable, "-B", str(GUARD), str(output), str(os.getpid()), str(estimate),
                               str(files), str(int(time.time()) + 3 * timeout + 180)], start_new_session=True)
     try:
@@ -145,7 +144,7 @@ def campaign(args, output, ports, chaos, command, load, env, count, timeout):
         if args.wal_chunk_bytes:
             runpy.run_path(str(Path(__file__).with_name("run-platform-workload.py")))["prepare_fresh_wal"](
                 output / "state", args.wal_chunk_bytes)
-            if args.durable_files or args.adaptive_high_bytes:
+            if args.durable_files:
                 for i in range(3):
                     source = output / "state/data" / f"slimfaas-{i}"
                     volume = source.parent / f"volume-{i}"
@@ -200,6 +199,11 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                     disk = storage(output)
                     if expected and any(receipts.glob("receipts-*.jsonl")):
                         raise ValueError("Early delivery")
+                    if expected:
+                        large = count // 20 if args.mixed else count if args.payload_bytes > 1048576 else 0
+                        copies = sum(d["files"] for d in disk)
+                        if (not large and copies) or copies < large * (2 if args.durable_files else 1):
+                            raise ValueError(f"Unexpected Files path at {phase}: {copies} copies for {large} bodies")
                     if expected or not any(d["files"] for d in disk):
                         result[phase] = dict(nodes=nodes, disk=disk, time=time.time())
                         (output / (phase + ".json")).write_text(json.dumps(result[phase]))
@@ -209,7 +213,7 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
 
         for generation in range(2):
             start = time.monotonic()
-            cmd = command + [str(generation)] if args.durable_files or args.adaptive_high_bytes else command
+            cmd = command + [str(generation)] if args.durable_files else command
             cluster = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
             try:
                 def ready():

@@ -315,16 +315,6 @@ serviceCollectionSlimFaas.AddHttpClient();
 serviceCollectionSlimFaas.AddSingleton<ISlimFaasQueue, SlimFaasQueue>();
 serviceCollectionSlimFaas.AddSingleton<IFileAdmissionService, FileAdmissionService>();
 serviceCollectionSlimFaas.AddHostedService<FileAdmissionReconciler>();
-if (slimFaasOptions.AdaptiveOffload.Enabled)
-{
-    serviceCollectionSlimFaas.AddSingleton(sp =>
-    {
-        var state = sp.GetRequiredService<SlimPersistentState>().SlimDataState;
-        var cluster = sp.GetRequiredService<IRaftCluster>();
-        return new AdaptiveOffloadPolicy(sp.GetRequiredService<IOptions<SlimFaasOptions>>().Value.AdaptiveOffload,
-            function => state.Queue("Queue:" + function).Bytes, () => cluster.Members.Count);
-    });
-}
 if (slimFaasOptions.AsyncAdmission.Enabled)
 {
     serviceCollectionSlimFaas.AddSingleton(sp =>

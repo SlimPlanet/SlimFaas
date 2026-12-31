@@ -18,6 +18,7 @@ internal static class QueueDepthRunner
         int count = arguments.GetInt("messages", 10000, 3, 1_000_000);
         int concurrency = arguments.GetInt("concurrency", 32, 1, 128);
         int size = arguments.GetInt("payload-bytes", 128, 128, 2 * 1024 * 1024);
+        bool chunked = arguments.GetInt("chunked", 0, 0, 1) == 1;
         bool mixed = arguments.GetInt("mixed", 0, 0, 1) == 1;
         if ((mixed && (size != 4096 || count % 20 != 0)) ||
             (long)count * (mixed ? 108749 : size) > 4_096_000_000L)
@@ -59,6 +60,7 @@ internal static class QueueDepthRunner
                     hash = Convert.ToHexStringLower(SHA256.HashData(body.AsSpan(0, length)));
                     using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(nodes[gateway], "async-function/chaos/echo"));
                     request.Content = new ByteArrayContent(body, 0, length);
+                    if (chunked) request.Headers.TransferEncodingChunked = true;
                     request.Headers.Add("X-Chaos-Id", id);
                     request.Headers.Add("X-Chaos-Sha256", hash);
                     sent = Stopwatch.GetTimestamp();

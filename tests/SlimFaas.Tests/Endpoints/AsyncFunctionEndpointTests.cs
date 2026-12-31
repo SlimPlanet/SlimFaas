@@ -217,8 +217,9 @@ public class AsyncFunctionEndpointTests
         foreach (bool durableAdmission in new[] { false, true })
             yield return new object[] { threshold, delta, unknownLength, rootPath, durableAdmission };
 
-        yield return new object[] { 1024 * 1024, 1024 * 1024, true, false, false };
-        yield return new object[] { 1024 * 1024, 1024 * 1024, true, false, true };
+        foreach (bool unknownLength in new[] { false, true })
+        foreach (bool durableAdmission in new[] { false, true })
+            yield return new object[] { 1024 * 1024, 1024 * 1024, unknownLength, false, durableAdmission };
     }
 
     [Theory]

@@ -154,7 +154,8 @@ journal to independent fsynced receipts by request ID, element ID, length
 and SHA-256. Inspect `status.json`, the four boundary files, `samples.jsonl`,
 `guard.jsonl` and `feature-results.json`. A partial run stays failed.
 
-Use 3 to 1,000,000 messages with 128, 4096, 65536, 1048576 or 2097152 bytes.
+Use 3 to 1,000,000 messages with 128, 4096, 65536, 1048576, 1048577 or 2097152 bytes.
+Use `--chunked` to omit Content-Length. Exactly 1 MiB stays inline by default.
 For a 95/5 mix add `--mixed --payload-bytes 4096` and use multiples of 20.
 The total payload cap is 4,096,000,000 bytes. Add `--wal-chunk-bytes 65536`
 only on fresh storage. Use `--incremental` for the experimental snapshot
@@ -164,9 +165,9 @@ inodes and stops the controller on a breach. For container runs monitor
 the host backing device separately. Time to drain includes the wait for
 refreshed zero counters and file cleanup. Receipt verification follows it.
 
-Use `--durable-files` for a two-copy control, then
-`--adaptive-high-bytes 2097152` for the same setup with a 2 MiB high
-watermark and a 1 MiB low watermark. Both run the Local Raft fixture
+For the historical adaptive offload trials use the runtime and scripts
+at `9ad695fd` as recorded in the [original replay](reliability/2026-12-31/depth/REPLAY.md).
+Use `--durable-files` for a two-copy control. This runs the Local Raft fixture
 with a separate storage root per member, its default retry configuration
 and one HTTP target. The regular Local supervisor has a single declared
 storage identity and cannot prove a second durable copy. Three directories

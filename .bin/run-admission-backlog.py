@@ -34,8 +34,7 @@ def main():
     parser.add_argument("--mixed", action="store_true", help="95%% 4 KiB and 5%% 2 MiB")
     parser.add_argument("--wal-chunk-bytes", type=int, choices=[65536])
     parser.add_argument("--incremental", action="store_true", help="Enable overlapped, copy-on-write snapshots")
-    parser.add_argument("--adaptive-high-bytes", type=int, default=0,
-                        help="Use two durable copies and resume inline below half this queue budget")
+    parser.add_argument("--chunked", action="store_true", help="Send depth bodies without Content-Length")
     parser.add_argument("--durable-files", action="store_true", help="Two durable copies without changing the threshold")
     args = parser.parse_args()
 
@@ -57,12 +56,10 @@ def main():
             parser.error("--depth requires at least three requests and ordinary async completion")
         if args.mixed and (args.payload_bytes != 4096 or messages % 20):
             parser.error("--mixed requires --payload-bytes 4096 and complete groups of 20")
-        if args.payload_bytes not in (128, 4096, 65536, 1048576, 2097152) or (
+        if args.payload_bytes not in (128, 4096, 65536, 1048576, 1048577, 2097152) or (
                 messages * (108749 if args.mixed else args.payload_bytes) > 4096000000):
             parser.error("Unsupported depth payload or total body budget exceeded")
-        if not 0 <= args.adaptive_high_bytes < 2**63:
-            parser.error("Invalid adaptive watermark")
-    elif (args.payload_bytes != 128 or args.mixed or args.wal_chunk_bytes or args.adaptive_high_bytes or
+    elif (args.payload_bytes != 128 or args.mixed or args.wal_chunk_bytes or args.chunked or
           args.durable_files or args.incremental):
         parser.error("Depth options require --depth")
     output = args.output.resolve()
@@ -108,11 +105,8 @@ def main():
         env["SlimData__SnapshotIntervalEntries"] = "500"
         env["SlimData__SnapshotIntervalBytes"] = "33554432"
         env["SlimData__IncrementalSnapshots"] = str(args.incremental).lower()
-        if args.durable_files or args.adaptive_high_bytes:
+        if args.durable_files:
             env.update(SlimData__Files__RequiredDurableCopies="2", SlimData__Files__DurableWrites="true")
-        if args.adaptive_high_bytes:
-            env.update(SlimFaas__AdaptiveOffload__HighBytes=str(args.adaptive_high_bytes),
-                       SlimFaas__AdaptiveOffload__LowBytes=str(args.adaptive_high_bytes // 2))
     else:
         # Legacy short drain probe only. Its WAL delta requires a single snapshot window.
         env["SlimData__SnapshotIntervalEntries"] = "1000000"
@@ -120,7 +114,7 @@ def main():
     if args.offload:
         env["SlimFaas__AsyncBodyOffloadThresholdBytes"] = "1024"
     command = (["dotnet"] if runtime.suffix == ".dll" else []) + [str(runtime), "local", "up", "-f", str(manifest)]
-    if args.durable_files or args.adaptive_high_bytes:
+    if args.durable_files:
         command = [sys.executable, "-B", str(ROOT / ".bin/queue_depth_nodes.py"),
                    str(output), str(runtime), str(concurrency)]
     load = (["dotnet"] if driver.suffix == ".dll" else []) + [
@@ -131,7 +125,7 @@ def main():
     if args.depth:
         load[load.index("http-async")] = "queue-depth"
         load[load.index("--payload-bytes") + 1] = str(args.payload_bytes)
-        load.extend(["--mixed", str(int(args.mixed))])
+        load.extend(["--mixed", str(int(args.mixed)), "--chunked", str(int(args.chunked))])
     deadline = time.time() + timeout + 360
     def check(phase):
         (output / "heartbeat.json").write_text(json.dumps({"pid": os.getpid(), "phase": phase, "deadline": deadline}))
