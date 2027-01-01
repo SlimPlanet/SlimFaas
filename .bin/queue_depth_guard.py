@@ -1,4 +1,4 @@
-"""Independent resource guard for queue-depth tests. All byte counts are decimal."""
+"""Independent resource guard for queue-depth tests. 80 GB at launch, 20 GiB plus shutdown headroom during a run."""
 import json
 import os
 from pathlib import Path
@@ -9,8 +9,10 @@ import subprocess
 import sys
 import time
 
-FLOOR = 80_000_000_000
-STOP = FLOOR + 550_000_000
+START = 80_000_000_000
+RESERVE = 20 * 1024**3
+# Allow three members to finish an in-flight write during controller shutdown.
+STOP = RESERVE + 2 * 1024**3
 
 
 def budget(count, size, mixed):
@@ -51,10 +53,23 @@ def memory():
     return [available, data["SwapTotal"] - data["SwapFree"]]
 
 
-def unsafe(record, first, estimate=0, files=0):
-    for free, inodes in record["volumes"].values():
-        if free <= STOP + estimate or (inodes is not None and inodes < 50000 + files):
-            return "volume budget"
+def unsafe(record, first=None, estimate=0, files=0):
+    # Only the first sample gates launch. Data mounts can have smaller quotas
+    # than their backing device. Evaluate those independently of the 80 GB gate.
+    starting = first is None
+    first = first or record
+    launch = record.get("launch", ("host", "vm"))
+    record["stage"] = "launch" if starting else "running"
+    record["below_start"] = [p for p, (free, _) in record["volumes"].items() if free < START]
+    for path, (free, inodes) in record["volumes"].items():
+        if free <= STOP:
+            return f"disk emergency: {path}"
+        if starting and path in launch and free < START:
+            return f"insufficient start space: {path}"
+        if starting and path in record.get("data", ()) and free < estimate + STOP:
+            return f"data capacity: {path}"
+        if inodes is not None and inodes < 50000 + (files if starting else 0):
+            return f"inode emergency: {path}"
     for system in record["memory"]:
         ram, swap = record["memory"][system]
         if ram < 1_500_000_000 or swap - first["memory"][system][1] > 512_000_000:
@@ -88,7 +103,11 @@ while True:
                     if not select.select([remote.stdout], [], [], 4)[0]:
                         raise TimeoutError("VM sampler stale")
                     volumes["vm"], record["memory"]["vm"] = json.loads(remote.stdout.readline())
-                error = unsafe(record, first or record, 0 if first else estimate, 0 if first else files)
+                record["launch"] = [str(Path.cwd()), *(["vm"] if remote else [])]
+                record["data"] = [str(p) for p in paths if p != Path.cwd() and p.exists()]
+                error = unsafe(record, first, estimate, files)
+                if error:
+                    record["stop"] = error
                 print(json.dumps(record), file=stream, flush=True)
                 if error or time.time() > deadline:
                     raise RuntimeError(error or "deadline")

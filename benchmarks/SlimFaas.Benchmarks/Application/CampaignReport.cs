@@ -227,7 +227,7 @@ internal static class CampaignReport
     private static (double? Cpu, double? Peak) DepthResources(string directory, JsonElement start, JsonElement end, string mode)
     {
         string samples = Path.Combine(directory, "samples.jsonl");
-        if (!File.Exists(samples) || Number(start, "time") is not double begin || Number(end, "time") is not double finish ||
+        if ((!File.Exists(samples) && !File.Exists(samples + ".gz")) || Number(start, "time") is not double begin || Number(end, "time") is not double finish ||
             finish <= begin || Property(start, "nodes") is not { ValueKind: JsonValueKind.Array } initial ||
             Property(end, "nodes") is not { ValueKind: JsonValueKind.Array } final ||
             initial.GetArrayLength() != 3 || final.GetArrayLength() != 3)
@@ -243,7 +243,10 @@ internal static class CampaignReport
             cpu += after - before;
         }
         double peak = 0;
-        foreach (string line in File.ReadLines(samples))
+        using Stream input = File.Exists(samples) ? File.OpenRead(samples)
+            : new System.IO.Compression.GZipStream(File.OpenRead(samples + ".gz"), System.IO.Compression.CompressionMode.Decompress);
+        using var reader = new StreamReader(input);
+        while (reader.ReadLine() is { } line)
         {
             using JsonDocument sample = JsonDocument.Parse(line);
             if (Number(sample.RootElement, "time") is not double time || time < begin - 0.2 || time > finish)

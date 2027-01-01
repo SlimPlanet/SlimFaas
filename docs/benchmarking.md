@@ -175,10 +175,14 @@ These experiments leave the queue format, Files threshold and WAL unchanged.
 The controller checks gateway PIDs and modes. For ordinary 128-byte depth runs
 from 10k it also reconciles the per-writer `SnapshotPathV1` log with each
 process generation. D requires positive writes and no clone or comparison.
-The separate guard budgets three replicas, snapshots,
-files, WAL and journals above 80 GB available, monitors memory, swap and
-inodes and stops the controller on a breach. For container runs monitor
-the host backing device separately. Time to drain includes the wait for
+The guard requires at least 80,000,000,000 bytes free on the host and on
+a VM hosting the workload **only when starting an independent run**.
+Equality passes. The storage estimate applies separately to the data
+mounts. During fill, full restart, restore, drain, reconciliation and
+export, readings below 80 GB are warnings recorded in `guard.jsonl`.
+An emergency stop protects 20 GiB with 2 GiB of shutdown headroom.
+Memory, swap, inodes and deadlines remain guarded. Monitor the backing
+host separately for container runs. Time to drain includes the wait for
 refreshed zero counters and file cleanup. Receipt verification follows it.
 
 For the historical adaptive offload trials use the runtime and scripts

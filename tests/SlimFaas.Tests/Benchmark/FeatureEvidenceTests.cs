@@ -361,6 +361,14 @@ public sealed class FeatureEvidenceTests
             if (samples)
                 await File.WriteAllLinesAsync(Path.Combine(directory, "samples.jsonl"),
                     new[] { empty, full, restored, drained }.Select(item => JsonSerializer.Serialize(item)));
+            if (samples && mode == "E")
+            {
+                string raw = Path.Combine(directory, "samples.jsonl");
+                await using var target = File.Create(raw + ".gz");
+                await using var gzip = new System.IO.Compression.GZipStream(target, System.IO.Compression.CompressionLevel.Fastest);
+                await gzip.WriteAsync(await File.ReadAllBytesAsync(raw));
+                File.Delete(raw);
+            }
             string output = Path.Combine(directory, "export.md");
             await CampaignReport.WriteAsync(directory, output);
             using JsonDocument report = JsonDocument.Parse(await File.ReadAllTextAsync(Path.ChangeExtension(output, ".json")));

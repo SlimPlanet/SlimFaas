@@ -183,12 +183,14 @@ def campaign(args, output, ports, chaos, command, load, env, count, timeout):
     if args.traffic_worker:
         estimate += 350_000_000
     files = 3 * count if size > 1048576 else 3 * (count // 20 if args.mixed else 0)
+    groups = []
     guard = subprocess.Popen([sys.executable, "-B", str(GUARD), str(output), str(os.getpid()), str(estimate),
                               str(files), str(int(time.time()) + 3 * timeout + 180)], start_new_session=True)
     try:
         for _ in range(150):
             if guard.poll() is not None:
-                raise RuntimeError("Preflight failed, see INCOMPLETE")
+                detail = output / "INCOMPLETE"
+                raise RuntimeError("Preflight failed: " + (detail.read_text() if detail.exists() else "guard lost"))
             if (output / "guard.ready").exists():
                 break
             time.sleep(.1)
@@ -206,21 +208,25 @@ def campaign(args, output, ports, chaos, command, load, env, count, timeout):
         with tempfile.TemporaryDirectory(dir=output) as temp:
             db = sqlite3.connect(Path(temp) / "index")
             try:
-                result = run(args, output, ports, chaos, command, load, env, count, timeout, guard, db)
+                result = run(args, output, ports, chaos, command, load, env, count, timeout, guard, db, groups)
             finally:
                 db.close()
         if guard.poll() is not None:
             raise RuntimeError("Guard exited early")
+        (output / "feature-results.json").write_text(json.dumps(result, indent=2))
     finally:
         (output / "guard.done").touch()
         guard.wait(timeout=12)
+        if os.environ.get("QUEUE_DEPTH_ARCHIVE") == "1":
+            storage_tools = runpy.run_path(str(GUARD.with_name("queue_depth_storage.py")))
+            if not storage_tools["clean"](output, groups):
+                print("Incomplete journal cleanup, retain original evidence", file=sys.stderr)
     if guard.returncode or (output / "INCOMPLETE").exists():
         raise RuntimeError("Resource guard interrupted campaign")
-    (output / "feature-results.json").write_text(json.dumps(result, indent=2))
     return result["Integrity"]
 
 
-def run(args, output, ports, chaos, command, load, env, count, timeout, guard, db):
+def run(args, output, ports, chaos, command, load, env, count, timeout, guard, db, groups):
     request = chaos["request"]
     traffic = None
     if args.traffic_worker:
@@ -282,6 +288,7 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
             start = time.monotonic()
             cmd = command + [str(generation)] if args.durable_files else command
             cluster = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+            groups.append(cluster.pid)
             try:
                 def ready():
                     if cluster.poll() is not None or guard.poll() is not None:
@@ -313,7 +320,8 @@ def run(args, output, ports, chaos, command, load, env, count, timeout, guard, d
                     if traffic:
                         traffic.phase("idle")
                     barrier("empty", 0)
-                    client = subprocess.Popen(load)
+                    client = subprocess.Popen(load, start_new_session=True)
+                    groups.append(client.pid)
                     if traffic:
                         traffic.begin("fill")
                     try:

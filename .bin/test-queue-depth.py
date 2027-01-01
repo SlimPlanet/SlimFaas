@@ -1,5 +1,7 @@
 """Small independent checks for queue-depth sampling and journal integrity."""
+import gzip
 import json
+from unittest.mock import patch
 from pathlib import Path
 import runpy
 import sqlite3
@@ -9,6 +11,9 @@ import uuid
 
 PROFILE = runpy.run_path(str(Path(__file__).with_name("queue_depth.py")))
 GUARD = runpy.run_path(str(Path(__file__).with_name("queue_depth_guard.py")))
+
+
+STORAGE = runpy.run_path(str(Path(__file__).with_name("queue_depth_storage.py")))
 
 
 class DepthTests(unittest.TestCase):
@@ -24,6 +29,30 @@ class DepthTests(unittest.TestCase):
                      [first, probe.replace("4 2", "4 1")], [first.replace("slimfaas-0", "slimfaas-2"), probe]):
             with self.assertRaises(ValueError):
                 list(read(rows, result))
+
+    def test_cleanup_under_start_threshold_protects_active_files_and_retries(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work).resolve()
+            data = b"evidence" * 100000
+            journal = folder / "accepted.csv"
+            journal.write_bytes(data)
+            clean = STORAGE["clean"]
+            self.assertFalse(clean(folder, []))
+            (folder / "guard.done").touch()
+            with patch.dict(clean.__globals__, stopped=lambda pid: False):
+                self.assertFalse(clean(folder, [99]))
+            with patch.dict(STORAGE["pack"].__globals__, free=lambda path: 75_000_000_000):
+                with patch.object(gzip, "open", side_effect=OSError("bad readback")):
+                    self.assertFalse(clean(folder, []))
+                self.assertEqual(data, journal.read_bytes())
+                self.assertTrue(clean(folder, []))
+                with gzip.open(folder / "accepted.csv.gz", "rb") as evidence:
+                    self.assertEqual(data, evidence.read())
+            self.assertFalse(STORAGE["scratch_ok"](GUARD["STOP"] + 1000, 1000000))
+            samples = iter([[79_990_000_000], [80_000_000_000]])
+            calls = []
+            STORAGE["wait_for_start"](lambda: next(samples), lambda: calls.append(1), lambda _: None)
+            self.assertEqual(2, len(calls))
 
     def test_io_counters_follow_current_runtime_and_skip_mac_wrapper(self):
         lines = ["[node/slimfaas-0] started pid=11", "[node/slimfaas-1] started pid=12",
@@ -113,12 +142,34 @@ class DepthTests(unittest.TestCase):
     def test_guard_rejects_smallest_volume_inodes_memory_and_swap(self):
         record = {"volumes": {"host": [91_000_000_000, 9000000]}, "memory": {"local": [8_000_000_000, 0]}}
         self.assertIsNone(GUARD["unsafe"](record, record))
-        for extra in ({"volumes": record["volumes"] | {"vm": [80_000_000_000, 9000000]}},
+        for extra in ({"volumes": record["volumes"] | {"vm": [GUARD["STOP"], 9000000]}},
                       {"volumes": {"pv": [90_000_000_000, 100]}},
                       {"memory": {"local": [8_000_000_000, 600_000_000]}},
                       {"memory": {"local": [1_000_000_000, 0]}}):
             self.assertIsNotNone(GUARD["unsafe"](record | extra, record))
-        self.assertIsNotNone(GUARD["unsafe"](record, record, GUARD["budget"](1000000, 4096, False)))
+        record["data"] = ["pv"]
+        record["volumes"]["pv"] = [30_000_000_000, 9000000]
+        self.assertIsNotNone(GUARD["unsafe"](record, estimate=GUARD["budget"](1000000, 4096, False)))
+
+    def test_only_first_sample_gates_the_host_and_load_vm(self):
+        def sample(host, vm=81_000_000_000):
+            return {"volumes": {"host": [host, 800000], "vm": [vm, 800000], "pv": [45_000_000_000, 800000]},
+                    "data": ["pv"], "memory": {"local": [8_000_000_000, 0]}}
+
+        check = GUARD["unsafe"]
+        for host, vm in ((79_990_000_000, GUARD["START"]), (GUARD["START"], 79_990_000_000)):
+            self.assertIn("insufficient start", check(sample(host, vm)))
+        self.assertIsNone(check(sample(GUARD["START"], GUARD["START"]), estimate=6_000_000_000))
+        first = sample(81_000_000_000)
+        self.assertIsNone(check(first))
+        for phase in ("fill", "restart", "restore", "drain", "verify", "export"):
+            with self.subTest(phase):
+                current = sample(75_000_000_000)
+                self.assertIsNone(check(current, first))
+                self.assertIn("host", current["below_start"])
+        self.assertIn("disk emergency", check(sample(GUARD["STOP"]), first))
+        self.assertIn("insufficient start", check(sample(75_000_000_000)))
+        self.assertIsNone(check(sample(GUARD["START"])))
 
 
 if __name__ == "__main__":
