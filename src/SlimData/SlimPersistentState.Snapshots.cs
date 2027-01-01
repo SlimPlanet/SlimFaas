@@ -191,7 +191,8 @@ public sealed partial class SlimPersistentState
         bool clone = _snapshotMode == SnapshotMode.Incremental || SnapshotReusePolicy.UsesClone(choice);
         SnapshotPersistence writer = new(SnapshotFile(index, term), 0L,
             incremental: clone || _snapshotMode == SnapshotMode.SequentialBlocks,
-            source: clone ? source : null, choice: choice, measure: _traceSnapshotPath);
+            source: clone ? source : null, choice: choice, measure: _traceSnapshotPath,
+            unbuffered: _snapshotMode == SnapshotMode.SequentialBlocks);
         try
         {
             if (writer.CloneAttempted) Interlocked.Increment(ref _cloneAttempts);
@@ -300,7 +301,7 @@ public sealed partial class SlimPersistentState
         internal long ReusedBytes => Blocks?.ReusedBytes ?? 0;
         internal SnapshotPersistence(FileInfo destination, long preallocationSize, bool incremental = false,
             string? source = null, SnapshotReusePolicy.Choice choice = SnapshotReusePolicy.Choice.Fixed,
-            bool measure = false)
+            bool measure = false, bool unbuffered = false)
         {
             Choice = choice;
             Destination = destination;
@@ -311,7 +312,7 @@ public sealed partial class SlimPersistentState
             _stream = new FileStream(_temporaryPath, new FileStreamOptions
             {
                 Mode = cloned ? FileMode.Open : FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
-                BufferSize = SnapshotTransferBufferSize,
+                BufferSize = unbuffered ? 1 : SnapshotTransferBufferSize,
                 Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
                 PreallocationSize = preallocationSize
             });
