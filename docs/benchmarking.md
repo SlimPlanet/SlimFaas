@@ -128,6 +128,11 @@ scenario below to evaluate coordination.
 
 ## Simultaneous queue depth
 
+The [five-mode qualification](reliability/2027-01-01/queue-snapshots.md)
+compares standard, overlapping, incremental, sequential block and adaptive
+writes on one frozen build. It includes both run orders, per-writer decisions
+and separate integrity and HTTP performance results.
+
 The [three-mode qualification](reliability/2026-12-31/snapshot-modes.md)
 records the standard, overlapping full and incremental million-message
 runs, including shared-cluster Streams and HTTP probes.

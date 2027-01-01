@@ -1,0 +1,59 @@
+first,second,same,exceeded,rps,p99_ms,first_byte_p99_ms,cpu_ms_op,peak_B,raft_op
+control-01-A,control-02-B,False,p99_ms first_byte_p99_ms,-7.6051,113.678,193.5349,-0.366,0.2578,-0.3958
+control-01-A,control-09-B,False,rps p99_ms first_byte_p99_ms,-19.8903,138.0796,205.2112,-0.7841,2.758,-4.4388
+control-10-A,control-02-B,False,,31.1758,-18.6645,-14.2227,-1.2218,-3.639,3.3441
+control-10-A,control-09-B,False,,13.7341,-9.3761,-10.8106,-1.6363,-1.236,-0.8507
+control-01-A,control-10-A,True,rps p99_ms first_byte_p99_ms,-29.5641,162.7118,242.2058,0.8663,4.044,-3.6189
+control-02-B,control-03-D,False,,4.7782,-38.2263,-49.8575,3.6951,1.7189,0.6245
+control-02-B,control-08-D,False,,-1.8143,9.7124,3.9512,3.4332,0.0065,0.3974
+control-09-B,control-03-D,False,,20.8464,-44.5577,-51.7758,4.1321,-0.756,4.8817
+control-09-B,control-08-D,False,,13.2429,-1.5323,-0.0256,3.8691,-2.4267,4.645
+control-02-B,control-05-E,False,,3.6693,-37.8748,-48.3345,2.0976,0.4395,2.1289
+control-02-B,control-06-E,False,rps p99_ms first_byte_p99_ms,-22.0511,17.7487,12.0906,-0.2623,2.3765,-3.2359
+control-09-B,control-05-E,False,,19.5674,-44.2422,-50.311,2.5278,-2.0043,6.4497
+control-09-B,control-06-E,False,rps,-10.0973,5.6802,7.8024,0.158,-0.1143,0.858
+control-02-B,control-09-B,True,rps p99_ms,-13.2964,11.4198,3.9778,-0.4196,2.4937,-4.059
+control-03-D,control-04-C,False,first_byte_p99_ms,-0.31,8.5693,48.0947,0.5789,1.7635,0.3667
+control-03-D,control-07-C,False,rps p99_ms first_byte_p99_ms,-20.2247,86.1214,116.6266,-3.2816,-0.8801,-3.9492
+control-08-D,control-04-C,False,,6.3835,-38.8699,-28.5642,0.8336,3.506,0.5937
+control-08-D,control-07-C,False,rps,-14.8683,4.7959,4.4932,-3.0367,0.8171,-3.732
+control-03-D,control-05-E,False,,-1.0584,0.569,3.0375,-1.5406,-1.2578,1.4951
+control-03-D,control-06-E,False,rps p99_ms first_byte_p99_ms,-25.6059,90.6129,123.5443,-3.8164,0.6465,-3.8364
+control-08-D,control-05-E,False,,5.585,-43.3745,-50.2983,-1.2913,0.433,1.7246
+control-08-D,control-06-E,False,rps,-20.6108,7.3248,7.83,-3.5728,2.3699,-3.6189
+control-03-D,control-08-D,True,p99_ms first_byte_p99_ms,-6.2919,77.6037,107.3117,-0.2526,-1.6835,-0.2257
+control-04-C,control-05-E,False,,-0.7507,-7.3689,-30.4246,-2.1073,-2.9689,1.1242
+control-04-C,control-06-E,False,rps p99_ms first_byte_p99_ms,-25.3745,75.5679,50.9468,-4.37,-1.0976,-4.1877
+control-07-C,control-05-E,False,,24.0254,-45.9659,-52.4354,1.8,-0.381,5.6681
+control-07-C,control-06-E,False,,-6.7454,2.4132,3.1933,-0.5529,1.5402,0.1175
+control-04-C,control-07-C,True,rps p99_ms first_byte_p99_ms,-19.9766,71.4309,46.2758,-3.8383,-2.5978,-4.3002
+control-05-E,control-06-E,True,rps p99_ms first_byte_p99_ms,-24.8101,89.5344,116.9543,-2.3114,1.9286,-5.2529
+control-11-A,control-12-B,False,rps p99_ms first_byte_p99_ms,-27.8149,214.5605,554.8209,-3.1513,2.6314,-5.7446
+control-11-A,control-19-B,False,rps p99_ms first_byte_p99_ms,-27.5405,189.493,418.6163,-5.0053,3.4691,-5.9955
+control-20-A,control-12-B,False,rps first_byte_p99_ms,-17.3097,7.5789,19.6655,-2.1087,-2.5728,-3.1241
+control-20-A,control-19-B,False,rps,-16.9954,-0.9941,-5.2253,-3.9827,-1.7776,-3.3821
+control-11-A,control-20-A,True,rps p99_ms first_byte_p99_ms,-12.7042,192.3998,447.2094,-1.065,5.3417,-2.705
+control-12-B,control-13-D,False,,34.383,-64.5043,-67.5211,2.3464,-0.5121,5.8284
+control-12-B,control-18-D,False,,30.957,-51.5543,-61.4928,3.6175,2.4039,5.6509
+control-19-B,control-13-D,False,,33.8741,-61.4307,-58.9912,4.3439,-1.3176,6.1109
+control-19-B,control-18-D,False,,30.4611,-47.3594,-51.3796,5.6398,1.5748,5.933
+control-12-B,control-15-E,False,,28.7495,-50.8995,-63.3132,1.47,0.8194,5.5621
+control-12-B,control-16-E,False,,5.9378,-9.1256,-20.9671,1.0475,0.3745,1.2722
+control-19-B,control-15-E,False,,28.2619,-46.6478,-53.6782,3.4504,0.0032,5.844
+control-19-B,control-16-E,False,,5.5367,-1.2567,-0.2106,3.0197,-0.4382,1.5426
+control-12-B,control-19-B,True,,0.3801,-7.9691,-20.8003,-1.9144,0.8162,-0.2663
+control-13-D,control-14-C,False,rps p99_ms first_byte_p99_ms,-19.3201,148.7829,139.3779,-1.5549,0.1609,-4.3332
+control-13-D,control-17-C,False,p99_ms first_byte_p99_ms,-3.0345,30.0098,31.4992,-3.0705,2.2136,-0.4193
+control-18-D,control-14-C,False,rps p99_ms first_byte_p99_ms,-17.2094,82.2808,101.9033,-2.7625,-2.6913,-4.1725
+control-18-D,control-17-C,False,first_byte_p99_ms,-0.4977,-4.743,10.913,-4.2596,-0.697,-0.252
+control-13-D,control-15-E,False,p99_ms first_byte_p99_ms,-4.1922,38.3282,12.9557,-0.8563,1.3384,-0.2516
+control-13-D,control-16-E,False,rps p99_ms first_byte_p99_ms,-21.1672,156.0154,143.3362,-1.269,0.8912,-4.3053
+control-18-D,control-15-E,False,,-1.6857,1.3517,-4.7275,-2.0725,-1.5473,-0.084
+control-18-D,control-16-E,False,rps p99_ms first_byte_p99_ms,-19.1049,87.58,105.2419,-2.4802,-1.9817,-4.1445
+control-13-D,control-18-D,True,p99_ms first_byte_p99_ms,-2.5494,36.4833,18.5607,1.242,2.9311,-0.1677
+control-14-C,control-15-E,False,,18.7505,-44.3981,-52.8128,0.7096,1.1757,4.2665
+control-14-C,control-16-E,False,,-2.2895,2.9071,1.6536,0.2903,0.7292,0.0292
+control-17-C,control-15-E,False,,-1.1939,6.3982,-14.1016,2.2844,-0.8562,0.1684
+control-17-C,control-16-E,False,rps p99_ms first_byte_p99_ms,-18.7002,96.92,85.0477,1.8585,-1.2937,-3.9023
+control-14-C,control-17-C,True,,20.1854,-47.7417,-45.0663,-1.5396,2.0494,4.0912
+control-15-E,control-16-E,True,rps p99_ms first_byte_p99_ms,-17.7179,85.0783,115.4263,-0.4164,-0.4413,-4.0639
