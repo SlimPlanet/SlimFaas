@@ -9,6 +9,11 @@ internal static partial class SlimPersistentStateSnapshotsLog
         SnapshotReusePolicy.Outcome outcome, bool attempted, bool cloned, long compared, long reused,
         long comparedBlocks, long reusedBlocks, long writtenBlocks);
 
+    [LoggerMessage(Level = LogLevel.Information,
+        Message = "SnapshotCostV1 {Pid} {Index} {StartMilliseconds} {SerializeTicks} {FlushTicks} {PublishTicks} {Offset} {Bytes}")]
+    internal static partial void LogSnapshotMeasurement(this ILogger logger, int pid, long index,
+        long startMilliseconds, long serializeTicks, long flushTicks, long publishTicks, long offset, long bytes);
+
     [LoggerMessage(Level = LogLevel.Warning,
         Message = "Retained truncated SlimData snapshot {SnapshotFile} at index {Index}; trying an older complete snapshot.")]
     internal static partial void LogTruncatedSnapshotRetained(

@@ -24,7 +24,9 @@ def accepted(db, path, count, size, mixed):
     db.execute("CREATE TABLE expected(id INTEGER PRIMARY KEY, element TEXT UNIQUE, bytes INTEGER, "
                "digest TEXT, ticks INTEGER, seen INTEGER DEFAULT 0)")
     with path.open() as stream:
-        for index, gateway, status, element, length, digest, ticks in csv.reader(stream):
+        for index, gateway, status, element, length, digest, ticks, *stamp in csv.reader(stream):
+            if stamp and (len(stamp) != 1 or int(stamp[0]) <= 0):
+                raise ValueError("Invalid completion time")
             key = int(index)
             expected = 2097152 if mixed and key % 20 == 19 else size
             if (not 0 <= key < count or int(gateway) != key % 3 or status != "202" or
@@ -65,7 +67,7 @@ def read_metrics(raw):
         if key.endswith('{function="chaos"}'):
             key = key.split("{")[0]
         if "{" not in key and key.startswith(("slimdata_state_", "slimdata_snapshot_", "slimdata_process_",
-                "slimdata_wal_", "slimfaas_function_queue_", "process_", "dotnet_totalmemory",
+                "slimdata_wal_", "slimdata_command_batch_last_", "slimfaas_function_queue_", "process_", "dotnet_totalmemory",
                 "dotnet_gc_allocated", "slimdata_raft_applied", "slimdata_raft_has_leader")):
             values[key] = float(value)
     return values
@@ -219,7 +221,10 @@ def campaign(args, output, ports, chaos, command, load, env, count, timeout):
         guard.wait(timeout=12)
         if os.environ.get("QUEUE_DEPTH_ARCHIVE") == "1":
             storage_tools = runpy.run_path(str(GUARD.with_name("queue_depth_storage.py")))
-            if not storage_tools["clean"](output, groups):
+            (output / "groups.json").write_text(json.dumps(groups))
+            if storage_tools["clean"](output, groups):
+                (output / "sealed").touch()
+            else:
                 print("Incomplete journal cleanup, retain original evidence", file=sys.stderr)
     if guard.returncode or (output / "INCOMPLETE").exists():
         raise RuntimeError("Resource guard interrupted campaign")

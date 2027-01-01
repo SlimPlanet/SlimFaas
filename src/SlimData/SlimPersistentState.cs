@@ -480,7 +480,7 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
     }
 
     private async ValueTask PersistAsync(IAsyncBinaryWriter writer, SlimDataStateSnapshot snapshot,
-        QueueSnapshotBlocks? blocks, CancellationToken token)
+        QueueSnapshotBlocks? blocks, SnapshotMeasurement? measurement, CancellationToken token)
     {
         var startedAt = Stopwatch.GetTimestamp();
         Volatile.Write(ref _isSnapshotting, 1);
@@ -499,7 +499,7 @@ public sealed partial class SlimPersistentState : IStateMachine, ISupplier<SlimD
 
         try
         {
-            await SlimDataSnapshotSerializer.WriteAsync(writer, snapshot, token, blocks).ConfigureAwait(false);
+            await SlimDataSnapshotSerializer.WriteAsync(writer, snapshot, token, blocks, measurement).ConfigureAwait(false);
             Volatile.Write(ref _lastSnapshotSizeBytes, payloadBytes);
         }
         finally

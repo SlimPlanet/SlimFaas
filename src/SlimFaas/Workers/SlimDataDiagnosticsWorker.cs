@@ -111,6 +111,8 @@ public sealed class SlimDataDiagnosticsWorker(
             "SlimData managed heap in bytes");
         gauges.SetGaugeValue("slimdata_process_allocated_bytes_total", GC.GetTotalAllocatedBytes(),
             "Approximate cumulative managed allocations in this process");
+        gauges.SetGaugeValue("slimdata_process_gc_pause_seconds_total", GC.GetTotalPauseDuration().TotalSeconds,
+            "Cumulative managed GC pause duration for this node");
         double cpuSeconds = process.TotalProcessorTime.TotalSeconds;
 
         var state = persistentState.GetStateMetrics();

@@ -32,7 +32,7 @@ internal static class SlimDataSnapshotSerializer
         TWriter writer,
         SlimDataStateSnapshot snapshot,
         CancellationToken token,
-        QueueSnapshotBlocks? blocks = null)
+        QueueSnapshotBlocks? blocks = null, SnapshotMeasurement? measurement = null)
         where TWriter : notnull, IAsyncBinaryWriter
     {
         var encoding = new EncodingContext(Encoding.UTF8, false);
@@ -50,6 +50,7 @@ internal static class SlimDataSnapshotSerializer
         {
             await writer.EncodeAsync(queueKey.AsMemory(), encoding, LengthFormat.LittleEndian, token).ConfigureAwait(false);
             await writer.WriteLittleEndianAsync(queue.Count, token).ConfigureAwait(false);
+            measurement?.ObserveQueue(queue.Bytes);
 
             foreach (var item in queue.Items)
             {

@@ -28,14 +28,26 @@ internal static class QueueDepthRunner
         using var journal = new StreamWriter(log);
         using var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false };
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(120) };
+        using var generator = new StreamWriter(Path.Combine(output, "generator.csv"));
+        using var process = Process.GetCurrentProcess();
+        await generator.WriteLineAsync("epoch_ms,accepted,cpu_ticks,gc_pause_ticks,threads,pending");
         int entries = 0;
+        void Observe()
+        {
+            generator.WriteLine(FormattableString.Invariant($"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()},{entries},{process.TotalProcessorTime.Ticks},{GC.GetTotalPauseDuration().Ticks},{ThreadPool.ThreadCount},{ThreadPool.PendingWorkItemCount}"));
+        }
+        Observe();
         var gate = new Lock();
         void Append(string line)
         {
             lock (gate)
             {
                 journal.WriteLine(line);
-                if (++entries % 1024 == 0) journal.Flush();
+                if (++entries % 1024 == 0)
+                {
+                    journal.Flush();
+                    Observe();
+                }
             }
         }
         void Persist() => log.Flush(flushToDisk: true);
@@ -76,12 +88,13 @@ internal static class QueueDepthRunner
                 {
                     ArrayPool<byte>.Shared.Return(body);
                     long elapsed = Stopwatch.GetElapsedTime(sent).Ticks;
-                    Append(FormattableString.Invariant($"{index},{gateway},{status},{element},{length},{hash},{elapsed}"));
+                    Append(FormattableString.Invariant($"{index},{gateway},{status},{element},{length},{hash},{elapsed},{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}"));
                 }
             });
         }
         finally
         {
+            Observe();
             await journal.FlushAsync();
             Persist();
         }
