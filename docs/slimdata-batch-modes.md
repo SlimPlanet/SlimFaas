@@ -28,7 +28,14 @@ coalescence are zero. Above it, the existing 225 ms cooldown is used; above
 4,000 requests/minute, it becomes 100 ms. To prevent small scheduling bursts at
 the threshold from disabling the fast path, hysteresis leaves low-load mode only
 above 120% of the threshold and returns at or below the configured threshold.
-The leader-side 2 ms coalescence and the RAFT commit are unchanged.
+With the fast path and queue latency deadlines enabled, an isolated queue
+push in the middle tier sets an immediate local flush deadline. Pops and
+callbacks on a leader can keep that tier active even with a slow producer.
+Isolation uses the interval since the last push on this gateway, across all
+queues. The first push or a gap of at least one threshold interval qualifies
+(100 ms at 10 requests/s). Closely spaced pushes and high load keep the
+configured queue wait. The deadline applies to the FIFO head. The producer
+still waits for replication and the leader keeps its 2 ms coalescing window.
 
 `PartitionedByKey` hashes each key to an independent local queue with its own
 producer sequence. It preserves local order for a key, but deliberately does

@@ -1,0 +1,26 @@
+campaign,block,role,Stage,Utc,Id,Exchange,Method,Uri,Error
+burst16,1,1-before,not-transmitted,2026-12-29T15:47:12.866347+00:00,991074e48a334ebe9a9c85d733d4ce13-68166,68166,GET,http://127.0.0.1:31022/metrics,Canceled before transport
+burst16,1,1-before,not-transmitted,2026-12-29T15:47:12.866614+00:00,991074e48a334ebe9a9c85d733d4ce13-68167,68167,GET,http://127.0.0.1:31023/metrics,Canceled before transport
+burst16,1,1-before,unknown,2026-12-29T15:47:12.866956+00:00,991074e48a334ebe9a9c85d733d4ce13-68165,68165,GET,http://127.0.0.1:31021/metrics,TaskCanceledException: The operation was canceled.
+burst16,1,1-before,unknown,2026-12-29T15:48:12.954486+00:00,991074e48a334ebe9a9c85d733d4ce13-290640,290640,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burst16,1,1-before,unknown,2026-12-29T15:48:12.954886+00:00,991074e48a334ebe9a9c85d733d4ce13-290639,290639,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.
+burst16,1,2-after,unknown,2026-12-29T15:54:45.543764+00:00,9c8cc589836a44ef9d3bde765ebcb061-339601,339601,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.
+burst16,1,2-after,unknown,2026-12-29T15:54:45.543767+00:00,9c8cc589836a44ef9d3bde765ebcb061-339600,339600,GET,http://127.0.0.1:31021/metrics,TaskCanceledException: The operation was canceled.
+burst16,1,2-after,unknown,2026-12-29T15:54:45.543764+00:00,9c8cc589836a44ef9d3bde765ebcb061-339602,339602,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burst16,2,1-before,unknown,2026-12-29T16:08:24.455064+00:00,61363fb665bb4d6da0055685dfbce1b7-343678,343678,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burst16,2,2-after,unknown,2026-12-29T16:10:28.07285+00:00,75ad38987a8c4e9ca328dc5150d9964c-335626,335626,GET,http://127.0.0.1:31021/metrics,TaskCanceledException: The operation was canceled.
+burst16,2,2-after,unknown,2026-12-29T16:10:28.072853+00:00,75ad38987a8c4e9ca328dc5150d9964c-335629,335629,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.
+burst16,2,2-after,unknown,2026-12-29T16:10:28.072854+00:00,75ad38987a8c4e9ca328dc5150d9964c-335630,335630,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burst16,2,3-after,unknown,2026-12-29T16:14:45.129466+00:00,28781d09f17847e680d87a1838cef851-289840,289840,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burst16,2,4-before,unknown,2026-12-29T16:20:26.773887+00:00,9052d66f345648d7a37d5206a23a94fa-339090,339090,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,1,1-before,unknown,2026-12-29T16:23:04.090141+00:00,0f7a96d67dd346ac99f77fe5e12d978d-69324,69324,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,1,1-before,unknown,2026-12-29T16:23:04.090151+00:00,0f7a96d67dd346ac99f77fe5e12d978d-69325,69325,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,1,1-before,unknown,2026-12-29T16:23:04.090143+00:00,0f7a96d67dd346ac99f77fe5e12d978d-69323,69323,GET,http://127.0.0.1:31021/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,1,1-before,unknown,2026-12-29T16:23:51.199546+00:00,0f7a96d67dd346ac99f77fe5e12d978d-275263,275263,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,1,3-after,unknown,2026-12-29T16:32:19.48208+00:00,a3ddacec55f54f14a0aca6070901b68e-175036,175036,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,2,1-before,unknown,2026-12-29T16:41:33.696651+00:00,2f5a7a1b3f6d4a3995226abb568aaff2-275986,275986,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,2,2-after,unknown,2026-12-29T16:44:58.831159+00:00,a03e065c094d4ac2be2109ccc44186a4-52728,52728,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,2,3-after,unknown,2026-12-29T16:50:05.172989+00:00,39e2570bccca42419ae15d70723b52b7-185780,185780,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,2,3-after,unknown,2026-12-29T16:50:05.17299+00:00,39e2570bccca42419ae15d70723b52b7-185779,185779,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,2,4-before,unknown,2026-12-29T16:53:59.17283+00:00,4edb0a730d274773bec0185516d2de1f-68721,68721,GET,http://127.0.0.1:31022/metrics,TaskCanceledException: The operation was canceled.
+burstBoth,2,4-before,unknown,2026-12-29T16:53:59.172836+00:00,4edb0a730d274773bec0185516d2de1f-68722,68722,GET,http://127.0.0.1:31023/metrics,TaskCanceledException: The operation was canceled.

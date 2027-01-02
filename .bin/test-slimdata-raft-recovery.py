@@ -61,7 +61,7 @@ class Cluster:
         self.expected = {}
         self.results = []
 
-    def start(self, node, binary):
+    def start(self, node, binary, *, overrides=None):
         env = os.environ | {
             "HOSTNAME": f"slimfaas-{node}",
             "SlimFaas__Orchestrator": "Local",
@@ -83,9 +83,12 @@ class Cluster:
             "Logging__LogLevel__Default": "Warning",
             "Logging__LogLevel__SlimFaas.Workers.SlimDataDiagnosticsWorker": "Information",
         }
+        if overrides:
+            env.update(overrides)
         log = (self.output / f"node-{node}-{len(self.logs)}.log").open("wb")
         self.logs.append(log)
-        self.processes[node] = subprocess.Popen([str(binary)], cwd=binary.parent,
+        command = ["dotnet", str(binary)] if binary.suffix == ".dll" else [str(binary)]
+        self.processes[node] = subprocess.Popen(command, cwd=binary.parent,
                                                 env=env, stdout=log, stderr=subprocess.STDOUT)
 
     def stop(self, node):

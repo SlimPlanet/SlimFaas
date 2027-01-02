@@ -339,6 +339,21 @@ def prepare_fresh_wal(state_root, chunk_bytes):
             marker.write(str(chunk_bytes))
 
 
+def http_command(options, entry, direct, nodes):
+    command = executable(options.benchmark) + ["run", "--profile", "async-queue", "--slimfaas-url", entry,
+        "--direct-url", direct, "--node-urls", ",".join(nodes), "--duration", str(options.duration),
+        "--warmup", str(options.warmup), "--repetitions", str(options.repetitions),
+        "--payload-bytes", options.payload_bytes, "--concurrency", options.concurrency,
+        "--async-drain-timeout", "180", "--scale-messages", "200", "--scale-concurrency", "32",
+        "--scale-timeout", "120", "--output", str(options.output)]
+    command += ["--samples-format", "csv.gz"]
+    if options.http_journal:
+        command += ["--journal-directory", str(options.output / "requests")]
+    if options.async_paced_messages is not None:
+        command += ["--async-paced-messages", str(options.async_paced_messages)]
+    return command
+
+
 def run(options):
     options.output.mkdir(parents=True, exist_ok=False)
     if shutil.disk_usage(options.output).free < 20 * 1024**3:
@@ -408,15 +423,7 @@ def run(options):
         sampler = threading.Thread(target=monitor, args=(options, nodes, stop, phase))
         sampler.start()
         if options.suite == "http":
-            command = executable(options.benchmark) + ["run", "--profile", "async-queue", "--slimfaas-url", entry,
-                "--direct-url", direct, "--node-urls", ",".join(nodes), "--duration", str(options.duration),
-                "--warmup", str(options.warmup), "--repetitions", str(options.repetitions),
-                "--payload-bytes", options.payload_bytes, "--concurrency", options.concurrency,
-                "--async-drain-timeout", "180", "--scale-messages", "200", "--scale-concurrency", "32",
-                "--scale-timeout", "120", "--output", str(options.output)]
-            command += ["--samples-format", "csv.gz"]
-            if options.http_journal:
-                command += ["--journal-directory", str(options.output / "requests")]
+            command = http_command(options, entry, direct, nodes)
             with (options.output / "workload.log").open("w") as output:
                 code = subprocess.call(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT)
             statuses.append({"suite": "http", "exit_code": code})
@@ -494,6 +501,8 @@ def parse_arguments():
     parser.add_argument("--feature-drain-timeout", type=int, default=300)
     parser.add_argument("--http-journal", action=argparse.BooleanOptionalAction, default=True,
                         help="Record HTTP transport exchanges in addition to compressed latency samples")
+    parser.add_argument("--async-paced-messages", type=int,
+                        help="Override the HTTP driver's paced message count (1 to 100000, driver default 100)")
     parser.add_argument("--duration", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repetitions", type=int, default=3)
@@ -504,6 +513,8 @@ def parse_arguments():
     parser.add_argument("--memory-duration", type=int, default=120)
     parser.add_argument("--memory-warmup", type=int, default=30)
     options = parser.parse_args()
+    if options.async_paced_messages is not None and not 1 <= options.async_paced_messages <= 100_000:
+        parser.error("--async-paced-messages must be between 1 and 100000")
     if options.file_work_budget_mib < 0:
         parser.error("--file-work-budget-mib must be nonnegative")
     for name in ("runtime", "benchmark", "memorylab", "output", "backend_config"):

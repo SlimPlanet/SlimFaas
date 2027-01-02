@@ -1,0 +1,19 @@
+campaign,block,start,end,verdict,failures
+quiet,http-attempt-1,1-before,4-before,FAIL,"[""Async burst workload guardrail failed at concurrency 64.""]"
+quiet,http-attempt-1,2-after,3-after,PASS,[]
+counted,http-attempt-1,1-before,4-before,FAIL,"[""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256."", ""Async burst workload guardrail failed at concurrency 64."", ""Async resource guardrail failed: CPU +0.2%, memory +9.8%, Raft x0.95.""]"
+counted,http-attempt-1,2-after,3-after,FAIL,"[""Async burst workload guardrail failed at concurrency 64.""]"
+continuous,http-attempt-1,1-before,4-before,FAIL,"[""Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 256.""]"
+continuous,http-attempt-1,2-after,3-after,PASS,[]
+continuous,http-attempt-2,1-before,4-before,FAIL,"[""Async burst workload guardrail failed at concurrency 64.""]"
+continuous,http-attempt-2,2-after,3-after,FAIL,"[""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256."", ""Async paced workload guardrail failed at concurrency 1."", ""Async resource guardrail failed: CPU -1.7%, memory +8.8%, Raft x0.95.""]"
+short,http-attempt-1,1-before,4-before,FAIL,"[""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256."", ""Async burst workload guardrail failed at concurrency 64.""]"
+short,http-attempt-1,2-after,3-after,FAIL,"[""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256.""]"
+short,http-attempt-2,1-before,4-before,FAIL,"[""Async paced workload guardrail failed at concurrency 1.""]"
+short,http-attempt-2,2-after,3-after,FAIL,"[""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256.""]"
+countedShort,http-attempt-1,1-before,4-before,FAIL,"[""Async burst workload guardrail failed at concurrency 64.""]"
+countedShort,http-attempt-1,2-after,3-after,FAIL,"[""Async paced workload guardrail failed at concurrency 1.""]"
+cycles,http-attempt-1,1-before,4-before,FAIL,"[""Async burst workload guardrail failed at concurrency 64.""]"
+cycles,http-attempt-1,2-after,3-after,FAIL,"[""Async burst workload guardrail failed at concurrency 64.""]"
+cycles,http-attempt-2,1-before,4-before,FAIL,"[""Async burst workload guardrail failed at concurrency 64.""]"
+cycles,http-attempt-2,2-after,3-after,FAIL,"[""Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 256."", ""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256.""]"

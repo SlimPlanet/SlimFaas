@@ -1,0 +1,32 @@
+diff --git a/src/SlimData/SlimDataCommandBatchCoordinator.cs b/src/SlimData/SlimDataCommandBatchCoordinator.cs
+index 816a7a50..0025297a 100644
+--- a/src/SlimData/SlimDataCommandBatchCoordinator.cs
++++ b/src/SlimData/SlimDataCommandBatchCoordinator.cs
+@@ -97,0 +98,9 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
++    internal static int CoalesceDelayMilliseconds(TimeSpan waited, int count, int firstBytes)
++    {
++        if (count >= SlimDataCommandBatchValidator.MaxRequestsPerRaftBatch || firstBytes >= MaxAggregateRequestBytes ||
++            waited >= CoalesceWindow)
++            return 0;
++
++        return (int)Math.Ceiling((CoalesceWindow - waited).TotalMilliseconds);
++    }
++
+@@ -104 +113,11 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
+-                if (!_channel.Reader.TryRead(out var first))
++                // Keep the head in the channel until the cancellable wait completes.
++                // Shutdown can then fail every pending producer, including this one.
++                if (!_channel.Reader.TryPeek(out var first))
++                    continue;
++
++                int delay = CoalesceDelayMilliseconds(Stopwatch.GetElapsedTime(first.EnqueuedTimestamp),
++                    _channel.Reader.Count, first.RequestBytes);
++                if (delay > 0)
++                    await Task.Delay(delay, _shutdown.Token).ConfigureAwait(false);
++
++                if (!_channel.Reader.TryRead(out first))
+@@ -113 +131,0 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
+-                await Task.Delay(CoalesceWindow, _shutdown.Token).ConfigureAwait(false);
+@@ -116 +134 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
+-                       payloadBytes + next.RequestBytes <= MaxAggregateRequestBytes &&
++                       next.RequestBytes <= MaxAggregateRequestBytes - payloadBytes &&

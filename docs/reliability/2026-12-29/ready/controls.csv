@@ -1,0 +1,9 @@
+campaign,block,start,end,verdict,failures
+countedShort,http-attempt-1,1-before,4-before,PASS,[]
+countedShort,http-attempt-1,2-after,3-after,FAIL,"[""Async paced workload guardrail failed at concurrency 1."", ""Async resource guardrail failed: CPU -4.6%, memory +1.9%, Raft x0.94.""]"
+short,http-attempt-1,1-before,4-before,FAIL,"[""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256."", ""Async paced workload guardrail failed at concurrency 1."", ""Async resource guardrail failed: CPU -3.1%, memory +11.2%, Raft x0.93.""]"
+short,http-attempt-1,2-after,3-after,FAIL,"[""Async paced workload guardrail failed at concurrency 1.""]"
+continuous,http-attempt-1,1-before,4-before,FAIL,"[""Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 256."", ""Async burst workload guardrail failed at concurrency 64.""]"
+continuous,http-attempt-1,2-after,3-after,FAIL,"[""Async p99/throughput/delivery guardrail failed for 4096 bytes at concurrency 256.""]"
+continuous,http-attempt-2,1-before,4-before,FAIL,"[""Async paced workload guardrail failed at concurrency 1."", ""Async resource guardrail failed: CPU -1.5%, memory +4.7%, Raft x1.00.""]"
+continuous,http-attempt-2,2-after,3-after,FAIL,"[""Sync p95/p99/throughput guardrail failed for 4096 bytes at concurrency 256."", ""Async burst workload guardrail failed at concurrency 64.""]"

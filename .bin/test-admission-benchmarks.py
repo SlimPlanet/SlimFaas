@@ -123,6 +123,42 @@ class AdmissionBenchmarkArguments(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     controller["scrape"](30121, target.with_name("after.prom"), "B", 100)
 
+    def test_depth_driver_supports_managed_and_self_contained_launchers(self):
+        controller = runpy.run_path(str(Path(__file__).with_name("run-admission-backlog.py")))
+        for suffix in ("", ".dll"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as work:
+                root = Path(work).resolve()
+                driver = root / ("driver" + suffix)
+                driver.touch()
+                run = Mock(return_value=True)
+                with patch.object(sys, "argv", ["backlog", "--depth", "--runtime", __file__,
+                                 "--driver", str(driver), "--output", str(root / "output"),
+                                 "--messages", "1000000"]), patch("runpy.run_path", return_value={"campaign": run}):
+                    self.assertEqual(controller["main"](), 0)
+                command = run.call_args.args[5]
+                self.assertEqual(command[:command.index("features")], (["dotnet"] if suffix else []) + [str(driver)])
+                self.assertIn("queue-depth", command)
+                self.assertEqual(run.call_args.args[6]["SlimData__SnapshotIntervalEntries"], "500")
+                self.assertEqual(run.call_args.args[6]["SlimData__SnapshotIntervalBytes"], "33554432")
+
+    def test_depth_snapshot_selector_and_inherited_values(self):
+        controller = runpy.run_path(str(Path(__file__).with_name("run-admission-backlog.py")))
+        for options, mode in (([], "A"), (["--incremental"], "C"), (["--snapshot-mode", "A"], "A"),
+                              (["--snapshot-mode", "B"], "B"), (["--snapshot-mode", "C"], "C"),
+                              (["--snapshot-mode", "D"], "D"), (["--snapshot-mode", "E"], "E")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
+                run = Mock(return_value=True)
+                with patch.object(sys, "argv", ["backlog", "--depth", "--runtime", __file__,
+                     "--driver", __file__, "--output", str(Path(work) / "output"), *options]), \
+                     patch.dict("os.environ", {"SlimData__IncrementalSnapshots": "true",
+                                               "SLIMFAAS_BENCHMARK_FULL_OVERLAP": "1"}), \
+                     patch("runpy.run_path", return_value={"campaign": run}):
+                    self.assertEqual(controller["main"](), 0)
+                env = run.call_args.args[6]
+                self.assertEqual(env["SLIMFAAS_BENCHMARK_SNAPSHOT"], mode)
+                self.assertEqual(env["SlimData__IncrementalSnapshots"], str(mode == "C").lower())
+                self.assertEqual(env["SLIMFAAS_BENCHMARK_FULL_OVERLAP"], "1" if mode == "B" else "0")
+
     def test_driver_bounds_are_checked_before_starting_the_cluster(self):
         for name, maximum in [("messages", 50000), ("concurrency", 1024), ("timeout", 7200)]:
             for value in ["--help", "0", "-1", str(maximum + 1)]:

@@ -65,7 +65,7 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
         public Queue<PendingItem> Queue { get; } = new();
         public ConcurrentQueue<long> Arrivals { get; } = new();
         public long NextAllowedDequeueTimestamp;
-        public long? EarliestFlushDeadlineTimestamp;
+        public BatchDeadlines Deadlines { get; } = new();
         public long LatencySensitiveOperations;
         public long ForcedFlushes;
         public long LastLatencySensitiveWaitMicroseconds;
@@ -234,18 +234,15 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
                     throw new BatchQueueFullException(kind);
                 }
 
-                // Fallible timing reads must finish before the command is admitted.
-                RecordArrival(registeredKind);
+                // The external timing provider tracks its own arrivals.
+                if (registeredKind.TimingProvider is null)
+                    RecordArrival(registeredKind);
+                if (flushDeadline is { } deadline)
+                    registeredKind.Deadlines.Add(deadline);
                 registeredKind.Queue.Enqueue(new PendingItem(
                     request!, completion, size, enqueuedTimestamp, flushDeadline));
                 registeredKind.QueueLength++;
                 registeredKind.QueueBytes += size;
-                if (flushDeadline.HasValue &&
-                    (!registeredKind.EarliestFlushDeadlineTimestamp.HasValue ||
-                     flushDeadline.Value < registeredKind.EarliestFlushDeadlineTimestamp.Value))
-                {
-                    registeredKind.EarliestFlushDeadlineTimestamp = flushDeadline;
-                }
             }
             if (flushDeadline.HasValue)
                 Interlocked.Increment(ref registeredKind.LatencySensitiveOperations);
@@ -413,8 +410,14 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
                     }
                     foreach (Kind kind in _kinds.Values)
                     {
-                        while (TryDequeue(kind, out PendingItem? item))
-                            item.Completion.TrySetException(reason);
+                        lock (kind.QueueGate)
+                        {
+                            while (kind.Queue.TryDequeue(out PendingItem? item))
+                                item.Completion.TrySetException(reason);
+                            kind.Deadlines.Clear();
+                            kind.QueueLength = 0;
+                            kind.QueueBytes = 0;
+                        }
                     }
                 }
 
@@ -429,29 +432,29 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
 
     private static List<PendingItem> DrainBatch(Kind kind)
     {
-        var batch = new List<PendingItem>(kind.MaxBatchSize);
-        var usedBytes = 0;
-        while (batch.Count < kind.MaxBatchSize)
+        lock (kind.QueueGate)
         {
-            PendingItem? next = Peek(kind);
-            if (next is null)
-                break;
-            if (kind.MaxBatchBytes > 0 &&
-                batch.Count > 0 &&
-                usedBytes + next.Size > kind.MaxBatchBytes)
+            var batch = new List<PendingItem>(Math.Min(kind.Queue.Count, kind.MaxBatchSize));
+            long usedBytes = 0;
+            while (batch.Count < kind.MaxBatchSize && kind.Queue.TryPeek(out PendingItem? next))
             {
-                break;
+                if (kind.MaxBatchBytes > 0 && batch.Count > 0 && usedBytes + next.Size > kind.MaxBatchBytes)
+                    break;
+
+                kind.Queue.Dequeue();
+                kind.QueueLength--;
+                kind.QueueBytes -= next.Size;
+                if (next.FlushDeadlineTimestamp is { } deadline)
+                    kind.Deadlines.Remove(deadline);
+                if (next.Completion.Task.IsCompleted)
+                    continue;
+                batch.Add(next);
+                usedBytes += next.Size;
+                if (kind.MaxBatchBytes > 0 && batch.Count == 1 && usedBytes >= kind.MaxBatchBytes)
+                    break;
             }
-            if (!TryDequeue(kind, out PendingItem? accepted))
-                continue;
-            if (accepted.Completion.Task.IsCompleted)
-                continue;
-            batch.Add(accepted);
-            usedBytes += accepted.Size;
-            if (kind.MaxBatchBytes > 0 && batch.Count == 1 && usedBytes >= kind.MaxBatchBytes)
-                break;
+            return batch;
         }
-        return batch;
     }
 
     private void RecordLatencySensitiveWait(Kind kind, IReadOnlyList<PendingItem> batch)
@@ -463,40 +466,6 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
         Volatile.Write(
             ref kind.LastLatencySensitiveWaitMicroseconds,
             (long)(Math.Max(0, milliseconds) * 1000d));
-    }
-
-    private static PendingItem? Peek(Kind kind)
-    {
-        lock (kind.QueueGate)
-            return kind.Queue.TryPeek(out PendingItem? item) ? item : null;
-    }
-
-    private static bool TryDequeue(Kind kind, out PendingItem item)
-    {
-        lock (kind.QueueGate)
-        {
-            if (!kind.Queue.TryDequeue(out item!))
-                return false;
-            kind.QueueLength--;
-            kind.QueueBytes -= item.Size;
-            if (item.FlushDeadlineTimestamp == kind.EarliestFlushDeadlineTimestamp)
-                kind.EarliestFlushDeadlineTimestamp = FindEarliestDeadline(kind.Queue);
-            return true;
-        }
-    }
-
-    private static long? FindEarliestDeadline(IEnumerable<PendingItem> queue)
-    {
-        long? earliest = null;
-        foreach (PendingItem item in queue)
-        {
-            if (item.FlushDeadlineTimestamp.HasValue &&
-                (!earliest.HasValue || item.FlushDeadlineTimestamp.Value < earliest.Value))
-            {
-                earliest = item.FlushDeadlineTimestamp;
-            }
-        }
-        return earliest;
     }
 
     private static int GetQueueCount(Kind kind)
@@ -516,7 +485,7 @@ public sealed class MultiRateAdaptiveBatcher : IAsyncDisposable
     private static long? GetEarliestDeadline(Kind kind)
     {
         lock (kind.QueueGate)
-            return kind.EarliestFlushDeadlineTimestamp;
+            return kind.Deadlines.Earliest;
     }
 
     private long AddTimestamp(long timestamp, TimeSpan duration)

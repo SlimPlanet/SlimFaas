@@ -1,0 +1,10 @@
+namespace,phase,passed,requested_s,actual_s,election_s,ready_s,recovered_s
+chaos,absence-follower-1s,True,1.0,1.010103,,0.031115,0.900193
+chaos,absence-leader-1s,True,1.0,1.005735,,0.037199,1.327117
+chaos,absence-quorum-1s,True,1.0,1.009844,,2.532518,2.805176
+chaos,absence-follower-5s,True,5.0,5.010031,,0.066329,0.766339
+chaos,absence-leader-5s,True,5.0,5.002903,4.664991,1.029484,1.735901
+chaos,absence-quorum-5s,True,5.0,5.003242,,1.110997,2.444955
+chaos,absence-follower-10s,True,10.0,10.008051,,0.132731,1.067197
+chaos,absence-leader-10s,True,10.0,10.01012,4.69323,1.026898,1.945143
+chaos,absence-quorum-10s,True,10.0,10.001456,,4.066615,4.373569

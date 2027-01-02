@@ -217,14 +217,22 @@ public class AsyncFunctionEndpointTests
         foreach (bool durableAdmission in new[] { false, true })
             yield return new object[] { threshold, delta, unknownLength, rootPath, durableAdmission };
 
-        yield return new object[] { 1024 * 1024, 1024 * 1024, true, false, false };
-        yield return new object[] { 1024 * 1024, 1024 * 1024, true, false, true };
+        foreach (bool unknownLength in new[] { false, true })
+        foreach (bool durableAdmission in new[] { false, true })
+            yield return new object[] { 1024 * 1024, 1024 * 1024, unknownLength, false, durableAdmission };
     }
 
     [Theory]
+    [InlineData(65536, 1, false, false, false, 1)]
+    [InlineData(65536, 1, true, true, false, 1)]
+    [InlineData(65536, 1, true, false, true, 1)]
+    [InlineData(65536, 1, false, true, true, 1)]
+    [InlineData(65536, 0, true, false, false, 1)]
+    [InlineData(65536, 1, false, false, true, 1048576)]
+    [InlineData(65536, 1, false, false, false, 1048576)]
     [MemberData(nameof(OffloadBoundaryCases))]
     public async Task Async_body_offload_uses_the_configured_strict_boundary(
-        int threshold, int delta, bool unknownLength, bool rootPath, bool durableAdmission)
+        int threshold, int delta, bool unknownLength, bool rootPath, bool durableAdmission, long budget = 0)
     {
         // ---------- mocks pour la capture ----------
         Mock<IClusterFileSync> fileSyncMock = new(MockBehavior.Strict);
@@ -328,6 +336,10 @@ public class AsyncFunctionEndpointTests
         // Body de plus de 1 Mo
         byte[] largeBody = new byte[threshold + delta];
         new Random(42).NextBytes(largeBody);
+        var limits = new AsyncAdmissionOptions { MaxFileBytes = budget };
+        var gate = new AsyncAdmissionGate(limits, _ => (0, 0), TimeProvider.System);
+        gate.Observe(true, true);
+        gate.StorageSample(long.MaxValue);
 
         using IHost host = await new HostBuilder()
             .ConfigureWebHost(webBuilder =>
@@ -348,10 +360,12 @@ public class AsyncFunctionEndpointTests
                         services.AddSingleton<IClusterFileSync>(_ => fileSyncMock.Object);
                         services.AddSingleton<IDatabaseService>(_ => dbMock.Object);
                         services.AddSingleton<IFileAdmissionService>(admissionMock.Object);
+                        services.AddSingleton(gate);
                         services.AddSingleton(Microsoft.Extensions.Options.Options.Create(new SlimFaasOptions
                         {
                             Namespace = "default",
                             AsyncBodyOffloadThresholdBytes = threshold,
+                            AsyncAdmission = limits,
                             BaseFunctionUrl = "http://{pod_ip}:{pod_port}"
                         }));
                         var namespaceProviderMock = new Mock<INamespaceProvider>();
@@ -365,6 +379,7 @@ public class AsyncFunctionEndpointTests
                     })
                     .Configure(app =>
                     {
+                        app.Use(SlimFaas.Middleware.SlimDataCapacityErrorHandler.InvokeAsync);
                         app.UseRouting();
                         app.UseEndpoints(endpoints => endpoints.MapSlimFaasEndpoints());
                     });
@@ -381,7 +396,19 @@ public class AsyncFunctionEndpointTests
         HttpResponseMessage response = await host.GetTestClient()
             .PostAsync(rootPath ? "http://localhost:5000/async-function/fibonacci" : "http://localhost:5000/async-function/fibonacci/process", content);
 
-        // -------- Assertions --------
+        Assert.Equal(0, gate.FileUsage.Reserved);
+        if (budget == 1 && delta > 0)
+        {
+            Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(1), response.Headers.RetryAfter?.Delta);
+            Assert.False(response.Headers.Contains(SlimQueuesWorker.SlimfaasElementId));
+            Assert.Empty(durableOrder);
+            Assert.Empty(fileSyncMock.Invocations);
+            Assert.Empty(admissionMock.Invocations);
+            Assert.Empty(dbMock.Invocations);
+            Assert.Empty(queueMock.Invocations);
+            return;
+        }
 
         // L'endpoint doit retourner 202 Accepted
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);

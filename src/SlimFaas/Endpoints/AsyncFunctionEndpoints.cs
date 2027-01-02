@@ -114,6 +114,23 @@ public static class AsyncFunctionEndpoints
         }
         if (function.Namespace == "websocket-virtual") functionName = function.Deployment;
 
+        var settings = options.Value;
+        long? length = FunctionEndpointsHelpers.HasAsyncBody(context.Request.Method) ? context.Request.ContentLength : 0;
+        if (settings.AsyncAdmission.Enabled &&
+            length > context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize)
+            return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+        using var lease = settings.AsyncAdmission.Enabled
+            ? context.RequestServices.GetRequiredService<AsyncAdmissionGate>().Begin(functionName,
+                length <= settings.AsyncBodyOffloadThresholdBytes ? length.GetValueOrDefault() : 0)
+            : null;
+
+        if (settings.AsyncAdmission.FilesEnabled && lease is not null)
+        {
+            if (length > settings.AsyncBodyOffloadThresholdBytes)
+                lease.ReserveFile(length.Value);
+            context.Items[AsyncAdmissionGate.ContextKey] = lease;
+        }
+
         var defaultAsync = function.Configuration.DefaultAsync;
         var deadLetters = context.RequestServices.GetService<SlimFaas.DeadLetters.DeadLetterService>();
         if (deadLetters is not null)
@@ -142,6 +159,7 @@ public static class AsyncFunctionEndpoints
             ct: context.RequestAborted);
 
         var bin = MemoryPackSerializer.Serialize(customRequest);
+        if (customRequest.OffloadedFileId is null) lease?.SizeInline(bin.Length);
         string requestInId = activityTracker.Record(
             NetworkActivityTracker.EventTypes.RequestIn,
             activityCaller.Actor,

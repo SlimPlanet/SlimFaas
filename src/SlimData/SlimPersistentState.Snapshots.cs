@@ -3,12 +3,14 @@
 // Copyright (c) .NET Foundation and Contributors. See ThirdPartyNotices/DotNext.txt.
 
 using System.Buffers;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using DotNext.IO;
 using DotNext.Net.Cluster.Consensus.Raft;
 using DotNext.Net.Cluster.Consensus.Raft.StateMachine;
 using SlimData.Commands;
+using SlimData.ClusterFiles;
 
 namespace SlimData;
 
@@ -23,6 +25,27 @@ public sealed partial class SlimPersistentState
     private long _snapshotAppliedIndex;
     private volatile StateSnapshot? _committedSnapshot;
     private volatile Task<SnapshotPersistence>? _snapshottingProcess;
+    private enum SnapshotMode { Standard, OverlappingFull, Incremental, SequentialBlocks, Adaptive }
+    private readonly bool _traceSnapshotPath;
+    private SnapshotReusePolicy? _reusePolicy;
+    private readonly SnapshotMode _snapshotMode;
+    private long _blocksWritten;
+    internal long BlocksWritten => Volatile.Read(ref _blocksWritten);
+    private long _overlappedEntries, _writerWaits, _cloneAttempts, _clones, _comparedBytes, _blockWriters;
+    internal Func<bool, CancellationToken, Task>? BeforeSnapshotFlush { get; init; }
+
+    internal (int Mode, long Overlap, long Waits, long Attempts, long Clones, long Compared, long Blocks) SnapshotPath =>
+        ((int)_snapshotMode, Volatile.Read(ref _overlappedEntries),
+         Volatile.Read(ref _writerWaits), Volatile.Read(ref _cloneAttempts), Volatile.Read(ref _clones),
+         Volatile.Read(ref _comparedBytes), Volatile.Read(ref _blockWriters));
+    private long _captureTime, _serializeTime, _flushTime, _publishTime, _restoreTime, _waitTime;
+    private long _publishedBytes, _reusedBytes, _publishedCount;
+
+    internal (long Capture, long Serialize, long Flush, long Publish, long Restore, long Wait,
+        long Bytes, long Reused, long Count) SnapshotTotals =>
+        (Volatile.Read(ref _captureTime), Volatile.Read(ref _serializeTime), Volatile.Read(ref _flushTime),
+         Volatile.Read(ref _publishTime), Volatile.Read(ref _restoreTime), Volatile.Read(ref _waitTime),
+         Volatile.Read(ref _publishedBytes), Volatile.Read(ref _reusedBytes), Volatile.Read(ref _publishedCount));
 
     private IEnumerable<StateSnapshot> EnumerateSnapshots()
         => _snapshotDirectory.EnumerateFiles("*-*", SearchOption.TopDirectoryOnly)
@@ -79,15 +102,31 @@ public sealed partial class SlimPersistentState
 
     private async ValueTask<long> ApplyAndSnapshotAsync(LogEntry entry, CancellationToken token)
     {
-        await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
-        if (await ApplyAsync(entry, token).ConfigureAwait(false))
+        if (_snapshotMode == SnapshotMode.Standard || _snapshottingProcess is { IsCompleted: true })
+            await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
+        bool capture = await ApplyAsync(entry, token).ConfigureAwait(false);
+        if (_snapshottingProcess is { IsCompleted: false })
+            Interlocked.Increment(ref _overlappedEntries);
+        if (capture)
         {
-            // Snapshotting owns its lifetime once the log entry has been applied.
+            // Bound retained state to one writer and the live immutable root.
+            // Publication alone advances ISnapshotManager.Snapshot. Apply progress
+            // can run ahead, but cannot move the durable WAL truncation point.
+            await EndSnapshottingAsync(commit: true).ConfigureAwait(false);
+            long start = Stopwatch.GetTimestamp();
+            SlimDataStateSnapshot frozen = _state.Capture();
+            long index = entry.Index;
+            long term = entry.Term;
+            Interlocked.Add(ref _captureTime, Stopwatch.GetElapsedTime(start).Ticks);
             Task<SnapshotPersistence> task = Task.Run(
-                () => CreateSnapshotAsync(entry.Index, entry.Term, _snapshotLifetimeToken), CancellationToken.None);
-            if (_snapshottingProcess is not null ||
-                Interlocked.CompareExchange(ref _snapshottingProcess, task, null) is not null)
-                await task.ConfigureAwait(false);
+                () => CreateSnapshotAsync(index, term, frozen, _snapshotLifetimeToken), CancellationToken.None);
+            if (Interlocked.CompareExchange(ref _snapshottingProcess, task, null) is not null)
+            {
+                SnapshotPersistence abandoned = await task.ConfigureAwait(false);
+                abandoned.Dispose();
+                abandoned.Rollback();
+                throw new ObjectDisposedException(nameof(SlimPersistentState));
+            }
         }
         return _snapshotAppliedIndex = entry.Index;
     }
@@ -96,14 +135,26 @@ public sealed partial class SlimPersistentState
     {
         if (_snapshottingProcess is not { } task)
             return;
+        if (!task.IsCompleted)
+            Interlocked.Increment(ref _writerWaits);
+        long wait = Stopwatch.GetTimestamp();
         SnapshotPersistence writer = await task.ConfigureAwait(false);
+        Interlocked.Add(ref _waitTime, Stopwatch.GetElapsedTime(wait).Ticks);
         writer.Dispose();
         if (!ReferenceEquals(Interlocked.CompareExchange(ref _snapshottingProcess, null, task), task))
             return;
         if (commit)
         {
+            long publish = Stopwatch.GetTimestamp();
             writer.Commit();
             _committedSnapshot = new StateSnapshot(writer.Destination);
+            long publicationTicks = Stopwatch.GetElapsedTime(publish).Ticks;
+            Interlocked.Add(ref _publishTime, publicationTicks);
+            Interlocked.Add(ref _publishedBytes, writer.Destination.Length);
+            Interlocked.Add(ref _reusedBytes, writer.ReusedBytes);
+            Interlocked.Add(ref _blocksWritten, writer.Blocks?.WrittenBlocks ?? 0);
+            Interlocked.Increment(ref _publishedCount);
+            RecordPublication(writer, _committedSnapshot, publicationTicks);
         }
         else
         {
@@ -111,13 +162,52 @@ public sealed partial class SlimPersistentState
         }
     }
 
-    private async Task<SnapshotPersistence> CreateSnapshotAsync(long index, long term, CancellationToken token)
+    private void RecordPublication(SnapshotPersistence writer, StateSnapshot snapshot, long publicationTicks)
     {
-        SnapshotPersistence writer = new(SnapshotFile(index, term), 0L);
+        QueueSnapshotBlocks? blocks = writer.Blocks;
+        var outcome = _reusePolicy?.Published(writer.Choice, writer.Cloned,
+            blocks?.ComparedBytes ?? 0, writer.ReusedBytes) ?? SnapshotReusePolicy.Outcome.Unchanged;
+        if (_traceSnapshotPath && _logger?.IsEnabled(LogLevel.Information) == true)
+        {
+            SnapshotMode path = writer.Cloned ? SnapshotMode.Incremental
+                : blocks is not null ? SnapshotMode.SequentialBlocks
+                : _snapshotMode == SnapshotMode.Standard ? SnapshotMode.Standard : SnapshotMode.OverlappingFull;
+            _logger.LogBenchmarkPublication(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), Environment.ProcessId,
+                snapshot.Index, snapshot.Term, (int)_snapshotMode, (int)path, writer.Choice, outcome,
+                writer.CloneAttempted, writer.Cloned, blocks?.ComparedBytes ?? 0, writer.ReusedBytes,
+                blocks?.ComparedBlocks ?? 0, blocks?.ReusedBlocks ?? 0, blocks?.WrittenBlocks ?? 0);
+            if (writer.Measurement is { } sample)
+                _logger.LogSnapshotMeasurement(Environment.ProcessId, snapshot.Index, sample.StartMilliseconds,
+                    sample.SerializeTicks, sample.FlushTicks, publicationTicks, sample.LargestQueueOffset, writer.Destination.Length);
+        }
+    }
+
+    private async Task<SnapshotPersistence> CreateSnapshotAsync(long index, long term,
+        SlimDataStateSnapshot frozen, CancellationToken token)
+    {
+        string? source = _committedSnapshot?.File.FullName;
+        var choice = _reusePolicy?.Choose(source is not null, QueueSnapshotBlocks.SupportsClone,
+            frozen.Indexes.Values.Sum(static queue => queue.Bytes)) ?? SnapshotReusePolicy.Choice.Fixed;
+        bool clone = _snapshotMode == SnapshotMode.Incremental || SnapshotReusePolicy.UsesClone(choice);
+        SnapshotPersistence writer = new(SnapshotFile(index, term), 0L,
+            incremental: clone || _snapshotMode == SnapshotMode.SequentialBlocks,
+            source: clone ? source : null, choice: choice, measure: _traceSnapshotPath);
         try
         {
-            await PersistAsync(writer.Writer, token).ConfigureAwait(false);
+            if (writer.CloneAttempted) Interlocked.Increment(ref _cloneAttempts);
+            if (writer.Cloned) Interlocked.Increment(ref _clones);
+            if (writer.Blocks is not null) Interlocked.Increment(ref _blockWriters);
+            long start = Stopwatch.GetTimestamp();
+            await PersistAsync(writer.Writer, frozen, writer.Blocks, writer.Measurement, token).ConfigureAwait(false);
+            if (writer.Measurement is { } sample) sample.SerializeTicks = Stopwatch.GetElapsedTime(start).Ticks;
+            if (writer.Blocks is { } blocks) Interlocked.Add(ref _comparedBytes, blocks.ComparedBytes);
+            if (BeforeSnapshotFlush is { } beforeFlush)
+                await beforeFlush(writer.Blocks is not null, token).ConfigureAwait(false);
+            long flush = Stopwatch.GetTimestamp();
             await writer.FlushAsync(token).ConfigureAwait(false);
+            long flushTicks = Stopwatch.GetElapsedTime(flush).Ticks;
+            if (writer.Measurement is { } saved) saved.FlushTicks = flushTicks;
+            Interlocked.Add(ref _flushTime, flushTicks);
             return writer;
         }
         catch
@@ -159,6 +249,7 @@ public sealed partial class SlimPersistentState
             throw;
         }
         _committedSnapshot = new StateSnapshot(writer.Destination);
+        if (_reusePolicy is not null) _reusePolicy = new();
         return _snapshotAppliedIndex = entry.Index;
     }
 
@@ -201,33 +292,67 @@ public sealed partial class SlimPersistentState
         internal IAsyncBinaryWriter Writer { get; }
         internal long Length => _stream.Position;
 
-        internal SnapshotPersistence(FileInfo destination, long preallocationSize)
+        internal SnapshotMeasurement? Measurement { get; }
+        internal SnapshotReusePolicy.Choice Choice { get; }
+        internal bool CloneAttempted { get; }
+        internal bool Cloned { get; }
+        internal QueueSnapshotBlocks? Blocks { get; }
+        internal long ReusedBytes => Blocks?.ReusedBytes ?? 0;
+        internal SnapshotPersistence(FileInfo destination, long preallocationSize, bool incremental = false,
+            string? source = null, SnapshotReusePolicy.Choice choice = SnapshotReusePolicy.Choice.Fixed,
+            bool measure = false)
         {
+            Choice = choice;
             Destination = destination;
             // No '-' in temporary names: startup enumerates only index-term.
             _temporaryPath = Path.Combine(destination.DirectoryName!, Guid.NewGuid().ToString("N") + ".tmp");
+            CloneAttempted = incremental && source is not null && QueueSnapshotBlocks.SupportsClone;
+            bool cloned = CloneAttempted && QueueSnapshotBlocks.CloneMac(source, _temporaryPath);
             _stream = new FileStream(_temporaryPath, new FileStreamOptions
             {
-                Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
+                Mode = cloned ? FileMode.Open : FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
                 BufferSize = SnapshotTransferBufferSize,
                 Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
                 PreallocationSize = preallocationSize
             });
-            Writer = IAsyncBinaryWriter.Create(_stream, new byte[SnapshotTransferBufferSize]);
+            try
+            {
+                if (incremental)
+                {
+                    Cloned = cloned || (CloneAttempted && QueueSnapshotBlocks.CloneLinux(source, _stream));
+                    if (Cloned || choice == SnapshotReusePolicy.Choice.Fixed)
+                        Blocks = new QueueSnapshotBlocks(Cloned ? _stream : null);
+                }
+                if (measure) Measurement = new(_stream);
+                Writer = IAsyncBinaryWriter.Create(_stream, new byte[SnapshotTransferBufferSize]);
+            }
+            catch
+            {
+                Dispose();
+                Rollback();
+                throw;
+            }
         }
 
         internal async Task FlushAsync(CancellationToken token)
         {
+            if (Blocks is not null) _stream.SetLength(_stream.Position);
             await _stream.FlushAsync(token).ConfigureAwait(false);
             _stream.Flush(flushToDisk: true);
         }
         internal void Commit()
         {
             File.Move(_temporaryPath, Destination.FullName, overwrite: true);
+            if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
+                new FileDurability(true).FlushDirectory(Destination.DirectoryName!);
             Destination.Refresh();
         }
         internal void Rollback() => File.Delete(_temporaryPath);
-        public void Dispose() => _stream.Dispose();
+        public void Dispose()
+        {
+            Blocks?.Dispose();
+            _stream.Dispose();
+        }
     }
 
     private sealed class StateSnapshot : ISnapshot

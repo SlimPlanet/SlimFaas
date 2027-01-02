@@ -1,0 +1,11 @@
+--- a/src/SlimFaas/Workers/SlimQueuesWorker.cs
++++ b/src/SlimFaas/Workers/SlimQueuesWorker.cs
+@@ -723,7 +723,7 @@
+                     foreach (var next in _completedRequests)
+                     {
+                         var owner = next.Request;
+-                        if (pending.Count > remaining || pending.Count == 128 || owner.DispatchToken is null ||
++                        if (pending.Count > remaining || pending.Count == 256 || owner.DispatchToken is null ||
+                             owner.FunctionName != request.FunctionName ||
+                             _supersedingReservations.GetValueOrDefault(owner.FunctionName)?.ContainsKey(owner.Id) == true ||
+                             next.Error is HttpPreparationException { Expired: true })

@@ -62,7 +62,7 @@ internal static class CampaignReport
                     long errors = source.GetProperty("Failures").GetInt64();
                     JsonElement resources = Property(source, "Resources");
                     // Queue drain alone cannot establish one receipt per accepted message.
-                    bool? integrity = scenario is "warm" or "sse" or "chat" ? errors == 0 : null;
+                    bool? integrity = scenario is "warm" or "sse" or "chat" or "streaming" ? errors == 0 : null;
                     if (scenario == "mixed" && source.TryGetProperty("Integrity", out var check) &&
                         check.ValueKind is JsonValueKind.True or JsonValueKind.False)
                         integrity = check.GetBoolean();
@@ -76,6 +76,12 @@ internal static class CampaignReport
                         TtfbP99Milliseconds: Number(source, "TtfbP99Ms"),
                         WaitP95UpperMilliseconds: Number(source, "WaitP95UpperMs"),
                         WaitP99UpperMilliseconds: Number(source, "WaitP99UpperMs")));
+                }
+                else if (Path.GetFileName(path) == "feature-results.json" && Text(source, "mode") is { } mode &&
+                         mode is "A" or "B" or "C" or "D" or "E" && source.TryGetProperty("messages", out _))
+                {
+                    CampaignRow[] depth = DepthRows(path, relative, source, mode).ToArray();
+                    rows.AddRange(depth);
                 }
                 else if (source.TryGetProperty("report", out JsonElement report))
                 {
@@ -171,6 +177,95 @@ internal static class CampaignReport
         await File.WriteAllTextAsync(destination, markdown.ToString());
         await File.WriteAllTextAsync(outputs[2], csv.ToString());
         return 0;
+    }
+
+    private static IEnumerable<CampaignRow> DepthRows(string path, string relative, JsonElement source, string mode)
+    {
+        string directory = Path.GetDirectoryName(path)!;
+        // The Metrics control writes its own complete admission.json. Its
+        // controller marker must never be counted as an extra measurement.
+        if (!source.TryGetProperty("received", out _) && File.Exists(Path.Combine(directory, "control", "admission.json"))
+            && Property(source, "Integrity").ValueKind == JsonValueKind.True)
+            yield break;
+
+        double count = Number(source, "messages") ?? 0;
+        if (count <= 0 || Property(source, "http_ms") is not { ValueKind: JsonValueKind.Array } latency ||
+            latency.GetArrayLength() != 3 || Number(source, "fill_s") is not > 0 || Number(source, "drain_s") is not > 0)
+            throw new InvalidDataException("Incomplete depth timings.");
+
+        double received = Number(source, "received") ?? 0;
+        long errors = (long)((Number(source, "duplicate") ?? 0) + (Number(source, "invalid") ?? 0) +
+            Math.Max(Math.Abs(count - received), Number(source, "missing") ?? 0));
+        bool integrity = Property(source, "Integrity").ValueKind == JsonValueKind.True && errors == 0 &&
+            Number(source, "missing") == 0 && Number(source, "duplicate") == 0 && Number(source, "invalid") == 0;
+        foreach (string phase in new[] { "full", "restored", "drained" })
+        {
+            JsonElement nodes = Property(Property(source, phase), "nodes");
+            double expected = phase == "drained" ? 0 : count;
+            integrity &= nodes.ValueKind == JsonValueKind.Array && nodes.GetArrayLength() == 3 &&
+                nodes.EnumerateArray().All(node => Number(node, "slimdata_state_queue_items") == expected &&
+                    Number(node, "slimfaas_function_queue_ready_items") == expected &&
+                    Number(node, "slimfaas_function_queue_in_flight_items") == 0 &&
+                    Number(node, "slimfaas_function_queue_retry_pending_items") == 0);
+        }
+
+        string release = source.TryGetProperty("release-ready", out _) ? "release-ready" : "restored";
+        foreach (var (start, end) in new[] { ("empty", "full"), (release, "drained") })
+        {
+            bool fill = end == "full";
+            double seconds = source.GetProperty(fill ? "fill_s" : "drain_s").GetDouble();
+            var (cpu, peak) = DepthResources(directory, Property(source, start), Property(source, end), mode);
+            string verdict = !integrity ? "FAIL" : cpu is null || peak is null ? "INCONCLUSIVE" : "OBSERVED";
+            yield return new CampaignRow(relative, "queue-depth", "message/s", fill ? "fill" : "drain",
+                (int?)Number(source, "size"), null, 1, (fill ? count : received) / seconds,
+                fill ? null : received / seconds, null, fill ? latency[0].GetDouble() : null,
+                fill ? latency[1].GetDouble() : null, fill ? latency[2].GetDouble() : null,
+                cpu * 1000 / count, peak / 1048576d, errors, integrity, null, verdict, seconds, Mode: mode);
+        }
+    }
+
+    private static (double? Cpu, double? Peak) DepthResources(string directory, JsonElement start, JsonElement end, string mode)
+    {
+        string samples = Path.Combine(directory, "samples.jsonl");
+        if ((!File.Exists(samples) && !File.Exists(samples + ".gz")) || Number(start, "time") is not double begin || Number(end, "time") is not double finish ||
+            finish <= begin || Property(start, "nodes") is not { ValueKind: JsonValueKind.Array } initial ||
+            Property(end, "nodes") is not { ValueKind: JsonValueKind.Array } final ||
+            initial.GetArrayLength() != 3 || final.GetArrayLength() != 3)
+            return default;
+        double cpu = 0;
+        var ids = new HashSet<double>();
+        for (int i = 0; i < 3; i++)
+        {
+            if (Number(initial[i], "pid") is not double id || !ids.Add(id) || Number(final[i], "pid") != id ||
+                Number(initial[i], "process_cpu_seconds_total") is not double before ||
+                Number(final[i], "process_cpu_seconds_total") is not double after || after < before)
+                return default;
+            cpu += after - before;
+        }
+        double peak = 0;
+        using Stream input = File.Exists(samples) ? File.OpenRead(samples)
+            : new System.IO.Compression.GZipStream(File.OpenRead(samples + ".gz"), System.IO.Compression.CompressionMode.Decompress);
+        using var reader = new StreamReader(input);
+        while (reader.ReadLine() is { } line)
+        {
+            using JsonDocument sample = JsonDocument.Parse(line);
+            if (Number(sample.RootElement, "time") is not double time || time < begin - 0.2 || time > finish)
+                continue;
+            JsonElement nodes = Property(sample.RootElement, "nodes");
+            if (nodes.ValueKind != JsonValueKind.Array || nodes.GetArrayLength() != 3) return default;
+            double rss = 0;
+            for (int i = 0; i < 3; i++)
+            {
+                JsonElement node = nodes[i];
+                if (Number(node, "slimdata_process_id") != Number(initial[i], "pid") ||
+                    Number(node, "slimdata_snapshot_mode") != mode[0] - 'A' ||
+                    Number(node, "process_working_set_bytes") is not double bytes || bytes <= 0)
+                    return default;
+                rss += bytes;
+            }
+            peak = Math.Max(peak, rss);
+        }
+        return peak > 0 ? (cpu, peak) : default;
     }
 
     private static CampaignRow HttpRow(string source, JsonElement run, bool focused = false)

@@ -30,6 +30,12 @@ contains:
 - `RequestId`: stable identifier retained across transport retries;
 - an ordered array of mutations, each with its own request ID.
 
+Adjacent pushes to one queue build the ID, item and ready indexes together.
+Only immutable retry data from the preceding insertion can be shared.
+The interpreter publishes a new immutable view before the next different
+operation, so a pop in the same log entry sees the preceding pushes.
+Replay uses the same producer sequence checks and snapshot format.
+
 The leader's single-reader queue determines the total RAFT log order. Several
 producer batches can be coalesced into one composite log entry, but requests
 and their mutations are applied in queue order.
@@ -46,6 +52,13 @@ wait of 5 ms. A critical operation can interrupt the adaptive cooldown and can
 shorten the coalescing window, but it never overtakes normal operations already
 in front of it: the complete FIFO prefix is flushed together. Durability,
 producer sequencing, and the Raft format are unchanged.
+
+The worker tracks upcoming deadlines in FIFO order, dropping an older
+deadline from this auxiliary list when a later item must flush sooner.
+Equal deadlines keep their multiplicity. A partial drain updates the minimum
+without scanning the remaining commands. Entries without deadlines use no
+space in this list. The request queue retains every command until the
+worker drains it or shuts down.
 
 ### Queue state and ownership
 

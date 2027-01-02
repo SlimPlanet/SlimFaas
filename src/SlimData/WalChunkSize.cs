@@ -14,10 +14,13 @@ internal static class WalChunkSize
         string? storedSize = ReadMarker(marker);
         if (storedSize is not null)
         {
+            // DotNext computes page offsets with a mask and page indices with
+            // a shift. A 4 KiB multiple such as 24 KiB breaks that addressing.
             if (!int.TryParse(storedSize, NumberStyles.None, CultureInfo.InvariantCulture,
-                    out int chunkSize) || chunkSize < 4096 || chunkSize % 4096 != 0)
+                    out int chunkSize) || chunkSize < 4096 || !int.IsPow2(chunkSize))
             {
-                throw new InvalidDataException("Invalid SlimData WAL chunk size marker: " + marker);
+                throw new InvalidDataException(
+                    "Invalid SlimData WAL chunk size marker (expected a power of two of at least 4096 bytes): " + marker);
             }
 
             return chunkSize;

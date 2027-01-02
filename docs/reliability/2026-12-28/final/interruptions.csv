@@ -1,0 +1,16 @@
+namespace,phase,passed,requested_s,actual_s,election_s,ready_s,recovered_s
+slimfaas-pr506-lts398-final,absence-follower-1s,True,1.0,1.000213,,0.049114,0.924256
+slimfaas-pr506-lts398-final,absence-leader-1s,True,1.0,1.001551,,0.053674,1.732939
+slimfaas-pr506-lts398-final,absence-quorum-1s,True,1.0,1.000128,,0.040613,0.933899
+slimfaas-pr506-lts398-final,absence-follower-5s,True,5.0,5.000264,,0.099875,1.021047
+slimfaas-pr506-lts398-final,absence-leader-5s,True,5.0,5.000189,4.92523,1.046108,1.783694
+slimfaas-pr506-lts398-final,absence-quorum-5s,True,5.0,5.000741,,3.063026,3.844689
+slimfaas-pr506-lts398-final,absence-follower-10s,True,10.0,10.002421,,0.327316,1.08052
+slimfaas-pr506-lts398-final,absence-leader-10s,True,10.0,10.001982,4.306829,1.047476,1.813113
+slimfaas-pr506-lts398-final,absence-quorum-10s,True,10.0,10.000471,,3.078173,3.646233
+slimfaas-pr506-lts398-final-long,absence-follower-30s,True,30.0,30.000137,,0.068996,0.275722
+slimfaas-pr506-lts398-final-long,absence-leader-30s,True,30.0,30.00009,4.49842,0.412644,0.70591
+slimfaas-pr506-lts398-final-long,absence-quorum-30s,True,30.0,30.001371,,3.263948,3.588588
+slimfaas-pr506-lts398-final-long,absence-follower-60s,True,60.0,60.000376,,0.134897,0.643838
+slimfaas-pr506-lts398-final-long,absence-leader-60s,True,60.0,60.000261,4.714008,0.173997,0.851909
+slimfaas-pr506-lts398-final-long,absence-quorum-60s,True,60.0,60.000639,,2.555705,3.279614

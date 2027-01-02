@@ -38,6 +38,36 @@ public sealed class BenchmarkResourceTests
     }
 
     [Fact]
+    public async Task Scrape_crossing_a_diagnostics_tick_is_confirmed_at_both_boundaries()
+    {
+        using var handler = new ResourceHandler { OverlapRefresh = true };
+        using var client = new HttpClient(handler);
+        await using ClusterResourceMonitor monitor = await ClusterResourceMonitor.StartAsync(client,
+            [new Uri("http://node/")]);
+        handler.CompleteBurst();
+        AsyncResourceUsage? resources = await monitor.CompleteAsync(1000);
+
+        Assert.NotNull(resources);
+        Assert.Equal(1000, resources.InitialSnapshot!.RaftEntries);
+        Assert.Equal(1100, resources.FinalDiagnosticsSnapshot!.RaftEntries);
+        Assert.Equal(0.1, resources.RaftEntriesPerMessage);
+    }
+
+    [Fact]
+    public async Task Diagnostics_refresh_preserves_a_real_zero_raft_delta()
+    {
+        using var handler = new ResourceHandler { NoRaftProgress = true };
+        using var client = new HttpClient(handler);
+        await using ClusterResourceMonitor monitor = await ClusterResourceMonitor.StartAsync(client,
+            [new Uri("http://node/")]);
+        handler.CompleteBurst();
+        AsyncResourceUsage? resources = await monitor.CompleteAsync(1000);
+
+        Assert.NotNull(resources);
+        Assert.Equal(0, resources.RaftEntriesPerMessage);
+    }
+
+    [Fact]
     public async Task Resource_baseline_waits_for_every_node_instead_of_only_the_aggregate_counter()
     {
         using var handler = new ResourceHandler { HoldLaggingNode = true };
@@ -153,6 +183,8 @@ public sealed class BenchmarkResourceTests
         private int _released;
         private int _postBurstReads;
         internal bool HoldLaggingNode { get; init; }
+        internal bool OverlapRefresh { get; init; }
+        internal bool NoRaftProgress { get; init; }
         internal bool OmitLiveCpu { get; init; }
         internal double PostBurstProbeCpuSeconds { get; init; }
         internal string? ResetCounter { get; init; }
@@ -174,7 +206,14 @@ public sealed class BenchmarkResourceTests
                 LaggingRead.TrySetResult();
             double diagnosticsCpu = HoldLaggingNode && lagging && Volatile.Read(ref _released) == 0
                 ? 0 : sequence / 100d;
-            double raftEntries = 1000 + 100 * completed;
+            double raftEntries = NoRaftProgress ? 1000 : 1000 + 100 * completed;
+            if (OverlapRefresh)
+            {
+                if (completed == 0 && sequence <= 2)
+                    raftEntries = 990;
+                if (completed != 0 && postBurstReads <= 2)
+                    raftEntries = 1000;
+            }
             double processStart = 100;
             if (ResetCounter is not null && completed != 0)
             {

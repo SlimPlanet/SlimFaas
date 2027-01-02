@@ -4,6 +4,66 @@ SlimFaas includes a reproducible native-local benchmark for the warm synchronous
 proxy path, asynchronous enqueue and delivery, and scale-to-zero followed by
 PromQL scale-out.
 
+The [async admission and Files study](reliability/2026-12-30/lts-admission.md)
+measures queue growth during a consumer pause, verifies varied bodies by ID
+and digest, and reports separate WAL controls, endurance and recovery results.
+
+The [28–29 December LTS qualification](reliability/2026-12-28/lts-final.md)
+records the worker fairness fix, SlimData allocation measurements, 30 memory
+cycles and recovery with the production ARM64 image. The candidate passed
+the aligned historical long comparison. Burst, steady tail and stable-release
+checks still block [#398](https://github.com/SlimPlanet/SlimFaas/issues/398).
+
+The [64-client investigation](reliability/2026-12-29/lts-tails.md) follows
+individual HTTP requests through producer batching, Raft application and
+worker reservation. Larger WAL chunks improved acceptance on fresh macOS
+volumes. Delivery and memory checks still failed in individual comparisons.
+
+The [worker confirmation study](reliability/2026-12-29/lts-slots.md)
+measures how long a reservation occupies a worker slot at a controlled
+request rate. Larger confirmation groups helped later requests in a group
+but delayed the first 128 on large drains. Both settings remain unchanged.
+
+The [worker reservation and WAL sizing trials](reliability/2026-12-29/lts-refill.md)
+tested refilling the first 128 confirmed slots. Burst failures and higher
+CPU at low load ruled out changing the defaults. SlimData now rejects WAL
+markers that cannot address pages correctly.
+
+The [WAL cost study](reliability/2026-12-29/lts-wal-costs.md) separates
+the first seconds of low traffic from sustained paced CPU. It counts
+committed command batches across three replicas and explains why 32 KiB
+chunks can increase Raft entries at the same offered rate.
+
+The [producer grouping experiment](reliability/2026-12-29/lts-ready.md)
+matches queued operations to the batches selected by the leader. Waking
+the local producer during the existing timer reduced steady Raft entries
+slightly. Paced memory and burst failures ruled out keeping the change.
+
+The [ARM64 platform study](reliability/2026-12-30/lts-platform.md)
+compares fresh WAL volumes on macOS, Podman and three kind workers. At
+matched load, larger chunks improved short latency tails and increased
+entry counts much more than network bytes. Repeated controls and endurance
+results preclude a general change to the default page size.
+
+The [earlier queue dispatch replay](reliability/2026-12-28/lts-dequeue.md)
+compares enqueue and reservation timing. Its twelve passing bursts apply to
+the builds and profiles in that report.
+
+The [Local admission and LTS qualification report](reliability/2026-12-28/lts-qualification.md)
+covers the corrected dispatch path, two 30-cycle queue tests, HTTP at 4 KiB and
+2 MiB and 15 Kubernetes interruptions. Those results precede the queue dispatch change.
+
+The [LTS follow-up](reliability/2026-12-28/lts-follow-up.md) compares matched
+Native AOT builds over 60-second windows. Five of eight HTTP comparisons
+failed. It also examines admission waits, Raft sampling, file cleanup and
+resident memory after nine queue drains.
+
+The [initial 28 December 2026 LTS performance check](reliability/2026-12-28/lts-performance.md)
+compares the candidate from PR #642 with 0.94.0 on three Native AOT nodes.
+Five of eight HTTP comparisons failed, two lacked Raft evidence and one passed.
+The report includes the direct and proxied p99 values, delivery checks and a
+separate mixed HTTP and streaming comparison against the PR base.
+
 ## Function activity and Raft barriers
 
 The [three-gateway experiment](reliability/2026-12-18/function-activity.md)
@@ -65,6 +125,83 @@ repeat visits. `copies` counts queue element constructions during drain.
 Cycle latency includes pop and settlement. Neither simulated batches nor
 single-replica latency measure Raft network traffic. Use the three-node
 scenario below to evaluate coordination.
+
+## Simultaneous queue depth
+
+The [five-mode qualification](reliability/2027-01-01/queue-snapshots.md)
+compares standard, overlapping, incremental, sequential block and adaptive
+writes on one frozen build. It includes both run orders, per-writer decisions
+and separate integrity and HTTP performance results.
+
+The [three-mode qualification](reliability/2026-12-31/snapshot-modes.md)
+records the standard, overlapping full and incremental million-message
+runs, including shared-cluster Streams and HTTP probes.
+The earlier [31 December qualification](reliability/2026-12-31/queue-depth.md)
+records simultaneous depth, full-cluster restart and receipt verification.
+See the [replay commands](reliability/2026-12-31/depth/REPLAY.md) for
+WAL, pressure, snapshots, disk faults and paired historical controls.
+Use `--driver` with either a managed DLL or a self-contained executable.
+
+Build the Release driver and publish the Local runtime from the same checkout.
+Use a fresh directory per run. On a Mac with a running Podman machine, include
+the VM in the watchdog as follows.
+
+```bash
+QUEUE_WATCH_VM=1 python3 -B .bin/run-admission-backlog.py --depth \
+  --runtime artifacts/native/SlimFaas --messages 10000 --payload-bytes 128 \
+  --concurrency 32 --timeout 7200 --output artifacts/depth/first
+```
+
+In Local process mode, `Workers__LocalQueueStartFile` gates the HTTP queue
+worker before its first reservation. The controller creates that file only
+after a full restart and a second check of ready, in-flight, retry and total
+counts on all three nodes. It keeps the 500-entry and 32 MiB production
+snapshot triggers. The driver requires HTTP 202 from three gateways and a
+unique element ID per request. A disk-backed SQLite index joins the sender
+journal to independent fsynced receipts by request ID, element ID, length
+and SHA-256. Inspect `status.json`, the four boundary files, `samples.jsonl`,
+`guard.jsonl` and `feature-results.json`. A partial run stays failed.
+
+Use 3 to 1,000,000 messages with 128, 4096, 65536, 1048576, 1048577 or 2097152 bytes.
+Use `--chunked` to omit Content-Length. Exactly 1 MiB stays inline by default.
+For a 95/5 mix add `--mixed --payload-bytes 4096` and use multiples of 20.
+The total payload cap is 4,096,000,000 bytes. Add `--wal-chunk-bytes 65536`
+only on fresh storage. Use `--snapshot-mode A` for standard full snapshots
+(the default), `B` to overlap the full writer with Raft apply in this Local
+benchmark, or `C` for the incremental writer (alias `--incremental`).
+`D` uses C's 64 KiB encoder without cloning or comparing. `E` selects B or C
+once per local snapshot using published reuse feedback. Both overlap apply.
+These experiments leave the queue format, Files threshold and WAL unchanged.
+The controller checks gateway PIDs and modes. For ordinary 128-byte depth runs
+from 10k it also reconciles the per-writer `SnapshotPathV1` log with each
+process generation. D requires positive writes and no clone or comparison.
+The guard requires at least 80,000,000,000 bytes free on the host and on
+a VM hosting the workload **only when starting an independent run**.
+Equality passes. The storage estimate applies separately to the data
+mounts. During fill, full restart, restore, drain, reconciliation and
+export, readings below 80 GB are warnings recorded in `guard.jsonl`.
+An emergency stop protects 20 GiB with 2 GiB of shutdown headroom.
+Memory, swap, inodes and deadlines remain guarded. Monitor the backing
+host separately for container runs. Time to drain includes the wait for
+refreshed zero counters and file cleanup. Receipt verification follows it.
+
+For the historical adaptive offload trials use the runtime and scripts
+at `9ad695fd` as recorded in the [original replay](reliability/2026-12-31/depth/REPLAY.md).
+Use `--durable-files` for a two-copy control. This runs the Local Raft fixture
+with a separate storage root per member, its default retry configuration
+and one HTTP target. The regular Local supervisor has a single declared
+storage identity and cannot prove a second durable copy. Three directories
+on one SSD exercise the protocol without providing independent disks.
+
+For mixed depth, add `--traffic-worker /absolute/path/to/Fibonacci.dll`
+from a Release publish of `samples/Fibonacci`. The Local reservation gate
+applies only to the measured queue. A separate worker and three Stream
+subscribers use the same gateways. A 60-second retry and a callback must
+survive a published snapshot and full restart. Inspect `streams.jsonl`,
+`probes.jsonl`, `traffic.jsonl` and per-phase admission results.
+Add `--metrics-control` for the short, standalone Metrics workload instead.
+Use `--legacy-control --snapshot-mode A` only with the pre-removal binary
+from `d81cfedf`, which does not expose the new mode and PID gauges.
 
 ## Three-node HTTP queue drain
 
@@ -768,11 +905,14 @@ complete sync, async, paced/burst and scaling evidence without requiring the
 or failed reference produces **INCONCLUSIVE** (exit 2), never a passing result.
 
 Async resource collection waits for a fresh diagnostics sample on every node
-before sending measured requests. CPU and RSS come from the live process
-collectors across load and delivery drain. After drain, the collector waits for
-each node's five-second diagnostics exporter to refresh before reading the final
-Raft counter. This wait is outside the timed load and the CPU/RSS window; the
-Raft delta includes background entries within that exporter window. It does not
+before sending measured requests and again after delivery drain. The runtime
+publishes the five-second diagnostic CPU gauge after the queue and Raft gauges.
+At both boundaries, the collector starts a new scrape after every node's
+diagnostic CPU has advanced. This avoids using a scrape that read the Raft
+counter before the update and the CPU marker after it. Zero deltas remain
+visible. CPU and RSS come from live process collectors during load and drain.
+The final refresh wait falls outside that window. The Raft delta includes
+background entries within the exporter window. The wait does not
 extend the 180-second delivery deadline. Initial, final process and final
 diagnostics snapshots, including per-node timestamps and counters, are retained
 in `AsyncResources` / focused-workload `Resources` for audit. A missing counter,
@@ -827,6 +967,13 @@ For example, save an environment configuration outside the source tree:
 python3 .bin/run-platform-matrix.py --config artifacts/platform-macos.json \
   --output artifacts/platform-macos
 ```
+
+To observe more low-rate wake-ups in each HTTP role, add
+`"workload_args": ["--async-paced-messages", "600"]` to the matrix configuration
+and run with `--blocks http`. Append the two arguments to an existing
+`workload_args` array if present. The driver accepts 1 to 100,000 messages
+and defaults to 100. The interval stays at 100 ms and the burst stays at
+1,000 messages. Use the same count for both builds in a new output directory.
 
 The matrix writes every run and all four cross-comparisons. Contradictory
 guardrails against the two surrounding references trigger one complete ABBA
@@ -1402,6 +1549,16 @@ For browser load, build the dashboard Storybook and open **Dashboard / Live / 10
 
 ## Safe storage initialization for dedicated kind faults
 
+The kind campaign launcher uses the same storage helper for explicit
+`--wal-chunk-bytes` profiles. A pre-created marker makes the replica directory
+non-empty. Without a fresh bootstrap permission, no member starts the initial
+Raft group. The launcher creates the namespace and runs a single control pod
+before any PVC is mounted. It requires a new run directory. Only pod zero
+consumes the one-time permission before executing the production binary.
+The runtime image must provide a POSIX shell, `mv` and `sync` for these profiles.
+The default unmarked profile keeps its usual startup path. Retain the namespace
+and both manifests after a failed preflight and use a new name for a new run.
+
 The dedicated PV-content-loss fixture uses `.bin/slimdata_kubernetes_storage.py`
 to keep its one-shot bootstrap consumption record outside every data PV. The
 coordinator must first prove its owned namespace and VM run root absent before
@@ -1415,7 +1572,7 @@ python3 .bin/test-kubernetes-storage.py
 python3 .bin/test-platform-validation.py
 ```
 
-The platform suite includes the seven storage regressions on Unix. They cover
+The platform suite includes the storage and launch regressions on Unix. They cover
 fresh/repeated initialization, complete data-volume loss, incompatible/unmarked
 WALs, a missing WAL with retained state, missing control proof and lost bootstrap
 control. Windows skips this Unix directory-fsync fixture. Record the entire

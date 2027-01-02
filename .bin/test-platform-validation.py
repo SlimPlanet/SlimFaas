@@ -63,6 +63,26 @@ class MemoryLabTarget(BaseHTTPRequestHandler):
 class PlatformTests(unittest.TestCase):
     LOG_WINDOW_START = calendar.timegm((2026, 11, 15, 12, 0, 0))
 
+    def test_platform_http_paced_count_only_overrides_driver_when_requested(self):
+        arguments = ["workload", "--suite", "http", "--runtime", "runtime", "--benchmark", "driver.dll",
+                     "--memorylab", "lab", "--output", "results"]
+        option = "--async-paced-messages"
+        for count in (None, "1", "600", "100000"):
+            extra = [] if count is None else [option, count]
+            with self.subTest(count=count), patch.object(sys, "argv", arguments + extra):
+                options = WORKLOAD.parse_arguments()
+                command = WORKLOAD.http_command(options, "entry", "direct", ["node"])
+                if count is None:
+                    self.assertNotIn(option, command)
+                else:
+                    self.assertEqual(1, command.count(option))
+                    self.assertEqual(count, command[command.index(option) + 1])
+        for count in ("0", "100001"):
+            with self.subTest(count=count), patch.object(sys, "argv", arguments + [option, count]), \
+                    patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                WORKLOAD.parse_arguments()
+            self.assertEqual(2, error.exception.code)
+
     def test_receipt_fixture_accepts_a_64_connection_burst_before_handlers_start(self):
         class EmptyHandler(BaseRequestHandler):
             def handle(self):
@@ -308,6 +328,56 @@ class PlatformTests(unittest.TestCase):
             failed = [row for row in manifest["logs"] if row["exit_code"] != 0]
             self.assertEqual(1, len(failed))
             self.assertIn("unavailable", (output / failed[0]["path"]).read_text())
+
+    def test_kubernetes_wal_requires_a_fresh_root_before_persistent_volumes(self):
+        for fail in (True, False):
+            with self.subTest(control_fails=fail), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "campaign"
+                calls = []
+                args = ["campaign", "launch", "--kubeconfig", "isolated", "--namespace", "slimfaas-pr506-wal",
+                        "--image", "production", "--controller-image", "tools", "--output", str(output),
+                        "--suite", "http", "--wal-chunk-bytes", "32768"]
+
+                def execute(command, **kwargs):
+                    calls.append(command[5])
+                    if "wait" in command and fail:
+                        raise subprocess.CalledProcessError(1, command)
+                    return SimpleNamespace(stdout="")
+
+                with patch.object(sys, "argv", args), \
+                        patch.object(KUBERNETES_CAMPAIGN.subprocess, "run", side_effect=execute), \
+                        patch.object(KUBERNETES_CAMPAIGN.subprocess, "check_output", return_value="a" * 40):
+                    if fail:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            KUBERNETES_CAMPAIGN.main()
+                    else:
+                        self.assertEqual(0, KUBERNETES_CAMPAIGN.main())
+                self.assertEqual(["get", "create", "wait"] + ([] if fail else ["apply"]), calls)
+                setup = json.loads((output / "prepare.json").read_text())["items"]
+                self.assertEqual(["Namespace", "ConfigMap", "Pod"], [obj["kind"] for obj in setup])
+                self.assertIn("prepare_control", setup[-1]["spec"]["containers"][0]["command"][3])
+                workloads = json.loads((output / "workload.json").read_text())["items"]
+                stateful, = [item for item in workloads if item["kind"] == "StatefulSet"]
+                pod = stateful["spec"]["template"]["spec"]
+                self.assertIn("--chunk-bytes 32768", pod["initContainers"][0]["args"][0])
+                self.assertEqual("production", pod["containers"][0]["image"])
+                self.assertEqual("/app/SlimFaas", pod["containers"][0]["command"][-1])
+
+    @unittest.skipUnless(os.name == "posix", "The production container runs a POSIX shell")
+    def test_kubernetes_wal_bootstrap_is_only_consumed_once_on_pod_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            flag = Path(directory) / ".profile-bootstrap-once"
+            flag.write_bytes(b"fresh-campaign-only")
+            script = KUBERNETES_CAMPAIGN.BOOTSTRAP.replace("/database", '"$ROOT"')
+            for name, cold in [("slimfaas-1", False), ("slimfaas-0", True), ("slimfaas-0", False)]:
+                env = {"ROOT": directory, "HOSTNAME": name, "PATH": os.environ["PATH"]}
+                result = subprocess.run(["sh", "-ec", script, "--", "sh", "-c",
+                                         'printf %s "$SlimData__Configuration"'], env=env, check=True,
+                                        capture_output=True, text=True)
+                self.assertEqual('{"coldStart":"true"}' if cold else "", result.stdout)
+            self.assertFalse(flag.exists())
+            self.assertEqual(b"fresh-campaign-only", (Path(directory) / ".profile-bootstrap-consumed").read_bytes())
+
 
     def test_kubernetes_launch_with_a_maximum_length_namespace_keeps_all_labels_valid(self):
         prefix = "slimfaas-pr506-"
@@ -647,6 +717,13 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual("FAIL", MATRIX.combine_verdicts([{"verdict": "INCONCLUSIVE"}, {"verdict": "FAIL"}]))
         self.assertEqual("FAIL", MATRIX.combine_verdicts([{"verdict": "FAIL"}, {"verdict": "PASS"}]))
         self.assertEqual("OBSERVED", MATRIX.combine_verdicts([{"verdict": "OBSERVED"}, {"verdict": "PASS"}]))
+
+    def test_wal_tuning_rejects_non_power_of_two_before_creating_volumes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            with self.assertRaisesRegex(ValueError, "Unsupported benchmark WAL geometry"):
+                WORKLOAD.prepare_fresh_wal(root, 24576)
+            self.assertFalse(root.exists())
 
     def test_tuning_changes_one_factor_and_never_rewrites_existing_wal(self):
         with tempfile.TemporaryDirectory() as directory:

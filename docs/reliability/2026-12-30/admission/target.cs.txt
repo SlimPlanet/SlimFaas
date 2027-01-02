@@ -1,0 +1,45 @@
+                if (context.Request.Headers.TryGetValue("X-Intake-Run", out var key))
+                {
+                    var headers = context.Request.Headers;
+                    var receipt = headers["X-Intake-Id"].ToString();
+                    long epoch = long.Parse(headers["X-Intake-Epoch"].ToString(), CultureInfo.InvariantCulture);
+                    long relative = (receivedTicks - epoch) / TimeSpan.TicksPerMillisecond;
+                    // During the pause even an already slow request cannot complete.
+                    if (headers["X-Intake-Hold"] == "1" && relative is >= 2000 and < 12000)
+                    {
+                        if (relative < 4000)
+                            await Task.Delay(200, context.RequestAborted);
+                        long remaining = 12000 - (DateTime.UtcNow.Ticks - epoch) / TimeSpan.TicksPerMillisecond;
+                        if (remaining is > 0 and <= 8000)
+                            await Task.Delay((int)remaining, context.RequestAborted);
+                    }
+                    long start = DateTime.UtcNow.Ticks;
+                    using var hash = headers["X-Intake-Verify"] == "1"
+                        ? System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256)
+                        : null;
+                    long size = 0, cpu = 0;
+                    var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(65536);
+                    try
+                    {
+                        int n;
+                        while ((n = await context.Request.Body.ReadAsync(buffer, context.RequestAborted)) > 0)
+                        {
+                            size += n;
+                            if (hash is null) continue;
+                            long t = System.Diagnostics.Stopwatch.GetTimestamp();
+                            hash.AppendData(buffer, 0, n);
+                            cpu += System.Diagnostics.Stopwatch.GetElapsedTime(t).Ticks;
+                        }
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                    }
+                    long end = DateTime.UtcNow.Ticks;
+                    string sha = hash is null ? "" : Convert.ToHexString(hash.GetHashAndReset());
+                    string element = headers["SlimFaas-Element-Id"].ToString();
+                    study.GetOrAdd(key.ToString(), static _ => new()).Enqueue(FormattableString.Invariant(
+                        $"{receipt},{element},{receivedTicks},{start},{end},{size},{sha},{cpu}"));
+                    context.Response.StatusCode = 204;
+                    return;
+                }

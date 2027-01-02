@@ -197,6 +197,161 @@ public sealed class SlimDataSnapshotSerializerTests
 
     // ---------------------------------------------------------------- helpers
 
+    [Fact]
+    public async Task Batched_queue_bytes_match_legacy_with_retries_utf8_and_large_values()
+    {
+        var source = CreateSnapshot();
+        int[] lengths = [0, 1, 127, 128, 4096, 16383, 16384, 32698, 32767, 32768, 32769, 65490, 65536, 70000];
+        var entries = lengths.Select((length, i) => new QueueElement(
+            new byte[length], $"é-🚀-{i}", Now + i, 60, [2, 4], [], [500, 504])).ToImmutableArray();
+        var snapshot = new SlimDataStateSnapshot(source.Hashsets, source.KeyValues, source.Queues.Add("mixed", entries));
+        byte[] expected = await WriteAsync(snapshot);
+        await using var stream = new MemoryStream();
+        using var blocks = new QueueSnapshotBlocks(null);
+        await SlimDataSnapshotSerializer.WriteAsync(IAsyncBinaryWriter.Create(stream, new byte[256]),
+            snapshot, CancellationToken.None, blocks);
+        Assert.True(blocks.WrittenBlocks > 0);
+        Assert.Equal(0, blocks.ComparedBytes);
+        Assert.Equal(0, blocks.ReusedBytes);
+        Assert.Equal(expected, stream.ToArray());
+    }
+
+    [Fact]
+    public async Task Private_clone_skips_only_matching_ranges_and_truncates_a_longer_predecessor()
+    {
+        var source = CreateSnapshot();
+        var entries = Enumerable.Range(0, 2500).Select(i => Element($"row-{i}")).ToImmutableArray();
+        var snapshot = new SlimDataStateSnapshot(source.Hashsets, source.KeyValues, source.Queues.Add("many", entries));
+        byte[] expected = await WriteAsync(snapshot);
+        string path = Path.GetTempFileName();
+        try
+        {
+            byte[] previous = [.. expected, 42, 43];
+            previous[10000] ^= 1;
+            await File.WriteAllBytesAsync(path, previous);
+            await using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536, true))
+            {
+                using var blocks = new QueueSnapshotBlocks(stream);
+                await SlimDataSnapshotSerializer.WriteAsync(IAsyncBinaryWriter.Create(stream, new byte[65536]),
+                    snapshot, CancellationToken.None, blocks);
+                Assert.True(blocks.ComparedBlocks > blocks.ReusedBlocks);
+                Assert.True(blocks.ReusedBlocks > 0);
+                Assert.InRange(blocks.ReusedBytes, 4096L, expected.LongLength - 4096);
+                stream.SetLength(stream.Position);
+                await stream.FlushAsync();
+            }
+            Assert.Equal(expected, await File.ReadAllBytesAsync(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Published_queue_bytes_drive_switches_across_refill_and_concurrent_turnover_without_restart()
+    {
+        var policy = new SnapshotReusePolicy();
+        var queues = new[] { new System.Collections.Concurrent.ConcurrentQueue<QueueElement>(),
+            new System.Collections.Concurrent.ConcurrentQueue<QueueElement>() };
+        int id = 0;
+        byte[] previous = [];
+        var source = CreateSnapshot();
+        var transitions = new List<int>();
+        var probes = new List<int>();
+        string path = Path.GetTempFileName();
+        void Produce()
+        {
+            foreach (var queue in queues)
+                for (int i = 0; i < 8; i++)
+                    queue.Enqueue(new QueueElement(new byte[4096], $"id-{++id:D5}", Now, 60, [], [], []));
+        }
+        void Consume()
+        {
+            foreach (var queue in queues)
+                for (int i = 0; i < 8; i++) Assert.True(queue.TryDequeue(out _));
+        }
+        try
+        {
+            for (int step = 1; step <= 36; step++)
+            {
+                if (step <= 8 || step is > 14 and <= 18) Produce();
+                else if (step <= 14) Consume();
+                else
+                {
+                    await Task.WhenAll(Task.Run(Produce), Task.Run(Consume));
+                    Assert.All(queues, queue => Assert.Equal(48, queue.Count));
+                }
+                var frozen = new SlimDataStateSnapshot(source.Hashsets, source.KeyValues,
+                    source.Queues.Add("hot", [.. queues[0]]).Add("second", [.. queues[1]]));
+                var choice = policy.Choose(previous.Length > 0, true, frozen.Indexes.Values.Sum(q => q.Bytes));
+                bool clone = SnapshotReusePolicy.UsesClone(choice);
+                if (choice == SnapshotReusePolicy.Choice.PeriodicProbe) probes.Add(step);
+                // Supply the same private input bytes on filesystems without cloning.
+                await File.WriteAllBytesAsync(path, clone ? previous : []);
+                await using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
+                {
+                    using var blocks = clone ? new QueueSnapshotBlocks(stream) : null;
+                    await SlimDataSnapshotSerializer.WriteAsync(IAsyncBinaryWriter.Create(stream, new byte[65536]),
+                        frozen, CancellationToken.None, blocks);
+                    stream.SetLength(stream.Position);
+                    await stream.FlushAsync();
+                    var outcome = policy.Published(choice, clone, blocks?.ComparedBytes ?? 0, blocks?.ReusedBytes ?? 0);
+                    if (outcome is SnapshotReusePolicy.Outcome.FallBack or SnapshotReusePolicy.Outcome.Resume)
+                        transitions.Add(step);
+                }
+                previous = await File.ReadAllBytesAsync(path);
+                Assert.Equal(await WriteAsync(frozen), previous);
+            }
+            Assert.Equal([10, 18, 20], transitions);
+            Assert.Equal([18, 28, 36], probes);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task Refill_after_a_long_drain_can_wait_for_a_periodic_probe_despite_stable_offsets()
+    {
+        var policy = new SnapshotReusePolicy();
+        var source = CreateSnapshot();
+        var values = Enumerable.Range(0, 256).Select(i =>
+            new QueueElement(new byte[4096], $"id-{i:D5}", Now, 60, [], [], [])).ToArray();
+        string path = Path.GetTempFileName();
+        var probes = new List<int>();
+        byte[] previous = [];
+        try
+        {
+            for (int step = 0; step <= 52; step++)
+            {
+                int removed = Math.Min(step, 40);
+                int added = Math.Max(0, step - 40);
+                var items = values.Skip(removed).Take(100 - removed + added).ToImmutableArray();
+                var frozen = new SlimDataStateSnapshot(source.Hashsets,
+                    source.KeyValues.SetItem("key", new byte[128 + removed]),
+                    source.Queues.Add("hot", items).Add("other", items));
+                var choice = policy.Choose(previous.Length > 0, true, frozen.Indexes.Values.Sum(q => q.Bytes));
+                if (choice == SnapshotReusePolicy.Choice.PeriodicProbe) probes.Add(step);
+                bool clone = SnapshotReusePolicy.UsesClone(choice);
+                await File.WriteAllBytesAsync(path, clone ? previous : []);
+                await using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
+                {
+                    using var blocks = clone ? new QueueSnapshotBlocks(stream) : null;
+                    await SlimDataSnapshotSerializer.WriteAsync(IAsyncBinaryWriter.Create(stream, new byte[65536]),
+                        frozen, CancellationToken.None, blocks);
+                    stream.SetLength(stream.Position);
+                    await stream.FlushAsync();
+                    var outcome = policy.Published(choice, clone, blocks?.ComparedBytes ?? 0, blocks?.ReusedBytes ?? 0);
+                    if (step == 42) Assert.Equal(SnapshotReusePolicy.Outcome.Resume, outcome);
+                    if (step == 41) Assert.Equal(SnapshotReusePolicy.Choice.Sequential, choice);
+                }
+                previous = await File.ReadAllBytesAsync(path);
+                Assert.Equal(await WriteAsync(frozen), previous);
+            }
+            Assert.Equal([10, 18, 26, 34, 42], probes);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static SlimDataStateSnapshot CreateSnapshot()
     {
         var queues = ImmutableDictionary<string, ImmutableArray<QueueElement>>.Empty

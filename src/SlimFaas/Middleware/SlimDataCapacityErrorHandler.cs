@@ -23,7 +23,7 @@ internal static class SlimDataCapacityErrorHandler
     internal static int? StatusCodeFor(Exception exception) => exception switch
     {
         BatchItemTooLargeException => StatusCodes.Status413PayloadTooLarge,
-        BatchQueueFullException or FileTransferCapacityExceededException => StatusCodes.Status429TooManyRequests,
+        AsyncAdmissionRejectedException or BatchQueueFullException or FileTransferCapacityExceededException => StatusCodes.Status429TooManyRequests,
         SlimDataUnavailableException => StatusCodes.Status503ServiceUnavailable,
         _ => null
     };

@@ -6,6 +6,31 @@ namespace SlimFaas.Tests.Database;
 public sealed class SlimDataBatchModeTests
 {
     [Fact]
+    public void Slow_pushes_remain_isolated_with_competing_pops_and_callbacks_until_a_burst()
+    {
+        long timestamp = 0;
+        var controller = new SlimDataBatchLoadController(10, () => timestamp, 1000);
+        for (int i = 0; i < 10; i++)
+        {
+            controller.RecordArrival(queuePush: true);
+            timestamp += 20;
+            Assert.False(controller.RecordArrival());
+            timestamp += 20;
+            Assert.False(controller.RecordArrival());
+            timestamp += 60;
+        }
+        Assert.Equal(SlimDataBatchLoadLevel.Medium, controller.GetSnapshot().Level);
+        Assert.True(controller.RecordArrival(queuePush: true));
+        timestamp += 99;
+        Assert.False(controller.RecordArrival(queuePush: true));
+        for (int i = 0; i < 100; i++)
+            Assert.False(controller.RecordArrival(queuePush: true));
+        timestamp += 101;
+        Assert.Equal(SlimDataBatchLoadLevel.High, controller.GetSnapshot().Level);
+        Assert.False(controller.RecordArrival(queuePush: true));
+    }
+
+    [Fact]
     public void Low_load_controller_keeps_ten_requests_per_second_on_fast_path()
     {
         long timestamp = 0;

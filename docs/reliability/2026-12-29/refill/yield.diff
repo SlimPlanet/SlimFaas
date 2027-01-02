@@ -1,0 +1,168 @@
+diff --git a/src/SlimFaas/Workers/SlimQueuesWorker.cs b/src/SlimFaas/Workers/SlimQueuesWorker.cs
+index 32b86109..bf808ed4 100644
+--- a/src/SlimFaas/Workers/SlimQueuesWorker.cs
++++ b/src/SlimFaas/Workers/SlimQueuesWorker.cs
+@@ -74,6 +74,7 @@ public class SlimQueuesWorker(
+     public const string SlimfaasTryNumber = "SlimFaas-Try-Number";
+     public const string SlimfaasLastTry = "Slimfaas-Last-Try";
+     private const int OffloadedBodyUnavailableStatusCode = 500;
++    private const int MaximumResponseGroupSize = 128;
+     private const int MaximumConcurrentOffloadPreparations = 32;
+     private const int MaximumOffloadCleanupBatchSize = 32;
+
+@@ -148,7 +149,7 @@ public class SlimQueuesWorker(
+                     bool observing = Volatile.Read(ref _observing) > 0;
+                     if (!_completedRequests.IsEmpty)
+                     {
+-                        await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests,
++                        await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, allowRefill: false,
+                             stoppingToken, shutdown.Token).ConfigureAwait(false);
+                         continue;
+                     }
+@@ -178,7 +179,8 @@ public class SlimQueuesWorker(
+             // These deliveries were already reserved through Raft. Preserve
+             // their completed responses before a role change clears tracking;
+             // a follower can forward the callback to the current leader.
+-            await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, stoppingToken, shutdown).ConfigureAwait(false);
++            await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, allowRefill: true,
++                stoppingToken, shutdown).ConfigureAwait(false);
+             stoppingToken.ThrowIfCancellationRequested();
+             if (!masterService.IsMaster)
+             {
+@@ -221,7 +223,8 @@ public class SlimQueuesWorker(
+                     // also have let completions arrive after the first drain.
+                     // Persist them before another dequeue can reserve these IDs;
+                     // otherwise a free slot can redispatch the same message.
+-                    await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, stoppingToken, shutdown).ConfigureAwait(false);
++                    await DrainCompletedRequestsAsync(processingRequests, awaiting202Requests, allowRefill: false,
++                        stoppingToken, shutdown).ConfigureAwait(false);
+                     continue;
+                 }
+
+@@ -688,7 +691,7 @@ public class SlimQueuesWorker(
+     private async Task DrainCompletedRequestsAsync(
+         Dictionary<string, Dictionary<string, TrackedHttpRequest>> processingRequests,
+         Dictionary<string, List<Awaiting202Request>> awaiting202Requests,
+-        CancellationToken stoppingToken, CancellationToken shutdown = default)
++        bool allowRefill, CancellationToken stoppingToken, CancellationToken shutdown)
+     {
+         // Bound this pass to the initial prefix so that released slots can refill.
+         // Completions arriving during persistence already signal the next cycle.
+@@ -723,7 +726,7 @@ public class SlimQueuesWorker(
+                     foreach (var next in _completedRequests)
+                     {
+                         var owner = next.Request;
+-                        if (pending.Count > remaining || pending.Count == 128 || owner.DispatchToken is null ||
++                        if (pending.Count > remaining || pending.Count == MaximumResponseGroupSize || owner.DispatchToken is null ||
+                             owner.FunctionName != request.FunctionName ||
+                             _supersedingReservations.GetValueOrDefault(owner.FunctionName)?.ContainsKey(owner.Id) == true ||
+                             next.Error is HttpPreparationException { Expired: true })
+@@ -749,6 +752,15 @@ public class SlimQueuesWorker(
+                                 terminalOffloads.Add(fileId);
+                         }
+                     }
++                    // Refill only confirmed slots. The remaining owners still count against
++                    // both limits, and need another pass even on an otherwise idle queue.
++                    if (allowRefill && pending.Count == MaximumResponseGroupSize && remaining > 0 &&
++                        request.Kind == DispatchKind.Ordinary && !stoppingToken.IsCancellationRequested &&
++                        masterService.IsMaster)
++                    {
++                        _queueSignal.Pulse();
++                        break;
++                    }
+                     continue;
+                 }
+                 if (request.Generation != generation)
+diff --git a/tests/SlimFaas.Tests/HttpAdmissionGatewayTests.cs b/tests/SlimFaas.Tests/HttpAdmissionGatewayTests.cs
+index c179dca8..9efd4ad9 100644
+--- a/tests/SlimFaas.Tests/HttpAdmissionGatewayTests.cs
++++ b/tests/SlimFaas.Tests/HttpAdmissionGatewayTests.cs
+@@ -2314,6 +2314,88 @@ public sealed class HttpAdmissionGatewayTests
+         }
+     }
+
++    [Theory]
++    [InlineData(false)]
++    [InlineData(true)]
++    public async Task Refill_after_a_confirmed_group_keeps_the_other_reservations_owned(bool failFirst)
++    {
++        var gateway = new Gateway(AdmissionMode.Default);
++        gateway.Function = gateway.Function with
++        {
++            NumberParallelRequest = 256, NumberParallelRequestPerPod = 256,
++            Pods = [Pod with { EndpointUrl = null }]
++        };
++        var original = await gateway.ReserveAsync(256, offloaded: false, timeout: 120);
++        var next = new ListLeftPushBatchCommand { Items = [] };
++        for (int i = 0; i < 128; i++) next.Items.Add(WorkItem($"next-{i}"));
++        await SlimDataInterpreter.DoListLeftPushBatchAsync(next, gateway.Data);
++        var queue = new SlimFaasQueue(gateway.Database.Object);
++        var counts = new List<int>();
++        gateway.Queue.Setup(q => q.GetDispatchStateAsync("worker")).ReturnsAsync(() =>
++            SlimDataService.BuildQueueDispatchState(gateway.Data.CapturePayload(), "Queue:worker", DateTime.UtcNow.Ticks));
++        gateway.Queue.Setup(q => q.DequeueAsync("worker", It.IsAny<int>(), It.IsAny<IList<string>?>()))
++            .Returns((string key, int count, IList<string>? ips) => queue.DequeueAsync(key, count, ips));
++        gateway.Database.Setup(db => db.ListRightPopAsync("Queue:worker", It.IsAny<string>(), It.IsAny<int>(),
++                It.IsAny<IList<string>?>()))
++            .ReturnsAsync((string key, string transaction, int count, IList<string>? ips) =>
++            {
++                counts.Add(count);
++                var result = new SlimDataBatchOperationResult();
++                SlimDataInterpreter.Pop(new()
++                {
++                    Key = key, TransactionId = transaction, NowTicks = DateTime.UtcNow.Ticks,
++                    Count = count, ReservedIps = ips!.ToArray()
++                }, gateway.Data, result);
++                return (IList<QueueData>?)result.QueueItems;
++            });
++        var commit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
++        int submitted = 0;
++        gateway.Database.Setup(d => d.ExecuteHttpAdmissionAsync(It.Is<HttpAdmissionMutation>(
++            m => m.Action == HttpAdmissionAction.WorkerResponse))).Returns(async (HttpAdmissionMutation command) =>
++        {
++            if (++submitted == 128) await commit.Task;
++            return gateway.Apply(command);
++        });
++        var sent = new Dictionary<string, string>(StringComparer.Ordinal);
++        using var client = RecordingClient(sent);
++        var signal = new SlimDataQueueSignal();
++        using var worker = gateway.Worker(signal, PodSender(client));
++        Dictionary<string, Dictionary<string, TrackedHttpRequest>> active = new() { ["worker"] = [] };
++        foreach (var item in original)
++        {
++            var owner = new TrackedHttpRequest(0, "worker", new CustomRequest(), item.Id, item.TryNumber, Pod.Ip,
++                item.Id, null, new CancellationTokenSource(), new HashSet<int>(), item.ProducerToken);
++            active["worker"].Add(item.Id, owner);
++            await worker.ObserveCompletionAsync(Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent)), owner);
++        }
++
++        Task Tick() => worker.DoOneCycleAsync([], active, [], CancellationToken.None);
++        var cycle = Tick();
++        Assert.Equal(128, submitted);
++        Assert.Empty(counts);
++        Assert.Equal(256, active["worker"].Count);
++        if (failFirst)
++        {
++            commit.SetException(new IOException("confirmation failed"));
++            await cycle.WaitAsync(TimeSpan.FromSeconds(3));
++            Assert.Empty(counts);
++            Assert.Equal(256, active["worker"].Count);
++            cycle = Tick();
++        }
++        else commit.SetResult();
++        await cycle.WaitAsync(TimeSpan.FromSeconds(3));
++        Assert.Equal([128], counts);
++        Assert.Equal(128, sent.Count);
++        Assert.Equal(256, active["worker"].Count);
++        Assert.All(original.Skip(128), item => Assert.True(active["worker"].ContainsKey(item.Id)));
++        Assert.Equal(256, gateway.Data.Queue("Queue:worker").Running(DateTime.UtcNow.Ticks, Pod.Ip));
++        await Tick();
++        await Tick();
++        Assert.Empty(active["worker"]);
++        Assert.Equal(0, gateway.Data.Queue("Queue:worker").Count);
++        Assert.Equal(128, sent.Count);
++    }
++
+     [Fact]
+     public async Task Queue_drain_yields_to_dispatch_when_more_responses_arrive_during_persistence()
+     {

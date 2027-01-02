@@ -13,7 +13,7 @@ internal static class AdmissionRunner
     private static readonly byte[] ChatTrailer = "data: [DONE]\n\n"u8.ToArray();
     private static readonly byte[] EventTrailer = "data: done\n\n"u8.ToArray();
     private sealed record Observation(int Id, string Route, int Status, double Latency, double? FirstByte, string? Error, string? QueueId,
-        int Node, double StartedMs, double? HeadersMs);
+        int Node, double StartedMs, double? HeadersMs, double? FirstEventMs, double? EventGapMs);
 
     // Keep each of the four mixed routes at 80/10/10 over the three gateways.
     internal static int NodeIndex(int index, int nodes, bool skewed) =>
@@ -30,8 +30,9 @@ internal static class AdmissionRunner
             "warm" => [hello],
             "sse" => [events],
             "chat" => [chat],
+            "streaming" => [hello, events, chat],
             "mixed" when !direct => [hello, events, chat, $"async-function/{function}/compute"],
-            _ => throw new ArgumentException("Expected warm, sse, chat or mixed. Mixed requires gateways.")
+            _ => throw new ArgumentException("Expected warm, sse, chat, streaming or mixed. Mixed requires gateways.")
         };
     }
 
@@ -77,11 +78,13 @@ internal static class AdmissionRunner
                     var remaining = TimeSpan.FromSeconds((double)index / rate) - Stopwatch.GetElapsedTime(origin);
                     if (remaining > TimeSpan.Zero) await Task.Delay(remaining, token);
                 }
-                int node = direct is null ? NodeIndex(index, nodes.Count, skewed) : 0;
+                int node = direct is null ? NodeIndex(scenario == "streaming" ? index / 3 : index, nodes.Count, skewed) : 0;
                 double? headers = null;
                 string route = routes[index % routes.Length];
                 long start = Stopwatch.GetTimestamp();
                 double? first = null;
+                double? firstEvent = null;
+                double? eventGap = null;
                 string? error = null;
                 string? queueId = null;
                 int status = 0;
@@ -108,7 +111,11 @@ internal static class AdmissionRunner
                     byte[] buffer = new byte[4096];
                     int read = await body.ReadAsync(buffer, token);
                     if (read > 0) first = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                    if (chat || route.Contains("tour/events", StringComparison.Ordinal))
+                    if (scenario == "streaming")
+                    {
+                        (firstEvent, eventGap) = await CheckResponseAsync(body, buffer, read, chat, route == routes[0], start, token);
+                    }
+                    else if (chat || route.Contains("tour/events", StringComparison.Ordinal))
                         await ValidateStreamAsync(body, buffer, read, chat, token);
                     else
                         await body.CopyToAsync(Stream.Null, token);
@@ -116,7 +123,7 @@ internal static class AdmissionRunner
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested) { error = ex.Message; }
                 samples.Enqueue(new(index, route, status, Stopwatch.GetElapsedTime(start).TotalMilliseconds, first, error, queueId,
-                    node, Stopwatch.GetElapsedTime(origin, start).TotalMilliseconds, headers));
+                    node, Stopwatch.GetElapsedTime(origin, start).TotalMilliseconds, headers, firstEvent, eventGap));
             });
 
         if (warmup > 0)
@@ -184,6 +191,34 @@ internal static class AdmissionRunner
             File.Move(temporary, destination, overwrite: false);
         }
         finally { File.Delete(temporary); }
+    }
+
+    // Exact byte contracts of the demo workload. Historical admission runs keep their original validator.
+    private static readonly byte[] Hello = "Hello admission!"u8.ToArray();
+    private static readonly byte[] Events = "event: ready\ndata: hello\n\ndata: done\n\n"u8.ToArray();
+    private static readonly byte[] Chat = System.Text.Encoding.UTF8.GetBytes("data: {\"id\":\"chatcmpl-demo\",\"object\":\"chat.completion.chunk\"," +
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: [DONE]\n\n");
+
+    internal static async Task<(double? First, double? Gap)> CheckResponseAsync(Stream body, byte[] buffer,
+        int read, bool chat, bool hello, long start, CancellationToken token)
+    {
+        byte[] expected = hello ? Hello : chat ? Chat : Events;
+        int prefix = expected.Length - (chat ? ChatTrailer.Length : EventTrailer.Length);
+        double? first = null;
+        double? gap = null;
+        int offset = 0;
+        while (read > 0)
+        {
+            double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            if (read > expected.Length - offset || !expected.AsSpan(offset, read).SequenceEqual(buffer.AsSpan(0, read)))
+                throw new InvalidDataException("Out-of-order or invalid demo response.");
+            offset += read;
+            if (!hello && offset >= prefix) first ??= elapsed;
+            if (offset == expected.Length) gap = elapsed - first;
+            read = await body.ReadAsync(buffer, token);
+        }
+        if (offset != expected.Length) throw new InvalidDataException("Incomplete demo response.");
+        return (first, gap);
     }
 
     internal static async Task ValidateStreamAsync(Stream body, byte[] buffer, int read, bool chat, CancellationToken token)

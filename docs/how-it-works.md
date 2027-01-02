@@ -369,6 +369,15 @@ sequenceDiagram
 
 Committed mutations signal workers immediately; periodic polling remains a recovery fallback. Dispatch uses a lightweight queue snapshot of counts, running IDs and reservations rather than copying every payload. Completion mailboxes group durable callbacks, release response resources promptly and perform offloaded-body cleanup separately. Results completed after leadership loss are discarded locally so the current leader controls callback and retry decisions.
 
+For an ordinary HTTP queue, the worker takes the smaller of the available
+message count and the free slots. When this count exceeds one, the worker
+can ask for up to twice that count, capped at the free slots. This lets
+SlimData include ready messages committed while the dequeue was waiting.
+The proxy reads the current pods once for that batch and updates per-target
+counts after each choice. Only messages selected at apply time acquire
+reservations. Strict and metric-filtered dispatch retain their existing
+admission checks and batch sizes.
+
 An expired Raft reservation does not release a request that the current HTTP
 worker still owns. If its snapshot no longer lists such a request as running,
 the worker drains completed responses again and defers another dequeue for that
@@ -674,6 +683,14 @@ and [repeat](reliability/2026-11-18/benchmark-repetition.md#comparisons).
 Keep the geometry used at creation when reopening an existing WAL. Preserve
 the marker in backups and use a reader that supports it.
 
+The recorded size must be a power of two of at least 4,096 bytes. DotNext
+uses a bit mask and a shift to locate bytes in a chunk. A 24 KiB marker
+can therefore give inconsistent reads across replicas even when a single
+entry replays successfully. SlimData rejects an incompatible marker before
+opening the WAL. Preserve the affected volume and recover from a verified
+backup with its original valid geometry. Editing or deleting the marker
+can change the addresses used to read existing entries.
+
 Windows strategy controls show faster large publications with explicit
 `PrivateMemory`, but later recovery checks still failed. A trial Windows default
 change was therefore withdrawn; see the
@@ -712,6 +729,29 @@ also terminate a memory-mapped writer immediately; the restart must still use
 the retained WAL and snapshots.
 
 The current byte window and the cause of the latest snapshot request are exposed as `slimdata_wal_bytes_since_snapshot` and `slimdata_snapshot_last_trigger{cause="bytes|entries|incompatible"}`.
+
+### Optional incremental snapshot writes
+
+`SlimData__IncrementalSnapshots=true` enables an experimental writer.
+The default is false. Both modes use the same triggers and the same
+standalone file format. At a trigger, Apply captures the immutable state
+root with its Raft index and term. In experimental mode the next commands
+can apply while that root is serialized. A second trigger waits for the
+previous writer. One old root can retain removed messages until completion.
+Allow space for the WAL and concurrent snapshot generations.
+
+The writer batches untouched queue entries in 64 KiB buffers. Where the
+filesystem supports it, it clones the last published file into a private
+temporary file using macOS `clonefile` or Linux x64/arm64 `FICLONE`. It
+skips writing a block only after comparing its bytes at the exact output
+offset. A shorter snapshot truncates the previous tail. Without cloning it
+writes the complete file. Removing the FIFO head or resizing earlier data
+can shift every offset and eliminate reuse. This still walks the queue.
+
+The temporary file is flushed to disk before atomic rename. On Linux and
+macOS the containing directory is synchronized before exposing the new
+snapshot to Raft. A receiver can install a single complete snapshot without
+the writer's preceding files. Turning the option off requires no conversion.
 
 ### Snapshot layout and reserved pod IPs
 

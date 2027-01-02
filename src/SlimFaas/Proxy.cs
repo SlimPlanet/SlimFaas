@@ -138,22 +138,29 @@ namespace SlimFaas
             return FindReadyPod(deploymentInformation, target)?.EndpointUrl;
         }
 
-        public IList<string> ReserveNextIPs(int maxPerPod, int count, IReadOnlyCollection<string> alreadyUsedIps)
-        {
-            var reserved = new List<string>(Math.Max(0, count));
-            // Copie mutable que l'on enrichit au fur et à mesure pour simuler la réservation.
-            var working = new List<string>(alreadyUsedIps);
+        public IList<string> ReserveNextIPs(int maxPerPod, int count, IReadOnlyCollection<string> alreadyUsedIps) =>
+            ReserveNextIPs(maxPerPod, count, alreadyUsedIps, null);
 
+        internal IList<string> ReserveNextIPs(int maxPerPod, int count,
+            IReadOnlyCollection<string> alreadyUsedIps, string? lastReserved)
+        {
+            if (count <= 0 || GetDeployment() is not { } deployment)
+                return [];
+
+            // This is a proposal. Only the worker sees which targets the replicated pop actually used.
+            var readyTargets = ReadyTargets(deployment);
+            if (readyTargets.Count == 0) return [];
+            var activeByTarget = CountActiveTargets(alreadyUsedIps);
+            var reserved = new List<string>(count);
+            int start = lastReserved is null ? 0 : readyTargets.IndexOf(lastReserved) + 1;
             for (var i = 0; i < count; i++)
             {
-                var ip = GetNextIP(maxPerPod, working);
-                if (string.IsNullOrWhiteSpace(ip))
-                {
-                    break;
-                }
-
-                reserved.Add(ip);
-                working.Add(ip);
+                int index = LeastLoaded(readyTargets, maxPerPod, activeByTarget, start);
+                if (index < 0) break;
+                string target = readyTargets[index];
+                reserved.Add(target);
+                activeByTarget[target] = activeByTarget.GetValueOrDefault(target) + 1;
+                start = index + 1;
             }
 
             return reserved;
@@ -287,41 +294,32 @@ namespace SlimFaas
                 return "";
             }
 
-            var readyTargets = new List<string>(deploymentInformation.Pods.Count);
-            foreach (PodInformation pod in deploymentInformation.Pods)
-            {
-                if (pod.Ready == true)
-                {
-                    readyTargets.Add(RoutingTarget(pod));
-                }
-            }
-
-            if (readyTargets.Count == 0)
-            {
-                return "";
-            }
-
-            // Comptage des requêtes actives par pod, dérivé directement de l'état fourni
-            // (ex: IPs réservées par les éléments "Running" en DB).
-            var activeByTarget = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            if (alreadyUsedIps != null)
-            {
-                foreach (var target in alreadyUsedIps)
-                {
-                    if (string.IsNullOrWhiteSpace(target))
-                    {
-                        continue;
-                    }
-                    activeByTarget[target] =
-                        activeByTarget.TryGetValue(target, out var count) ? count + 1 : 1;
-                }
-            }
-
             return SelectBestTarget(
                 deploymentInformation.Deployment,
-                readyTargets,
+                ReadyTargets(deploymentInformation),
                 maxPerPod,
-                activeByTarget);
+                CountActiveTargets(alreadyUsedIps));
+        }
+
+        private static List<string> ReadyTargets(DeploymentInformation deployment)
+        {
+            var targets = new List<string>(deployment.Pods.Count);
+            foreach (PodInformation pod in deployment.Pods)
+                if (pod.Ready == true)
+                    targets.Add(RoutingTarget(pod));
+            return targets;
+        }
+
+        private static Dictionary<string, int> CountActiveTargets(IReadOnlyCollection<string>? alreadyUsedIps)
+        {
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (alreadyUsedIps is null)
+                return counts;
+
+            foreach (string target in alreadyUsedIps)
+                if (!string.IsNullOrWhiteSpace(target))
+                    counts[target] = counts.GetValueOrDefault(target) + 1;
+            return counts;
         }
 
         private static string SelectBestTarget(
@@ -335,39 +333,26 @@ namespace SlimFaas
                 return "";
             }
 
-            int startIndex = AdvanceRoundRobin(deployment, readyTargets);
+            int index = LeastLoaded(readyTargets, maxPerPod, activeByTarget,
+                AdvanceRoundRobin(deployment, readyTargets));
+            return index < 0 ? "" : readyTargets[index];
+        }
 
-            // Stratégie "least-connections" : parmi les pods non saturés, choisir
-            // celui qui a le moins de requêtes actives. En cas d'égalité,
-            // le premier rencontré dans l'ordre round-robin gagne.
-            string? bestIp = null;
-            double bestScore = double.MaxValue;
-            for (int i = 0; i < readyTargets.Count; i++)
+        private static int LeastLoaded(List<string> targets, int maxPerPod,
+            IReadOnlyDictionary<string, int> activeByTarget, int start)
+        {
+            int best = -1;
+            int minimum = maxPerPod;
+            for (int i = 0; i < targets.Count; i++)
             {
-                int index = (startIndex + i) % readyTargets.Count;
-                string candidateIp = readyTargets[index];
-                int active = activeByTarget.TryGetValue(candidateIp, out var count) ? count : 0;
-
-                if (active >= maxPerPod)
-                {
-                    continue;
-                }
-
-                double score = active;
-                if (score < bestScore)
-                {
-                    bestIp = candidateIp;
-                    bestScore = score;
-                }
+                int index = (start + i) % targets.Count;
+                int active = activeByTarget.GetValueOrDefault(targets[index]);
+                if (active >= minimum || string.IsNullOrWhiteSpace(targets[index])) continue;
+                best = index;
+                minimum = active;
+                if (minimum == 0) break;
             }
-
-            if (bestIp != null)
-            {
-                return bestIp;
-            }
-
-            // Tous les pods sont saturés
-            return "";
+            return best;
         }
 
         private static int AdvanceRoundRobin(string deployment, List<string> readyTargets)

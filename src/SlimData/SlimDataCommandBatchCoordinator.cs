@@ -101,6 +101,9 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
         {
             while (await _channel.Reader.WaitToReadAsync(_shutdown.Token).ConfigureAwait(false))
             {
+                // Keep the head in the channel until the cancellable wait completes.
+                // Shutdown can then fail every pending producer, including this one.
+                await Task.Delay(CoalesceWindow, _shutdown.Token).ConfigureAwait(false);
                 if (!_channel.Reader.TryRead(out var first))
                     continue;
 
@@ -110,7 +113,6 @@ public sealed class SlimDataCommandBatchCoordinator : IAsyncDisposable
                 };
                 var payloadBytes = first.RequestBytes;
 
-                await Task.Delay(CoalesceWindow, _shutdown.Token).ConfigureAwait(false);
                 while (batch.Count < SlimDataCommandBatchValidator.MaxRequestsPerRaftBatch &&
                        _channel.Reader.TryPeek(out var next) &&
                        payloadBytes + next.RequestBytes <= MaxAggregateRequestBytes &&

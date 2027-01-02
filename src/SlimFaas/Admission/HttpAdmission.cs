@@ -80,14 +80,16 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
     internal string Address(PodInformation pod) => pod.EndpointUrl ??
         SendClient.BuildPodTargetUrl(options.Value.BaseFunctionUrl, "", pod.Ip, pod.Ports!);
 
-    internal async Task<DispatchLease> EnterAsync(DeploymentInformation initial, CancellationToken token)
+    internal async Task<DispatchLease> EnterAsync(DeploymentInformation initial, CancellationToken token,
+        long? localReselectionStarted = null)
     {
         string name = initial.Deployment;
         var sync = initial.Admission!.Sync;
         var timeout = TimeSpan.FromSeconds(sync.MaxWaitSeconds ?? initial.Configuration.DefaultSync.HttpTimeout);
         var load = state.Load(name);
-        long started = state.Clock.GetTimestamp();
-        LinkedListNode<long>? waiter = null;
+        long started = localReselectionStarted ?? state.Clock.GetTimestamp();
+        long waitingSince = localReselectionStarted is null ? started : state.Clock.GetTimestamp();
+        LinkedListNode<FunctionLoad.Waiter>? waiter = null;
         try
         {
             while (true)
@@ -97,7 +99,10 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 var remaining = timeout - state.Clock.GetElapsedTime(started);
                 if (remaining <= TimeSpan.Zero) return Reject(503);
                 var f = replicas.Deployments.FindFunction(name);
-                if (f?.Admission is null) return Reject(503);
+                if (f?.Admission is null ||
+                    localReselectionStarted.HasValue && f.Admission.Sync.Mode != AdmissionMode.Local) return Reject(503);
+                bool local = f.Admission.Sync.Mode == AdmissionMode.Local;
+                Task? slot = local && waiter is not null ? load.ObserveLocalSlot(waiter.Value) : null;
                 if (f.EndpointReady)
                 {
                     if (f.Admission.Sync.Mode == AdmissionMode.Default && f.Pods.Any(p => p.Ready == true))
@@ -116,7 +121,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                             {
                                 load.StopWaiting(waiter, confirmed: true);
                                 waiter = null;
-                                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
+                                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(waitingSince).TotalMilliseconds);
                             }
                             return lease;
                         }
@@ -125,9 +130,16 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 if (state.Clock.GetElapsedTime(started) >= timeout) return Reject(503);
                 waiter ??= load.TryWait(sync.MaxPendingPerGateway);
                 if (waiter is null) return Reject(429);
+                if (local && slot is null) continue;
                 var left = timeout - state.Clock.GetElapsedTime(started);
                 if (left <= TimeSpan.Zero) return Reject(503);
-                await state.Changed.WaitForChangeAsync(version, TimeSpan.FromMilliseconds(Math.Min(100, left.TotalMilliseconds)), token);
+                var interval = TimeSpan.FromMilliseconds(Math.Min(100, left.TotalMilliseconds));
+                if (slot is null) await state.Changed.WaitForChangeAsync(version, interval, token);
+                else
+                {
+                    try { await slot.WaitAsync(interval, state.Clock, token); }
+                    catch (TimeoutException) { /* Recheck deployment changes and the original deadline. */ }
+                }
             }
         }
         finally
@@ -135,7 +147,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             if (waiter is not null)
             {
                 load.StopWaiting(waiter);
-                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(started).TotalMilliseconds);
+                AdmissionTelemetry.Wait.Record(state.Clock.GetElapsedTime(waitingSince).TotalMilliseconds);
             }
         }
     }
@@ -158,7 +170,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         int available = int.MaxValue;
         var eligible = strict ? Candidates(payload, name, budget!, state.Clock.GetUtcNow().Ticks, false, out available) : null;
         if (eligible is { Count: 0 }) return null;
-        var pod = load.TryStart(f, state, eligible is null ? null :
+        var pod = load.TryStart(f, state, out var dispatches, eligible is null ? null :
             p => eligible.Contains((AdmissionState.Identity(p), Proxy.RoutingTarget(p))), waiting, available);
         if (pod is null) return null;
         string uid = AdmissionState.Identity(pod);
@@ -201,7 +213,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
             var lease = new DispatchLease(address, uid, claim)
             {
                 RoutingTarget = Proxy.RoutingTarget(pod),
-                Dispatches = load.DispatchesFor(uid, state.Clock),
+                Dispatches = dispatches,
                 Deadline = new(state.Clock, timeout.Ticks, started)
                 {
                     IsCurrent = () => CurrentSyncTarget(name, uid, address, claim, out _)
@@ -218,7 +230,8 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         }
         finally
         {
-            if (!acquired) load.Finish(uid, waiting);
+            // An invalid target cannot satisfy another waiter until the next sample.
+            if (!acquired) load.Finish(uid, waiting, notify: false);
         }
     }
 
@@ -256,8 +269,11 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
         lease.DefaultLoad?.Finish(string.Empty);
         if (lease.Uid is null) return;
         state.Load(name).Finish(lease.Uid);
-        state.Changed.Pulse();
-        if (lease.Reservation is not null) await ReleaseAsync(lease.Reservation, uncertain);
+        if (lease.Reservation is not null)
+        {
+            state.Changed.Pulse();
+            await ReleaseAsync(lease.Reservation, uncertain);
+        }
     }
 
     private async Task ReleaseAsync(HttpAdmissionMutation claim, bool uncertain)
@@ -390,7 +406,7 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
 
     internal async Task<IList<QueueData>> DequeueAsync(DeploymentInformation f, ISlimFaasQueue queue,
         IReadOnlyList<QueueRunningReservation> running, int count, Leadership? leadership = null,
-        CancellationToken stoppingToken = default)
+        string? lastReserved = null, CancellationToken stoppingToken = default)
     {
         var original = leadership ?? CaptureLeadership();
         if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
@@ -420,38 +436,53 @@ public sealed class HttpAdmission(AdmissionState state, IReplicasService replica
                 counts[key] = occupancy.OnPod(AdmissionState.Identity(candidate), key, counts.GetValueOrDefault(key));
             }
         }
-        foreach (var pod in f.Pods.Where(AdmissionState.Ready)
-                     .OrderBy(p => counts.GetValueOrDefault(Proxy.RoutingTarget(p))))
+        // A single eligible pod receives the proposal. Break ties after the last committed target.
+        int start = 0;
+        if (lastReserved is not null)
+            for (int i = 0; i < f.Pods.Count; i++)
+                if (Proxy.RoutingTarget(f.Pods[i]) == lastReserved) { start = i + 1; break; }
+        PodInformation? selected = null;
+        PodSample? sample = null;
+        int minimum = int.MaxValue, limit = 0;
+        for (int i = 0; i < f.Pods.Count; i++)
         {
-            string target = Proxy.RoutingTarget(pod);
-            int limit = state.Limit(f, pod, true, out var sample);
-            int available = Math.Min(Math.Min(count, 1024), limit - counts.GetValueOrDefault(target));
-            if (available <= 0) continue;
-            if (sample is not null && sample.Term != original.Term) continue;
-            if (!IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
-            if (!strict && !f.Admission.Async.UseMetrics)
-                return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
-            if (strict && !eligible!.Contains((AdmissionState.Identity(pod), target))) continue;
-            var request = strict
-                ? Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available }
-                : new HttpAdmissionMutation
-                {
-                    Action = HttpAdmissionAction.DequeueFiltered, Function = f.Deployment,
-                    Id = Guid.NewGuid().ToString("N"), Term = original.Term, Count = available,
-                    Maximum = f.NumberParallelRequest,
-                    Pods = [new(target, AdmissionState.Identity(pod), limit, false, true)],
-                    ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
-                };
-            if (request.Term != original.Term || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
-            var result = await db.ExecuteHttpAdmissionAsync(request);
-            // The snapshot used to rank all targets is now stale. One proposal
-            // per pass bounds global refusals independently of the pod count.
-            if (!result.Applied || result.QueueItems is null) return [];
-            foreach (var item in result.QueueItems)
-                item.ProducerToken = StreamPublication.Token(f.Deployment, item.Id, item.TryNumber, request.Id);
-            return result.QueueItems;
+            var candidate = f.Pods[(start + i) % f.Pods.Count];
+            if (!AdmissionState.Ready(candidate)) continue;
+            string key = Proxy.RoutingTarget(candidate);
+            int used = counts.GetValueOrDefault(key);
+            if (used >= minimum || strict && !eligible!.Contains((AdmissionState.Identity(candidate), key))) continue;
+            int capacity = state.Limit(f, candidate, true, out var current);
+            if (capacity <= used || current is not null && current.Term != original.Term) continue;
+            selected = candidate;
+            minimum = used;
+            limit = capacity;
+            sample = current;
+            if (minimum == 0) break;
         }
-        return [];
+        if (selected is not { } pod || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
+        string target = Proxy.RoutingTarget(pod);
+        int available = Math.Min(Math.Min(count, 1024), limit - minimum);
+        if (available <= 0) return [];
+        if (!strict && !filtered)
+            return await queue.DequeueAsync(f.Deployment, available, Enumerable.Repeat(target, available).ToArray()) ?? [];
+        var request = strict
+            ? Request(f, pod, budget!, sample, HttpAdmissionAction.Dequeue) with { Count = available }
+            : new HttpAdmissionMutation
+            {
+                Action = HttpAdmissionAction.DequeueFiltered, Function = f.Deployment,
+                Id = Guid.NewGuid().ToString("N"), Term = original.Term, Count = available,
+                Maximum = f.NumberParallelRequest,
+                Pods = [new(target, AdmissionState.Identity(pod), limit, false, true)],
+                ValidUntilTicks = sample is null ? long.MaxValue : DateTimeOffset.FromUnixTimeMilliseconds(sample.ExpiresMs).Ticks
+            };
+        if (request.Term != original.Term || !IsLeader(original) || stoppingToken.IsCancellationRequested) return [];
+        var result = await db.ExecuteHttpAdmissionAsync(request);
+        // The snapshot used to rank all targets is now stale. One proposal
+        // per pass bounds global refusals independently of the pod count.
+        if (!result.Applied || result.QueueItems is null) return [];
+        foreach (var item in result.QueueItems)
+            item.ProducerToken = StreamPublication.Token(f.Deployment, item.Id, item.TryNumber, request.Id);
+        return result.QueueItems;
     }
 
     internal QueueDispatchDeadline Deadline(QueueData item, DeploymentInformation function, string target, string? address,

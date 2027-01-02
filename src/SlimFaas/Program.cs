@@ -315,6 +315,21 @@ serviceCollectionSlimFaas.AddHttpClient();
 serviceCollectionSlimFaas.AddSingleton<ISlimFaasQueue, SlimFaasQueue>();
 serviceCollectionSlimFaas.AddSingleton<IFileAdmissionService, FileAdmissionService>();
 serviceCollectionSlimFaas.AddHostedService<FileAdmissionReconciler>();
+if (slimFaasOptions.AsyncAdmission.Enabled)
+{
+    serviceCollectionSlimFaas.AddSingleton(sp =>
+    {
+        var state = sp.GetRequiredService<SlimPersistentState>().SlimDataState;
+        return new AsyncAdmissionGate(sp.GetRequiredService<IOptions<SlimFaasOptions>>().Value.AsyncAdmission, function =>
+        {
+            var queue = state.Queue("Queue:" + function);
+            return (queue.Count, queue.Bytes);
+        }, TimeProvider.System);
+    });
+    serviceCollectionSlimFaas.AddHostedService<AsyncAdmissionMonitor>();
+    if (slimFaasOptions.AsyncAdmission.FilesEnabled)
+        serviceCollectionSlimFaas.AddHostedService<AsyncAdmissionStorage>();
+}
 serviceCollectionSlimFaas.AddSingleton<DeadLetterService>();
 serviceCollectionSlimFaas.AddSingleton<IStreamService, StreamService>();
 serviceCollectionSlimFaas.AddSingleton(sp => serviceProviderStarter.GetRequiredService<StreamDemandStore>());
@@ -771,6 +786,9 @@ app.Use(async (context, next) =>
         return;
     }
 
+    if (slimFaasOptions.AsyncAdmission.Enabled && context.Request.Path == "/metrics")
+        context.RequestServices.GetRequiredService<AsyncAdmissionGate>().PublishAge();
+
     if (context.Request.Path == "/health")
     {
         await context.Response.WriteAsync("OK");
@@ -781,7 +799,8 @@ app.Use(async (context, next) =>
         var persistentState = context.RequestServices.GetService<SlimPersistentState>();
         var protocolCompatibility = context.RequestServices.GetService<ISlimDataProtocolCompatibility>();
         // 200 si le nœud a terminé son warmup/rattrapage et utilise le protocole du leader.
-        var isReady = SlimDataReadiness.IsReady(cluster, persistentState, protocolCompatibility);
+        var isReady = SlimDataReadiness.IsReady(cluster, persistentState, protocolCompatibility) &&
+            (!slimFaasOptions.AsyncAdmission.Enabled || context.RequestServices.GetRequiredService<AsyncAdmissionGate>().Started);
         if (isReady)
         {
             context.Response.StatusCode = StatusCodes.Status200OK;

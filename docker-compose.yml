@@ -99,6 +99,13 @@ services:
       SlimFaas__H2cPorts__0: "30031"
       # Set true to expose only keys, expiry and file sizes in the dashboard.
       SlimFaas__ExposeDataMetadata: "false"
+      # Optional async admission experiment. Size for your storage and traffic.
+      # See docs/async-functions.md before enabling. All budgets default to zero.
+      # SlimFaas__AsyncAdmission__MaxQueueMessages: "160"
+      # SlimFaas__AsyncAdmission__MaxQueueBytes: "786432"
+      # SlimFaas__AsyncAdmission__MaxFileBytes: "33554432"
+      # SlimFaas__AsyncAdmission__MinFreeDiskBytes: "21474836480"
+      # SlimFaas__AsyncAdmission__ResumePercent: "75"
       SlimFaas__ExposeLogs: "true"
       Data__DefaultVisibility: Public
       SlimFaas__DeadLetterQueue__EnableFront: "true"

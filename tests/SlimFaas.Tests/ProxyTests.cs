@@ -337,6 +337,25 @@ namespace SlimFaas.Tests
         }
 
         [Fact]
+        public void ReserveNextIPs_uses_one_snapshot_per_batch_and_refreshes_for_the_next_batch()
+        {
+            var service = new Moq.Mock<IReplicasService>();
+            const string name = "burst";
+            DeploymentsInformations Snapshot(string target) => new(
+                [new DeploymentInformation(name, "default",
+                    [new PodInformation("pod", true, true, target, name)], new SlimFaasConfiguration(), 1)],
+                new SlimFaasDeploymentInformation(1, []), []);
+            service.SetupSequence(value => value.Deployments)
+                .Returns(Snapshot("10.0.0.1"))
+                .Returns(Snapshot("10.0.0.2"))
+                .Returns(Snapshot("10.0.0.2"));
+            var proxy = new Proxy(service.Object, name);
+            Assert.Equal(["10.0.0.1", "10.0.0.1"], proxy.ReserveNextIPs(2, 2, NoUsage));
+            Assert.Equal(["10.0.0.2"], proxy.ReserveNextIPs(2, 2, ["10.0.0.2"]));
+            service.VerifyGet(value => value.Deployments, Moq.Times.Exactly(2));
+        }
+
+        [Fact]
         public void ReserveNextIPs_AppendsToAlreadyUsedAndRespectsMaxPerPod()
         {
             // Arrange

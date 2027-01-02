@@ -204,6 +204,53 @@ public sealed class AdmissionTests
     }
 
     [Fact]
+    public void Local_completion_wakes_one_waiter_and_cancellation_passes_the_signal_to_the_next()
+    {
+        var clock = new Clock();
+        var state = new AdmissionState(clock);
+        var function = Function(AdmissionMode.Local);
+        var sample = new PodSample("worker", "A", 1, 1, clock.Now, 250, 1, true, false,
+            function.Admission!.Shared.Version);
+        Assert.True(state.Publish(sample));
+        var load = state.Load("worker");
+        Assert.NotNull(load.TryStart(function, state));
+        var first = load.TryWait(2)!;
+        var second = load.TryWait(2)!;
+        var head = load.ObserveLocalSlot(first.Value);
+        var next = load.ObserveLocalSlot(second.Value);
+
+        load.Finish("A");
+        Assert.True(head.IsCompletedSuccessfully);
+        Assert.False(next.IsCompleted);
+        load.StopWaiting(first);
+        Assert.True(next.IsCompletedSuccessfully);
+        load.StopWaiting(second);
+        Assert.Equal(0, load.Snapshot().Total);
+    }
+
+    [Fact]
+    public void Only_a_new_sample_for_the_waiting_function_wakes_all_its_local_waiters()
+    {
+        var state = new AdmissionState();
+        var load = state.Load("worker");
+        var sample = new PodSample("worker", "A", 1, 1, state.Now, 250, 1, true, false);
+        Assert.True(state.Publish(sample));
+        var first = load.TryWait(2)!;
+        var second = load.TryWait(2)!;
+        var head = load.ObserveLocalSlot(first.Value);
+        var next = load.ObserveLocalSlot(second.Value);
+        Assert.False(state.Publish(sample));
+        Assert.True(state.Publish(sample with { Function = "other" }));
+        Assert.False(head.IsCompleted);
+        Assert.False(next.IsCompleted);
+        Assert.True(state.Publish(sample with { Sequence = 2, Capacity = 2 }));
+        Assert.True(head.IsCompletedSuccessfully);
+        Assert.True(next.IsCompletedSuccessfully);
+        load.StopWaiting(first);
+        load.StopWaiting(second);
+    }
+
+    [Fact]
     public void Single_pod_counters_are_atomic_and_queues_are_not_summed_across_peers()
     {
         var clock = new Clock();
@@ -598,9 +645,9 @@ public sealed class AdmissionTests
         Assert.Equal(0, leader.Demand(tail).Total);
     }
 
-    private static Dictionary<string, LinkedListNode<long>> AddWaiters(AdmissionState state, int count)
+    private static Dictionary<string, LinkedListNode<FunctionLoad.Waiter>> AddWaiters(AdmissionState state, int count)
     {
-        var waiters = new Dictionary<string, LinkedListNode<long>>(StringComparer.Ordinal);
+        var waiters = new Dictionary<string, LinkedListNode<FunctionLoad.Waiter>>(StringComparer.Ordinal);
         for (int i = 0; i < count; i++)
         {
             string name = $"f-{i}";

@@ -1,0 +1,27 @@
+campaign,files,manifest_sha256,host_sha256,arguments
+p0,540,dbc05b2c84e915e6370c3dc28803dd92f57d145a0924a03fa0f5cfe24895acc2,236053734804fc714d671ed7600f99c4dcef2b5afcba205d7920331c931cc52f,--duration 60 --warmup 5 --repetitions 1 --payload-bytes 4096 --concurrency 16 --async-paced-messages 600
+fair-iso,718,9a754af76c5b43c1d12f07609d37ccc9ee83f34ac7438793a90041c286d0d784,f0ac80c61694ce091de1102c33cad700a8523127c696b83e47798b4dab1c8fb9,--duration 3 --warmup 1 --repetitions 1 --payload-bytes 4096 --concurrency 16
+batch-iso,670,34a77ced2006c4befe342ae9c711ef63aa3be55b9d219e19f761605a3464dfc9,0911a8aa273d93d2d03ef98b979bb69f15fbca830f2458f9c8b2e44c2d2f2917,--duration 3 --warmup 1 --repetitions 1 --payload-bytes 4096 --concurrency 16
+coord-iso,761,5c77efa281e5140aa801d3753c36123023b44a8d142a69598b8e33ea1fd2c9fc,3e34c6a2647a765ad341eab29774ca26e03c417f7af64f6c09adce8090fa5518,--duration 3 --warmup 1 --repetitions 1 --payload-bytes 4096 --concurrency 16
+pace-iso,6591,38ef5a12fd5bd2bfeca0f3f2992885cfddef13ccc9e5ca89d99c7d03f7864338,2ea9a37385df65422975d4f5e21c7ed766356fe8e1787eb03e9b4db84db689ee,--duration 3 --warmup 1 --repetitions 1 --payload-bytes 4096 --concurrency 16 --async-paced-messages 300
+push-iso,677,7547807d2bc1bce2a2892dca5620a3c086a84e826d48f0959a833822cb3c1dc8,cdd3c0144d47faf30fc6fad0bc4081345e8a6c5bda4685125a9ea7ae23f85099,--duration 3 --warmup 1 --repetitions 1 --payload-bytes 4096 --concurrency 16
+extended-ref,279,cf884091123b20d04e4331bef51e7e03992d8e093709a972a2855638f1a87655,90f802622e0133b8b79bdccb958506954d4327281ed0382e7427227f88fcf415,--duration 60 --warmup 5 --repetitions 1 --payload-bytes 4096 --concurrency 16 --async-paced-messages 600
+extended-fast,563,c62de127636362aa6c85536b6d79d380466c626f30f1c5ea723fea5e06c28e3b,2213e3c5c92a3046b5a3e3b3631d7a6d0d4cd8bbfec776da65ff5d6ef0292495,--duration 60 --warmup 5 --repetitions 1 --payload-bytes 4096 --concurrency 16 --async-paced-messages 600
+short-fast,494,e94139d26d127aae2a76629e4ebcac1e1f2acec95db7dd8ade37a0f77ff19894,37b357b0b702e35a51a8c13a382b38d8efd0817910d437b9947c79926da6e890,"--duration 3 --warmup 1 --repetitions 3 --payload-bytes 4096,2097152 --concurrency 16"
+short-stable,488,9910bd30bee58107b98c2980d9da360c77a8d251e03a53e4ff1d3ecfc7f083d1,8f7e98646e41853533aac86b4cf74068f501a698ebc1790cc85bccb432cf777c,"--duration 3 --warmup 1 --repetitions 3 --payload-bytes 4096,2097152 --concurrency 16"
+wide,683,0593995953a8801f02ffb7592dc342fe7ec4f67d06e570463d7825837da6e38a,9674c6dcfd48533605b3a60873f6191686dec2316de1a2dcf3388109b5af1099,"--duration 3 --warmup 1 --repetitions 1 --payload-bytes 4096 --concurrency 1,32,64,128"
+big,1479,6da1923437c77f23387fd45513047285b80f1a16e96ee8f2d8c66e3edd279123,d698b314d6c61e600aa58ead24ed770c454b31995497709b1d41b8a76bc04e4e,"--duration 3 --warmup 1 --repetitions 1 --payload-bytes 2097152 --concurrency 1,32"
+confirm64,1842,e4b1f53ed537476d3bd3a9303a766edfe586deef4f756c9f404670d9e9f3c4de,67bd83c0f6b58ff4edb7e9e21cd4cb8671178d891f446befcd07b2890141aaac,--duration 12 --warmup 3 --repetitions 1 --payload-bytes 4096 --concurrency 64 --async-paced-messages 300
+confirm32,8779,5dc6ef81d4e86c125b536288345e6b58db0189745efba41a4c6f4a92f99ebf50,447fb4c67e733ee31bacfe3ae48dd2983b16c748d9898de7c141987a8d3fd4e3,--duration 12 --warmup 3 --repetitions 1 --payload-bytes 2097152 --concurrency 32 --async-paced-messages 300
+short-nopace,454,c4eb2a6f4a4466f030f31c68e87af8857bb0fae43fa883e527498839156e6bab,16eaa70868f8bf1d539bcb930e71d82b6a2c2862d0f98121b7ca3a8d0ef3b963,"--duration 3 --warmup 1 --repetitions 3 --payload-bytes 4096,2097152 --concurrency 16"
+replay-fast,449,9c1ad31f4ed5d47101142eceee4a5d6ced3b1932b84ceef8baccb28edc4001b8,baa6c965e4e0f3725c43ce946f868838fae11ac6c5bd7af6f0e88afc381f91b5,"--duration 3 --warmup 1 --repetitions 3 --payload-bytes 4096,2097152 --concurrency 16"
+replay-stable,462,b52c9f38c3512ca27aeaf2a3787b217a104d1560201561fc2f8b53bf09e27461,480b1be2e9ea494ca692af971526c820bb95523e8b289dac2b180ccb4d86e74c,"--duration 3 --warmup 1 --repetitions 3 --payload-bytes 4096,2097152 --concurrency 16"
+depths,406,630232127c3f1c0cc6e3a72b7e62f334d71f27ca593659b8b081c7edc28bbbf5,,
+linux-depths,933,4aea773043c84325876e755c28318daf32c8c0451878599a717abe3e15b8d58e,,
+mixed,1712,843f08bff2f31e5906a41398285b0b1e84a0af28d7d52808dff9341e9c92bd1f,,
+mixed-recheck,241,d4863d0fc9a821ffc476392f673a786a97fc8806fe35467939745758d2afc885,,
+chaos,605,4191cb32ecfd863bb242f1851472dc2f16fa70d627abe719cbce92da974ab8b6,,
+pools,206,dde6a17932e92f48e383e9ad514d3aca4be96a1801b2b9033d4125e2e257d829,,
+kube,1191,493bf4eeeef7d79ea2e8f1c0e510030f471fe5199a230cb23fb1bd939cafbad1,,
+micro,12,0e0a4a7aac16fa6315d3635dbc7e808ff7e7e620f032dfc43851541efe3e6758,,
+steady-micro,14,e0fdeb84af81867c417e606cfa7e4c049e6ed4e98028a9828cc4bc57f0486943,,

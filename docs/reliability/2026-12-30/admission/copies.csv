@@ -1,0 +1,8 @@
+run,copies,accepted,delivered,correct,storage_identities,passed,status503,http_median_ms
+copies0,0,0,0,0,0,False,12,5.576417
+copytest0,0,12,12,12,0,True,0,57.310146
+copytest1,1,12,12,12,3,True,0,72.917958
+copytest2,2,12,12,12,3,True,0,105.592271
+readycheck0,0,12,12,12,0,True,0,47.567438
+readycheck1,1,12,12,12,3,True,0,66.193791
+readycheck2,2,12,12,12,3,True,0,92.806917
