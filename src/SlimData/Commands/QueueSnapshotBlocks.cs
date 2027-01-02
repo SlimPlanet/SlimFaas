@@ -9,21 +9,21 @@ namespace SlimData.Commands;
 /// <summary>Coalesce untouched FIFO entries without changing the historical queue encoding.</summary>
 internal sealed partial class QueueSnapshotBlocks : IDisposable
 {
-    private readonly byte[] _buffer;
+    private const int Capacity = 64 * 1024;
+    private readonly byte[] _buffer = new byte[Capacity];
     private readonly MemoryStream _block;
     private readonly BinaryWriter _encoder;
     private readonly FileStream? _clone;
     private readonly byte[]? _previous;
 
-    internal QueueSnapshotBlocks(FileStream? clone, bool small = false)
+    internal QueueSnapshotBlocks(FileStream? clone)
     {
-        _buffer = new byte[small ? 32 * 1024 : 64 * 1024];
         _block = new MemoryStream(_buffer, writable: true);
         _encoder = new BinaryWriter(_block, Encoding.UTF8, leaveOpen: true);
         if (clone is not null)
         {
             _clone = clone;
-            _previous = new byte[_buffer.Length];
+            _previous = new byte[Capacity];
         }
     }
 
@@ -38,12 +38,12 @@ internal sealed partial class QueueSnapshotBlocks : IDisposable
 
     internal bool TryAppend(QueueElement item)
     {
-        if (!item.RetryQueueElements.IsEmpty || item.Value.Length >= _buffer.Length || item.Id.Length > 1024)
+        if (!item.RetryQueueElements.IsEmpty || item.Value.Length >= Capacity || item.Id.Length > 1024)
             return false;
         int idLength = Encoding.UTF8.GetByteCount(item.Id);
         long bound = 5L + item.Value.Length + 4 + idLength + 8 + 4 + 12 +
             4L * item.TimeoutRetriesSeconds.Length + 4L * item.HttpStatusRetries.Count;
-        if (_block.Position + bound > _buffer.Length)
+        if (_block.Position + bound > Capacity)
             return false;
         _encoder.Write7BitEncodedInt(item.Value.Length);
         _encoder.Write(item.Value.Span);

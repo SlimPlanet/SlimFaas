@@ -191,8 +191,7 @@ public sealed partial class SlimPersistentState
         bool clone = _snapshotMode == SnapshotMode.Incremental || SnapshotReusePolicy.UsesClone(choice);
         SnapshotPersistence writer = new(SnapshotFile(index, term), 0L,
             incremental: clone || _snapshotMode == SnapshotMode.SequentialBlocks,
-            source: clone ? source : null, choice: choice, measure: _traceSnapshotPath,
-            smallBlocks: _snapshotMode == SnapshotMode.SequentialBlocks);
+            source: clone ? source : null, choice: choice, measure: _traceSnapshotPath);
         try
         {
             if (writer.CloneAttempted) Interlocked.Increment(ref _cloneAttempts);
@@ -301,7 +300,7 @@ public sealed partial class SlimPersistentState
         internal long ReusedBytes => Blocks?.ReusedBytes ?? 0;
         internal SnapshotPersistence(FileInfo destination, long preallocationSize, bool incremental = false,
             string? source = null, SnapshotReusePolicy.Choice choice = SnapshotReusePolicy.Choice.Fixed,
-            bool measure = false, bool smallBlocks = false)
+            bool measure = false)
         {
             Choice = choice;
             Destination = destination;
@@ -322,7 +321,7 @@ public sealed partial class SlimPersistentState
                 {
                     Cloned = cloned || (CloneAttempted && QueueSnapshotBlocks.CloneLinux(source, _stream));
                     if (Cloned || choice == SnapshotReusePolicy.Choice.Fixed)
-                        Blocks = new QueueSnapshotBlocks(Cloned ? _stream : null, smallBlocks);
+                        Blocks = new QueueSnapshotBlocks(Cloned ? _stream : null);
                 }
                 if (measure) Measurement = new(_stream);
                 Writer = IAsyncBinaryWriter.Create(_stream, new byte[SnapshotTransferBufferSize]);

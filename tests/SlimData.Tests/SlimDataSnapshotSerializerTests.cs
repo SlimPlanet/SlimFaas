@@ -197,19 +197,17 @@ public sealed class SlimDataSnapshotSerializerTests
 
     // ---------------------------------------------------------------- helpers
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Batched_queue_bytes_match_legacy_with_retries_utf8_and_large_values(bool small)
+    [Fact]
+    public async Task Batched_queue_bytes_match_legacy_with_retries_utf8_and_large_values()
     {
         var source = CreateSnapshot();
-        int[] lengths = [0, 1, 127, 128, 4096, 16383, 16384, 32698, 32767, 32768, 32769, 65490, 65536, 70000];
+        int[] lengths = [0, 1, 127, 128, 4096, 16383, 16384, 65490, 65536, 70000];
         var entries = lengths.Select((length, i) => new QueueElement(
             new byte[length], $"é-🚀-{i}", Now + i, 60, [2, 4], [], [500, 504])).ToImmutableArray();
         var snapshot = new SlimDataStateSnapshot(source.Hashsets, source.KeyValues, source.Queues.Add("mixed", entries));
         byte[] expected = await WriteAsync(snapshot);
         await using var stream = new MemoryStream();
-        using var blocks = new QueueSnapshotBlocks(null, small);
+        using var blocks = new QueueSnapshotBlocks(null);
         await SlimDataSnapshotSerializer.WriteAsync(IAsyncBinaryWriter.Create(stream, new byte[256]),
             snapshot, CancellationToken.None, blocks);
         Assert.True(blocks.WrittenBlocks > 0);
