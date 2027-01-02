@@ -10,6 +10,8 @@ internal sealed class SnapshotReusePolicy
 
     private bool _started, _sequential, _low;
     private int _skipped;
+    private int _interval = 2;
+    private bool _cloneFailed;
 
     internal Choice Choose(bool source, bool supported, long queueBytes)
     {
@@ -18,7 +20,8 @@ internal sealed class SnapshotReusePolicy
         if (queueBytes < MinimumBytes) return Choice.Small;
         if (!_started) return Choice.FirstProbe;
         if (!_sequential) return Choice.Continue;
-        return _skipped == 7 ? Choice.PeriodicProbe : Choice.Sequential;
+        int interval = _cloneFailed ? 8 : _interval;
+        return _skipped == interval - 1 ? Choice.PeriodicProbe : Choice.Sequential;
     }
 
     internal static bool UsesClone(Choice choice) =>
@@ -31,6 +34,7 @@ internal sealed class SnapshotReusePolicy
         _skipped = 0;
         // A failed clone has already used B. Back off further filesystem
         // attempts independently of the reuse ratio (e.g. no FICLONE).
+        _cloneFailed = !cloned;
         if (!cloned)
         {
             _started = _sequential = true;
@@ -42,7 +46,12 @@ internal sealed class SnapshotReusePolicy
         double ratio = (double)reused / compared;
         if (_sequential)
         {
-            if (ratio <= 0.30) return Outcome.Unchanged;
+            if (ratio <= 0.30)
+            {
+                _interval = Math.Min(16, 2 * _interval);
+                return Outcome.Unchanged;
+            }
+            _interval = 2;
             _sequential = false;
             return Outcome.Resume;
         }

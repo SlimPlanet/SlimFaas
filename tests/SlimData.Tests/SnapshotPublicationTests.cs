@@ -363,7 +363,7 @@ public sealed class SnapshotPublicationTests
             bool[] paths = writers.Take(36).ToArray();
             Assert.Equal(36, paths.Length);
             if (mode == 4 && state.SnapshotPath.Clones > 0 && state.SnapshotPath.Clones == state.SnapshotPath.Attempts)
-                Assert.Equal(Enumerable.Range(1, 36).Select(i => i is >= 2 and <= 10 or >= 18 and <= 20 or 28 or 36), paths);
+                Assert.Equal(Enumerable.Range(1, 36).Select(i => i is >= 2 and <= 10 or 12 or >= 16 and <= 20 or 22 or 26 or 34), paths);
             if (mode < 4) Assert.All(paths, blocks => Assert.Equal(mode is 2 or 3, blocks));
         }
         finally { Directory.Delete(root, recursive: true); }
