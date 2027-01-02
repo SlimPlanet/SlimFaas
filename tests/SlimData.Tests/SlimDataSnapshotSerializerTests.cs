@@ -201,7 +201,7 @@ public sealed class SlimDataSnapshotSerializerTests
     public async Task Batched_queue_bytes_match_legacy_with_retries_utf8_and_large_values()
     {
         var source = CreateSnapshot();
-        int[] lengths = [0, 1, 127, 128, 4096, 16383, 16384, 65490, 65536, 70000];
+        int[] lengths = [0, 1, 127, 128, 4096, 16383, 16384, 32698, 32767, 32768, 32769, 65490, 65536, 70000];
         var entries = lengths.Select((length, i) => new QueueElement(
             new byte[length], $"é-🚀-{i}", Now + i, 60, [2, 4], [], [500, 504])).ToImmutableArray();
         var snapshot = new SlimDataStateSnapshot(source.Hashsets, source.KeyValues, source.Queues.Add("mixed", entries));
@@ -300,14 +300,14 @@ public sealed class SlimDataSnapshotSerializerTests
                 previous = await File.ReadAllBytesAsync(path);
                 Assert.Equal(await WriteAsync(frozen), previous);
             }
-            Assert.Equal([10, 16, 20], transitions);
-            Assert.Equal([12, 16, 22, 26, 34], probes);
+            Assert.Equal([10, 18, 20], transitions);
+            Assert.Equal([18, 28, 36], probes);
         }
         finally { File.Delete(path); }
     }
 
     [Fact]
-    public async Task Refill_after_a_long_drain_can_wait_for_a_capped_probe_despite_stable_offsets()
+    public async Task Refill_after_a_long_drain_can_wait_for_a_periodic_probe_despite_stable_offsets()
     {
         var policy = new SnapshotReusePolicy();
         var source = CreateSnapshot();
@@ -338,13 +338,13 @@ public sealed class SlimDataSnapshotSerializerTests
                     stream.SetLength(stream.Position);
                     await stream.FlushAsync();
                     var outcome = policy.Published(choice, clone, blocks?.ComparedBytes ?? 0, blocks?.ReusedBytes ?? 0);
-                    if (step == 48) Assert.Equal(SnapshotReusePolicy.Outcome.Resume, outcome);
-                    if (step is > 40 and < 48) Assert.Equal(SnapshotReusePolicy.Choice.Sequential, choice);
+                    if (step == 42) Assert.Equal(SnapshotReusePolicy.Outcome.Resume, outcome);
+                    if (step == 41) Assert.Equal(SnapshotReusePolicy.Choice.Sequential, choice);
                 }
                 previous = await File.ReadAllBytesAsync(path);
                 Assert.Equal(await WriteAsync(frozen), previous);
             }
-            Assert.Equal([4, 8, 16, 32, 48], probes);
+            Assert.Equal([10, 18, 26, 34, 42], probes);
         }
         finally
         {
